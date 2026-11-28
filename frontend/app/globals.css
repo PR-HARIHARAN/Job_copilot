@@ -1,0 +1,64 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --color--orange-800: #fb4903;
+  --color--yellow-700: #ffd731;
+  --color--yellow-100: #ffefad;
+  --color--green-700: #55db9c;
+  --color--green-100: #99e9c4;
+  --color--blue-100: #dceeff;
+  --color--blue-700: #4da2ff;
+  --color--blue-primary: #0b83ef;
+  --color--blue-accent: #0454ac;
+  --color--violet-100: #f8f0ff;
+  --color--violet-700: #e9ccff;
+  --color--purple-800: #5c4ade;
+  --color--stone: #757066;
+  --color--dark: #000000;
+  --color--light: #ffffff;
+  --radius-container: 30px;
+  --smooth-ease: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+body {
+  background: #f4f8ff;
+  color: #000000;
+  font-weight: 500;
+  line-height: 1.25;
+  -webkit-font-smoothing: antialiased;
+}
+
+.slush-card {
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 30px;
+  box-shadow: 0 10px 30px rgba(4, 84, 172, 0.05);
+}
+
+.slush-hero {
+  background: radial-gradient(circle at 85% 20%, #6bc3f1 0%, #0b83ef 45%, #0454ac 100%);
+  border-radius: 30px;
+  box-shadow: 0 20px 50px rgba(11, 131, 239, 0.25);
+}
+
+.slush-nav {
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 12px 32px rgba(11, 131, 239, 0.1);
+}
+
+.slush-pill {
+  transition: transform 0.2s var(--smooth-ease), background-color 0.2s var(--smooth-ease);
+}
+
+.slush-pill:hover {
+  transform: translateY(-1px);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

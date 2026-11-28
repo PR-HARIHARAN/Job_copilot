@@ -1,0 +1,173 @@
+-- Enable pgvector extension
+create extension if not exists vector;
+
+-- 1. user_profiles
+create table if not exists public.user_profiles (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  email text not null default '',
+  target_roles text[] not null default '{}',
+  years_experience int not null default 0,
+  min_compensation text not null default '',
+  resume_text text not null default '',
+  email_hour_utc int not null default 13,
+  onboarding_completed boolean not null default false,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.user_profiles enable row level security;
+
+create policy "Users can view own profile"
+  on public.user_profiles for select
+  using (auth.uid() = user_id);
+
+create policy "Users can insert own profile"
+  on public.user_profiles for insert
+  with check (auth.uid() = user_id);
+
+create policy "Users can update own profile"
+  on public.user_profiles for update
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+-- 2. knowledge_base_items
+create table if not exists public.knowledge_base_items (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  title text not null,
+  category text not null check (category in ('project', 'story', 'skill', 'failure')),
+  content text not null,
+  embedding vector(512),
+  created_at timestamptz not null default now()
+);
+
+alter table public.knowledge_base_items enable row level security;
+
+create policy "Users can manage own KB items"
+  on public.knowledge_base_items for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+create index if not exists kb_items_embedding_hnsw_idx
+  on public.knowledge_base_items
+  using hnsw (embedding vector_cosine_ops);
+
+create index if not exists kb_items_user_id_idx
+  on public.knowledge_base_items (user_id);
+
+-- RPC function for semantic similarity search
+create or replace function public.match_kb_chunks(
+  query_embedding vector(512),
+  match_user_id uuid,
+  match_count int default 3
+)
+returns table (
+  id uuid,
+  title text,
+  category text,
+  content text,
+  similarity float
+)
+language sql stable
+as $$
+  select
+    kb.id,
+    kb.title,
+    kb.category,
+    kb.content,
+    1 - (kb.embedding <=> query_embedding) as similarity
+  from public.knowledge_base_items kb
+  where kb.user_id = match_user_id
+    and kb.embedding is not null
+  order by kb.embedding <=> query_embedding
+  limit match_count;
+$$;
+
+-- 3. job_matches
+create table if not exists public.job_matches (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  url text not null,
+  source_ats text not null default 'other' check (source_ats in ('greenhouse', 'lever', 'ashby', 'other')),
+  company text not null default '',
+  title text not null default '',
+  compensation text not null default '',
+  jd_markdown text not null default '',
+  match_score int not null default 0 check (match_score >= 0 and match_score <= 100),
+  missing_keywords text[] not null default '{}',
+  summary text not null default '',
+  status text not null default 'new' check (status in ('new', 'saved', 'applied', 'shortlisted', 'interview', 'rejected')),
+  applied_at timestamptz,
+  notes text not null default '',
+  created_at timestamptz not null default now(),
+  unique (user_id, url)
+);
+
+alter table public.job_matches enable row level security;
+
+create policy "Users can manage own job matches"
+  on public.job_matches for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+create index if not exists job_matches_user_created_idx
+  on public.job_matches (user_id, created_at desc);
+
+-- 4. application_answers
+create table if not exists public.application_answers (
+  id uuid primary key default gen_random_uuid(),
+  job_match_id uuid not null references public.job_matches(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  question text not null,
+  draft_answer text not null default '',
+  final_answer text not null default '',
+  updated_at timestamptz not null default now()
+);
+
+alter table public.application_answers enable row level security;
+
+create policy "Users can manage own application answers"
+  on public.application_answers for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+create index if not exists app_answers_job_idx
+  on public.application_answers (job_match_id);
+
+-- 5. chat_messages
+create table if not exists public.chat_messages (
+  id uuid primary key default gen_random_uuid(),
+  job_match_id uuid not null references public.job_matches(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  role text not null check (role in ('user', 'assistant')),
+  content text not null,
+  created_at timestamptz not null default now()
+);
+
+alter table public.chat_messages enable row level security;
+
+create policy "Users can manage own chat messages"
+  on public.chat_messages for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+create index if not exists chat_messages_job_created_idx
+  on public.chat_messages (job_match_id, created_at asc);
+
+-- 6. digest_logs
+create table if not exists public.digest_logs (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  jobs_found int not null default 0,
+  email_status text not null default 'pending',
+  sent_at timestamptz not null default now()
+);
+
+alter table public.digest_logs enable row level security;
+
+create policy "Users can view own digest logs"
+  on public.digest_logs for select
+  using (auth.uid() = user_id);
+
+create policy "Users can insert own digest logs"
+  on public.digest_logs for insert
+  with check (auth.uid() = user_id);

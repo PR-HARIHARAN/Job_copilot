@@ -1,0 +1,83 @@
+import { createClient } from "@supabase/supabase-js";
+
+const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "https://placeholder.supabase.co";
+const supabaseAnonKey =
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+  "placeholder-anon-key";
+
+export const supabase = createClient(supabaseUrl, supabaseAnonKey);
+
+export type JobStatus =
+  | "new"
+  | "saved"
+  | "applied"
+  | "shortlisted"
+  | "interview"
+  | "rejected";
+
+export interface JobMatch {
+  id: string;
+  user_id: string;
+  url: string;
+  source_ats: "greenhouse" | "lever" | "ashby" | "other";
+  company: string;
+  title: string;
+  compensation: string;
+  jd_markdown: string;
+  match_score: number;
+  missing_keywords: string[];
+  summary: string;
+  status: JobStatus;
+  applied_at: string | null;
+  notes: string;
+  created_at: string;
+}
+
+export interface ApplicationAnswer {
+  id: string;
+  job_match_id: string;
+  user_id: string;
+  question: string;
+  draft_answer: string;
+  final_answer: string;
+  updated_at: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  job_match_id: string;
+  user_id: string;
+  role: "user" | "assistant";
+  content: string;
+  created_at: string;
+}
+
+export interface KnowledgeBaseItem {
+  id: string;
+  title: string;
+  category: "project" | "story" | "skill" | "failure";
+  content: string;
+  created_at: string;
+  embedded: boolean;
+}
+
+export interface UserProfile {
+  user_id: string;
+  email: string;
+  target_roles: string[];
+  years_experience: number;
+  min_compensation: string;
+  resume_text: string;
+  email_hour_utc: number;
+  onboarding_completed: boolean;
+  updated_at: string;
+}
+
+export interface DigestLog {
+  id: string;
+  user_id: string;
+  jobs_found: number;
+  email_status: string;
+  sent_at: string;
+}
