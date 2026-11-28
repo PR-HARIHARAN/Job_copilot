@@ -2,17 +2,29 @@ name: Daily Job Digest Pipeline
 
 on:
   schedule:
-    - cron: '0 13 * * *' # Runs daily at 13:00 UTC
+    - cron: '0 13 * * *' # Runs daily at 13:00 UTC (6:30 PM IST)
   workflow_dispatch:
 
 jobs:
   trigger-digest:
     runs-on: ubuntu-latest
     steps:
-      - name: Trigger Backend Daily Digest
+      - name: Wake Render Backend
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
         run: |
-          response=$(curl -s -w "\n%{http_code}" -X POST "${{ secrets.BACKEND_URL }}/api/cron/daily-digest" \
-            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}" \
+          base_url="${BACKEND_URL%/}"
+          curl -fsS --retry 3 --retry-delay 10 --max-time 60 "${base_url}/health"
+          echo ""
+
+      - name: Trigger Backend Daily Digest
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          base_url="${BACKEND_URL%/}"
+          response=$(curl -s -w "\n%{http_code}" --max-time 600 -X POST "${base_url}/api/cron/daily-digest" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
             -H "Content-Type: application/json")
           http_code=$(echo "$response" | tail -n1)
           body=$(echo "$response" | sed '$d')
