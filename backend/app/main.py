@@ -1,8 +1,9 @@
 import asyncio
+import io
 import json
 import logging
 from datetime import datetime, timezone
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -195,6 +196,55 @@ async def stream_user_pipeline(user_id: str = Depends(get_current_user_id)):
             yield f"data: {json.dumps(item)}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+# --- Resume Upload & Text Extraction ---
+def _extract_text_from_bytes(filename: str, content: bytes) -> str:
+    lower = filename.lower()
+    if lower.endswith(".pdf"):
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(content))
+        pages = [page.extract_text() or "" for page in reader.pages]
+        return "\n\n".join(p.strip() for p in pages if p.strip())
+    if lower.endswith(".docx"):
+        from docx import Document
+
+        doc = Document(io.BytesIO(content))
+        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+    if lower.endswith((".txt", ".tex", ".md")):
+        return content.decode("utf-8", errors="replace")
+    raise HTTPException(
+        status_code=400,
+        detail="Unsupported file type. Upload a .pdf, .docx, .tex, .txt, or .md file.",
+    )
+
+
+@app.post("/api/resume/extract")
+async def extract_resume_text(
+    file: UploadFile = File(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Extract plain text from an uploaded resume (.pdf, .docx, .tex, .txt, .md)."""
+    filename = file.filename or "resume.txt"
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File exceeds 5 MB limit.")
+
+    text = _extract_text_from_bytes(filename, raw_bytes).strip()
+    if not text:
+        raise HTTPException(
+            status_code=422,
+            detail="Could not extract text from file. If it is a scanned PDF, paste text directly.",
+        )
+
+    return {
+        "filename": filename,
+        "text": text,
+        "characters": len(text),
+    }
 
 
 # --- Jobs & Application Answers ---
@@ -486,3 +536,52 @@ async def chat_with_job_copilot(
             yield f"data: {json.dumps({'error': str(exc)})}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+# --- Resume Upload & Text Extraction ---
+def _extract_text_from_bytes(filename: str, content: bytes) -> str:
+    lower = filename.lower()
+    if lower.endswith(".pdf"):
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(content))
+        pages = [page.extract_text() or "" for page in reader.pages]
+        return "\n\n".join(p.strip() for p in pages if p.strip())
+    if lower.endswith(".docx"):
+        from docx import Document
+
+        doc = Document(io.BytesIO(content))
+        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+    if lower.endswith((".txt", ".tex", ".md")):
+        return content.decode("utf-8", errors="replace")
+    raise HTTPException(
+        status_code=400,
+        detail="Unsupported file type. Upload a .pdf, .docx, .tex, .txt, or .md file.",
+    )
+
+
+@app.post("/api/resume/extract")
+async def extract_resume_text(
+    file: UploadFile = File(...),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Extract plain text from an uploaded resume (.pdf, .docx, .tex, .txt, .md)."""
+    filename = file.filename or "resume.txt"
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File exceeds 5 MB limit.")
+
+    text = _extract_text_from_bytes(filename, raw_bytes).strip()
+    if not text:
+        raise HTTPException(
+            status_code=422,
+            detail="Could not extract text from file. If it is a scanned PDF, paste text directly.",
+        )
+
+    return {
+        "filename": filename,
+        "text": text,
+        "characters": len(text),
+    }

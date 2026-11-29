@@ -1,6 +1,8 @@
 import { supabase } from "./supabase";
 
-const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
+const BACKEND_URL = (
+  process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000"
+).replace(/\/+$/, "");
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
   const { data } = await supabase.auth.getSession();
@@ -80,7 +82,7 @@ export async function streamJobChat(
 }
 
 export interface PipelineEvent {
-  step: "discover" | "extract" | "filter" | "analyze" | "email" | "complete" | "error";
+  step: "plan" | "discover" | "extract" | "filter" | "analyze" | "email" | "complete" | "error";
   status: string;
   message: string;
   company?: string;
@@ -100,7 +102,8 @@ export async function streamPipelineRun(
     headers,
   });
   if (!res.ok || !res.body) {
-    throw new Error(`Pipeline stream failed (${res.status})`);
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `Pipeline stream failed (${res.status})`);
   }
 
   const reader = res.body.getReader();
@@ -127,4 +130,26 @@ export async function streamPipelineRun(
       }
     }
   }
+}
+
+export async function uploadResumeFile(
+  file: File
+): Promise<{ filename: string; text: string; characters: number }> {
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  const formData = new FormData();
+  formData.append("file", file);
+
+  const res = await fetch(`${BACKEND_URL}/api/resume/extract`, {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: formData,
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `Resume extraction failed (${res.status})`);
+  }
+
+  return res.json();
 }
