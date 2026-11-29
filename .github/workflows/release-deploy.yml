@@ -72,11 +72,3 @@ jobs:
           else
             gh release create "$TAG_NAME" --title "Release $TAG_NAME" --generate-notes
           fi
-
-      - name: Trigger Render Backend Deploy Hook (if configured)
-        if: ${{ secrets.RENDER_DEPLOY_HOOK_URL != '' }}
-        run: curl -fsS -X POST "${{ secrets.RENDER_DEPLOY_HOOK_URL }}"
-
-      - name: Trigger Vercel Frontend Deploy Hook (if configured)
-        if: ${{ secrets.VERCEL_DEPLOY_HOOK_URL != '' }}
-        run: curl -fsS -X POST "${{ secrets.VERCEL_DEPLOY_HOOK_URL }}"

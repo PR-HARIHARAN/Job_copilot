@@ -25,11 +25,15 @@ allowed_origins = {
     "http://127.0.0.1:3000",
 }
 if settings.FRONTEND_URL:
-    allowed_origins.add(settings.FRONTEND_URL.rstrip("/"))
+    for origin in settings.FRONTEND_URL.split(","):
+        cleaned = origin.strip().rstrip("/")
+        if cleaned:
+            allowed_origins.add(cleaned)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(allowed_origins),
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
