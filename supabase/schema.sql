@@ -6,6 +6,7 @@ create table if not exists public.user_profiles (
   user_id uuid primary key references auth.users(id) on delete cascade,
   email text not null default '',
   target_roles text[] not null default '{}',
+  preferred_locations text[] not null default '{}',
   years_experience int not null default 0,
   min_compensation text not null default '',
   resume_text text not null default '',
@@ -94,6 +95,7 @@ create table if not exists public.job_matches (
   jd_markdown text not null default '',
   match_score int not null default 0 check (match_score >= 0 and match_score <= 100),
   missing_keywords text[] not null default '{}',
+  resume_suggestions jsonb not null default '[]'::jsonb,
   summary text not null default '',
   status text not null default 'new' check (status in ('new', 'saved', 'applied', 'shortlisted', 'interview', 'rejected')),
   applied_at timestamptz,
@@ -171,3 +173,28 @@ create policy "Users can view own digest logs"
 create policy "Users can insert own digest logs"
   on public.digest_logs for insert
   with check (auth.uid() = user_id);
+
+-- 7. resumes (multi-resume versions backed by Supabase Storage bucket 'resumes')
+create table if not exists public.resumes (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  job_match_id uuid references public.job_matches(id) on delete set null,
+  name text not null default 'Untitled Resume',
+  pdf_storage_path text,
+  tex_storage_path text,
+  latex_content text not null default '',
+  extracted_text text not null default '',
+  is_active boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table public.resumes enable row level security;
+
+create policy "Users can manage own resumes"
+  on public.resumes for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+create index if not exists resumes_user_active_idx
+  on public.resumes (user_id, is_active desc, created_at desc);

@@ -27,6 +27,7 @@ export interface JobMatch {
   jd_markdown: string;
   match_score: number;
   missing_keywords: string[];
+  resume_suggestions?: string[];
   summary: string;
   status: JobStatus;
   applied_at: string | null;
@@ -66,11 +67,27 @@ export interface UserProfile {
   user_id: string;
   email: string;
   target_roles: string[];
+  preferred_locations?: string[];
   years_experience: number;
   min_compensation: string;
   resume_text: string;
   email_hour_utc: number;
   onboarding_completed: boolean;
+  updated_at: string;
+}
+
+export interface ResumeVersion {
+  id: string;
+  user_id: string;
+  job_match_id?: string | null;
+  name: string;
+  pdf_storage_path: string | null;
+  tex_storage_path: string | null;
+  pdf_url?: string | null;
+  latex_content: string;
+  extracted_text: string;
+  is_active: boolean;
+  created_at: string;
   updated_at: string;
 }
 

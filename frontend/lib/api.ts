@@ -1,4 +1,4 @@
-import { supabase } from "./supabase";
+import { supabase, type ResumeVersion } from "./supabase";
 
 const BACKEND_URL = (
   process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000"
@@ -152,4 +152,137 @@ export async function uploadResumeFile(
   }
 
   return res.json();
+}
+
+export async function listResumes(): Promise<ResumeVersion[]> {
+  const res = await apiFetch<{ resumes: ResumeVersion[] }>("/api/resumes");
+  return res.resumes;
+}
+
+export async function createResumeVersion(payload: {
+  name: string;
+  latex_content?: string;
+  extracted_text?: string;
+  set_active?: boolean;
+  pdf_file?: File;
+  tex_file?: File;
+}): Promise<ResumeVersion> {
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  const formData = new FormData();
+  formData.append("name", payload.name);
+  formData.append("latex_content", payload.latex_content || "");
+  formData.append("extracted_text", payload.extracted_text || "");
+  formData.append("set_active", String(payload.set_active ?? true));
+  if (payload.pdf_file) formData.append("pdf_file", payload.pdf_file);
+  if (payload.tex_file) formData.append("tex_file", payload.tex_file);
+
+  const res = await fetch(`${BACKEND_URL}/api/resumes`, {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: formData,
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `Failed to save resume (${res.status})`);
+  }
+  const json = (await res.json()) as { resume: ResumeVersion };
+  return json.resume;
+}
+
+export async function activateResumeVersion(id: string): Promise<ResumeVersion> {
+  const res = await apiFetch<{ resume: ResumeVersion }>(`/api/resumes/${id}/activate`, {
+    method: "PATCH",
+  });
+  return res.resume;
+}
+
+export async function deleteResumeVersion(id: string): Promise<void> {
+  await apiFetch(`/api/resumes/${id}`, { method: "DELETE" });
+}
+
+export async function tailorLatexResume(payload: {
+  latex_content: string;
+  job_match_id?: string;
+  missing_keywords?: string[];
+}): Promise<{ tailored_latex: string; extracted_text: string }> {
+  return apiFetch("/api/resumes/tailor-latex", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function compileLatexToPdf(latexContent: string): Promise<Blob> {
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  const res = await fetch(`${BACKEND_URL}/api/resumes/compile-latex`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ latex_content: latexContent }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `LaTeX compilation failed (${res.status})`);
+  }
+
+  return res.blob();
+}
+
+export interface TailorEvent {
+  step: "retrieve" | "edit" | "verify_groundedness" | "compile_a4" | "store" | "complete" | "error";
+  status: string;
+  message: string;
+  saved_resume?: ResumeVersion;
+}
+
+export async function fetchJobResumeSuggestions(jobId: string): Promise<string[]> {
+  const res = await apiFetch<{ suggestions: string[] }>(
+    `/api/jobs/${jobId}/resume-suggestions`,
+    { method: "POST" }
+  );
+  return res.suggestions || [];
+}
+
+export async function streamTailorResume(
+  jobId: string,
+  onEvent: (event: TailorEvent) => void
+): Promise<void> {
+  const headers = await getAuthHeaders();
+  const res = await fetch(`${BACKEND_URL}/api/jobs/${jobId}/tailor-resume/stream`, {
+    method: "POST",
+    headers,
+  });
+  if (!res.ok || !res.body) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `Tailor stream failed (${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n\n");
+    buffer = lines.pop() || "";
+
+    for (const line of lines) {
+      if (!line.startsWith("data: ")) continue;
+      const jsonStr = line.slice(6).trim();
+      if (!jsonStr) continue;
+      try {
+        const parsed = JSON.parse(jsonStr) as TailorEvent;
+        onEvent(parsed);
+      } catch (e) {
+        if (e instanceof SyntaxError) continue;
+        throw e;
+      }
+    }
+  }
 }

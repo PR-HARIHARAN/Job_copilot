@@ -48,7 +48,22 @@ def retrieve_context(state: ChatState) -> dict:
         .single()
         .execute()
     )
-    resume_text = (profile_resp.data or {}).get("resume_text", "")
+    profile_resume = (profile_resp.data or {}).get("resume_text", "")
+
+    resumes_resp = (
+        supabase.table("resumes")
+        .select("name, extracted_text, job_match_id, is_active")
+        .eq("user_id", user_id)
+        .order("is_active", desc=True)
+        .limit(5)
+        .execute()
+    )
+    resume_parts = [profile_resume] if profile_resume else []
+    for r in resumes_resp.data or []:
+        if (r.get("extracted_text") or "").strip():
+            tag = " [TAILORED FOR THIS JOB]" if r.get("job_match_id") == job_match_id else ""
+            resume_parts.append(f"[{r['name']}{tag}]\n{r['extracted_text']}")
+    resume_text = "\n\n".join(resume_parts)
 
     answers_resp = (
         supabase.table("application_answers")
@@ -135,7 +150,7 @@ def prepare_messages(state: ChatState) -> dict:
         f"### EXISTING DRAFT ANSWERS\n{answers_text}\n\n"
         "### INSTRUCTIONS\n"
         "You are an expert career and application copilot. Help the candidate refine their application answers, "
-        "weave in missing ATS keywords authentically using their real projects and stories from the Knowledge Base, "
+        "weave in missing ATS keywords authentically using ONLY their real projects and stories from the Knowledge Base and saved resumes (never fabricate experience or metrics), "
         "or draft tailored responses to any custom application question they paste. Be concise, specific, and metric-driven."
     )
 

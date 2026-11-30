@@ -1,5 +1,5 @@
 from fastapi.testclient import TestClient
-from app.main import _extract_text_from_bytes, app
+from app.main import _extract_text_from_bytes, _strip_latex_to_text, app
 from app.graphs.daily_pipeline import _detect_ats
 from app.services.emailer import build_digest_html
 
@@ -51,3 +51,12 @@ def test_extract_text_from_tex_and_txt():
     tex = b"\\section{Experience}\nBuilt FastAPI & LangGraph pipelines."
     out = _extract_text_from_bytes("resume.tex", tex)
     assert "FastAPI & LangGraph" in out
+
+
+def test_strip_latex_to_text():
+    raw = r"\section{Projects}\textbf{Job Copilot} \item Built with \href{https://x.com}{FastAPI}"
+    plain = _strip_latex_to_text(raw)
+    assert "Projects" in plain
+    assert "Job Copilot" in plain
+    assert "FastAPI" in plain
+    assert "\\textbf" not in plain

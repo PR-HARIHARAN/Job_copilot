@@ -2,8 +2,10 @@ import asyncio
 import io
 import json
 import logging
+import re
+import uuid
 from datetime import datetime, timezone
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -12,6 +14,7 @@ from app.config import get_settings
 from app.db import get_current_user_id, get_supabase
 from app.graphs.daily_pipeline import daily_pipeline_graph
 from app.graphs.job_chat import stream_job_chat
+from app.graphs.resume_tailor import generate_resume_suggestions, resume_tailor_graph
 from app.services.embeddings import embed_document
 
 logging.basicConfig(level=logging.INFO)
@@ -251,6 +254,337 @@ async def extract_resume_text(
     }
 
 
+def _strip_latex_to_text(latex: str) -> str:
+    """Convert LaTeX resume source to clean plain text for agent context (saves tokens)."""
+    text = re.sub(r"%.*", "", latex)
+    text = re.sub(r"\\documentclass.*?\\begin\{document\}", "", text, flags=re.S)
+    text = text.replace(r"\end{document}", "")
+    text = re.sub(r"\\href\{[^}]*\}\{([^}]*)\}", r"\1", text)
+    text = re.sub(r"\\(?:textbf|textit|emph|underline|small|large|Large|LARGE|huge|scshape)\{([^}]*)\}", r"\1", text)
+    text = re.sub(r"\\(?:section|subsection|subsubsection)\*?\{([^}]*)\}", r"\n\n\1\n", text)
+    text = re.sub(r"\\item\b", "\n- ", text)
+    text = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", text)
+    text = text.replace("{", "").replace("}", "")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+class TailorLatexRequest(BaseModel):
+    latex_content: str
+    job_match_id: str | None = None
+    missing_keywords: list[str] | None = None
+
+
+@app.get("/api/resumes")
+def list_resumes(user_id: str = Depends(get_current_user_id)):
+    """List all saved resume versions for the current user with signed Storage URLs."""
+    supabase = get_supabase()
+    resp = (
+        supabase.table("resumes")
+        .select("*")
+        .eq("user_id", user_id)
+        .order("is_active", desc=True)
+        .order("created_at", desc=True)
+        .execute()
+    )
+    rows = resp.data or []
+    for row in rows:
+        row["pdf_url"] = None
+        if row.get("pdf_storage_path"):
+            try:
+                signed = supabase.storage.from_("resumes").create_signed_url(
+                    row["pdf_storage_path"], 3600
+                )
+                row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
+            except Exception as exc:
+                logger.warning("Signed URL error for %s: %s", row["id"], exc)
+    return {"resumes": rows}
+
+
+@app.post("/api/resumes")
+async def create_resume_version(
+    name: str = Form("Master Resume"),
+    latex_content: str = Form(""),
+    extracted_text: str = Form(""),
+    set_active: bool = Form(True),
+    pdf_file: UploadFile | None = File(default=None),
+    tex_file: UploadFile | None = File(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Save a resume version (PDF and/or LaTeX) to Supabase Storage 'resumes' bucket & Postgres."""
+    supabase = get_supabase()
+    resume_id = str(uuid.uuid4())
+    pdf_path: str | None = None
+    tex_path: str | None = None
+
+    final_latex = latex_content
+    final_text = extracted_text.strip()
+
+    if tex_file is not None:
+        tex_bytes = await tex_file.read()
+        if tex_bytes:
+            final_latex = tex_bytes.decode("utf-8", errors="replace")
+            tex_path = f"{user_id}/{resume_id}.tex"
+            try:
+                supabase.storage.from_("resumes").upload(
+                    tex_path, tex_bytes, {"content-type": "application/x-tex"}
+                )
+            except Exception as exc:
+                logger.warning("Storage upload (.tex) failed: %s", exc)
+                tex_path = None
+    elif final_latex.strip():
+        tex_path = f"{user_id}/{resume_id}.tex"
+        try:
+            supabase.storage.from_("resumes").upload(
+                tex_path, final_latex.encode("utf-8"), {"content-type": "application/x-tex"}
+            )
+        except Exception as exc:
+            logger.warning("Storage upload (.tex) failed: %s", exc)
+            tex_path = None
+
+    if pdf_file is not None:
+        pdf_bytes = await pdf_file.read()
+        if pdf_bytes:
+            if not final_text:
+                final_text = _extract_text_from_bytes(
+                    pdf_file.filename or "resume.pdf", pdf_bytes
+                ).strip()
+            pdf_path = f"{user_id}/{resume_id}.pdf"
+            try:
+                supabase.storage.from_("resumes").upload(
+                    pdf_path, pdf_bytes, {"content-type": "application/pdf"}
+                )
+            except Exception as exc:
+                logger.warning("Storage upload (.pdf) failed: %s", exc)
+                pdf_path = None
+
+    if not final_text and final_latex.strip():
+        final_text = _strip_latex_to_text(final_latex)
+
+    if set_active:
+        supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
+
+    insert_res = (
+        supabase.table("resumes")
+        .insert(
+            {
+                "id": resume_id,
+                "user_id": user_id,
+                "name": name.strip() or "Untitled Resume",
+                "pdf_storage_path": pdf_path,
+                "tex_storage_path": tex_path,
+                "latex_content": final_latex,
+                "extracted_text": final_text,
+                "is_active": set_active,
+            }
+        )
+        .execute()
+    )
+
+    if set_active and final_text:
+        supabase.table("user_profiles").update(
+            {
+                "resume_text": final_text,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("user_id", user_id).execute()
+
+    saved_row = insert_res.data[0]
+    saved_row["pdf_url"] = None
+    if pdf_path:
+        try:
+            signed = supabase.storage.from_("resumes").create_signed_url(pdf_path, 3600)
+            saved_row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
+        except Exception as exc:
+            logger.warning("Signed URL error after upload: %s", exc)
+
+    return {"resume": saved_row}
+
+
+@app.patch("/api/resumes/{resume_id}/activate")
+def activate_resume_version(resume_id: str, user_id: str = Depends(get_current_user_id)):
+    """Select a resume version as active and sync its plain extracted text to user_profiles."""
+    supabase = get_supabase()
+    target = (
+        supabase.table("resumes")
+        .select("*")
+        .eq("id", resume_id)
+        .eq("user_id", user_id)
+        .single()
+        .execute()
+    )
+    if not target.data:
+        raise HTTPException(status_code=404, detail="Resume version not found")
+
+    row = target.data
+    plain_text = (row.get("extracted_text") or "").strip()
+    if not plain_text and row.get("latex_content"):
+        plain_text = _strip_latex_to_text(row["latex_content"])
+
+    supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
+    updated = (
+        supabase.table("resumes")
+        .update(
+            {
+                "is_active": True,
+                "extracted_text": plain_text,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        .eq("id", resume_id)
+        .eq("user_id", user_id)
+        .execute()
+    )
+
+    if plain_text:
+        supabase.table("user_profiles").update(
+            {
+                "resume_text": plain_text,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("user_id", user_id).execute()
+
+    return {"resume": updated.data[0]}
+
+
+@app.delete("/api/resumes/{resume_id}")
+def delete_resume_version(resume_id: str, user_id: str = Depends(get_current_user_id)):
+    """Delete a resume version and remove its files from Supabase Storage."""
+    supabase = get_supabase()
+    target = (
+        supabase.table("resumes")
+        .select("pdf_storage_path, tex_storage_path")
+        .eq("id", resume_id)
+        .eq("user_id", user_id)
+        .single()
+        .execute()
+    )
+    if not target.data:
+        raise HTTPException(status_code=404, detail="Resume version not found")
+
+    paths = [p for p in [target.data.get("pdf_storage_path"), target.data.get("tex_storage_path")] if p]
+    if paths:
+        try:
+            supabase.storage.from_("resumes").remove(paths)
+        except Exception as exc:
+            logger.warning("Storage remove failed for %s: %s", resume_id, exc)
+
+    supabase.table("resumes").delete().eq("id", resume_id).eq("user_id", user_id).execute()
+    return {"deleted": True}
+
+
+@app.post("/api/resumes/tailor-latex")
+def tailor_latex_resume(
+    payload: TailorLatexRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Explicitly tailor LaTeX resume code for a target job's missing ATS keywords."""
+    cfg = get_settings()
+    if not cfg.GROQ_API_KEY:
+        raise HTTPException(status_code=500, detail="GROQ_API_KEY not configured")
+    if not payload.latex_content.strip():
+        raise HTTPException(status_code=400, detail="LaTeX content is empty")
+
+    supabase = get_supabase()
+    keywords = list(payload.missing_keywords or [])
+    job_title = ""
+    company = ""
+
+    if payload.job_match_id:
+        job_resp = (
+            supabase.table("job_matches")
+            .select("title, company, missing_keywords")
+            .eq("id", payload.job_match_id)
+            .eq("user_id", user_id)
+            .single()
+            .execute()
+        )
+        if job_resp.data:
+            job_title = job_resp.data.get("title", "")
+            company = job_resp.data.get("company", "")
+            keywords = job_resp.data.get("missing_keywords") or keywords
+
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from langchain_groq import ChatGroq
+
+    llm = ChatGroq(
+        api_key=cfg.GROQ_API_KEY,
+        model="openai/gpt-oss-120b",
+        temperature=0.2,
+    )
+    resp = llm.invoke(
+        [
+            SystemMessage(
+                content=(
+                    "You are an expert LaTeX resume editor. Return ONLY valid LaTeX source code (no markdown fences). "
+                    "Do NOT modify Education, Experience, Achievements, Open Source, or Projects sections. "
+                    "ONLY update the Skills section to add missing ATS keywords that are truthful to the candidate's background, "
+                    "preserving the exact LaTeX template structure and 1-page A4 fit."
+                )
+            ),
+            HumanMessage(
+                content=(
+                    f"Target Role: {job_title} at {company}\n"
+                    f"Missing ATS Keywords to weave in where truthful: {', '.join(keywords)}\n\n"
+                    f"Original LaTeX:\n{payload.latex_content[:12000]}"
+                )
+            ),
+        ]
+    )
+    tailored = str(resp.content).strip()
+    tailored = re.sub(r"^```(?:latex|tex)?\s*", "", tailored)
+    tailored = re.sub(r"\s*```$", "", tailored)
+    return {
+        "tailored_latex": tailored,
+        "extracted_text": _strip_latex_to_text(tailored),
+    }
+
+
+class CompileLatexRequest(BaseModel):
+    latex_content: str
+
+
+@app.post("/api/resumes/compile-latex")
+async def compile_latex_to_pdf(
+    payload: CompileLatexRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Compile LaTeX source into a real A4 PDF using LaTeX-on-HTTP (Overleaf-style)."""
+    if not payload.latex_content.strip():
+        raise HTTPException(status_code=400, detail="LaTeX content is empty")
+
+    import httpx
+
+    api_url = "https://latex.ytotech.com/builds/sync"
+    req_body = {
+        "compiler": "pdflatex",
+        "resources": [
+            {
+                "main": True,
+                "content": payload.latex_content,
+            }
+        ],
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(api_url, json=req_body)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LaTeX compiler unreachable: {exc}") from exc
+
+    if not resp.is_success:
+        detail = resp.text[:1500]
+        try:
+            err_json = resp.json()
+            detail = err_json.get("logs") or err_json.get("error") or detail
+        except Exception:
+            pass
+        raise HTTPException(status_code=422, detail=f"LaTeX compilation failed:\n{detail}")
+
+    return Response(content=resp.content, media_type="application/pdf")
+
+
 # --- Jobs & Application Answers ---
 @app.get("/api/jobs")
 def list_jobs(
@@ -306,11 +640,92 @@ def get_job_detail(job_id: str, user_id: str = Depends(get_current_user_id)):
         .order("created_at", desc=False)
         .execute()
     )
+    mapped_resp = (
+        supabase.table("resumes")
+        .select("*")
+        .eq("job_match_id", job_id)
+        .eq("user_id", user_id)
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    )
+    mapped_resume = mapped_resp.data[0] if mapped_resp.data else None
+    if mapped_resume and mapped_resume.get("pdf_storage_path"):
+        try:
+            signed = supabase.storage.from_("resumes").create_signed_url(
+                mapped_resume["pdf_storage_path"], 3600
+            )
+            mapped_resume["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
+        except Exception as exc:
+            logger.warning("Signed URL error for mapped resume: %s", exc)
+
     return {
         "job": job_resp.data,
         "answers": answers_resp.data or [],
         "messages": chat_resp.data or [],
+        "mapped_resume": mapped_resume,
     }
+
+
+@app.post("/api/jobs/{job_id}/resume-suggestions")
+def get_job_resume_suggestions(job_id: str, user_id: str = Depends(get_current_user_id)):
+    """Generate grounded resume edit suggestions for a specific job match."""
+    suggestions = generate_resume_suggestions(user_id=user_id, job_match_id=job_id)
+    return {"suggestions": suggestions}
+
+
+@app.post("/api/jobs/{job_id}/tailor-resume/stream")
+async def stream_tailor_resume_for_job(job_id: str, user_id: str = Depends(get_current_user_id)):
+    """Run LangGraph DAG + Reflection loop to edit, verify groundedness, check 1-page A4 fit, and store mapped resume."""
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    def emit(event: dict) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, event)
+
+    def run_sync() -> None:
+        try:
+            res = resume_tailor_graph.invoke(
+                {
+                    "user_id": user_id,
+                    "job_match_id": job_id,
+                    "job_match": {},
+                    "base_latex": "",
+                    "grounding_context": "",
+                    "suggestions": [],
+                    "tailored_latex": "",
+                    "grounded_score": "",
+                    "critique": "",
+                    "a4_fit": False,
+                    "page_count": 0,
+                    "pdf_bytes": None,
+                    "revision_count": 0,
+                    "saved_resume": {},
+                },
+                config={"configurable": {"emit": emit}},
+            )
+            emit({
+                "step": "complete",
+                "status": "done",
+                "message": "Tailored A4 resume verified, built, and mapped to this job session!",
+                "saved_resume": res.get("saved_resume"),
+            })
+        except Exception as exc:
+            logger.error("Tailor resume stream error: %s", exc)
+            emit({"step": "error", "status": "error", "message": str(exc)})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    loop.run_in_executor(None, run_sync)
+
+    async def event_generator():
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            yield f"data: {json.dumps(item)}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 @app.patch("/api/jobs/{job_id}")
@@ -341,8 +756,24 @@ def update_job(job_id: str, payload: JobUpdate, user_id: str = Depends(get_curre
 
 @app.delete("/api/jobs/{job_id}")
 def delete_job(job_id: str, user_id: str = Depends(get_current_user_id)):
-    """Permanently delete a retrieved job match (cascades to answers and chat)."""
+    """Permanently delete a job session, its mapped tailored resumes + Storage files, answers, and chat."""
     supabase = get_supabase()
+    mapped = (
+        supabase.table("resumes")
+        .select("id, pdf_storage_path, tex_storage_path")
+        .eq("job_match_id", job_id)
+        .eq("user_id", user_id)
+        .execute()
+    )
+    for row in mapped.data or []:
+        paths = [p for p in [row.get("pdf_storage_path"), row.get("tex_storage_path")] if p]
+        if paths:
+            try:
+                supabase.storage.from_("resumes").remove(paths)
+            except Exception as exc:
+                logger.warning("Storage cleanup failed for resume %s: %s", row["id"], exc)
+        supabase.table("resumes").delete().eq("id", row["id"]).eq("user_id", user_id).execute()
+
     resp = (
         supabase.table("job_matches")
         .delete()
@@ -589,3 +1020,334 @@ async def extract_resume_text(
         "text": text,
         "characters": len(text),
     }
+
+
+def _strip_latex_to_text(latex: str) -> str:
+    """Convert LaTeX resume source to clean plain text for agent context (saves tokens)."""
+    text = re.sub(r"%.*", "", latex)
+    text = re.sub(r"\\documentclass.*?\\begin\{document\}", "", text, flags=re.S)
+    text = text.replace(r"\end{document}", "")
+    text = re.sub(r"\\href\{[^}]*\}\{([^}]*)\}", r"\1", text)
+    text = re.sub(r"\\(?:textbf|textit|emph|underline|small|large|Large|LARGE|huge|scshape)\{([^}]*)\}", r"\1", text)
+    text = re.sub(r"\\(?:section|subsection|subsubsection)\*?\{([^}]*)\}", r"\n\n\1\n", text)
+    text = re.sub(r"\\item\b", "\n- ", text)
+    text = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", text)
+    text = text.replace("{", "").replace("}", "")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+class TailorLatexRequest(BaseModel):
+    latex_content: str
+    job_match_id: str | None = None
+    missing_keywords: list[str] | None = None
+
+
+@app.get("/api/resumes")
+def list_resumes(user_id: str = Depends(get_current_user_id)):
+    """List all saved resume versions for the current user with signed Storage URLs."""
+    supabase = get_supabase()
+    resp = (
+        supabase.table("resumes")
+        .select("*")
+        .eq("user_id", user_id)
+        .order("is_active", desc=True)
+        .order("created_at", desc=True)
+        .execute()
+    )
+    rows = resp.data or []
+    for row in rows:
+        row["pdf_url"] = None
+        if row.get("pdf_storage_path"):
+            try:
+                signed = supabase.storage.from_("resumes").create_signed_url(
+                    row["pdf_storage_path"], 3600
+                )
+                row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
+            except Exception as exc:
+                logger.warning("Signed URL error for %s: %s", row["id"], exc)
+    return {"resumes": rows}
+
+
+@app.post("/api/resumes")
+async def create_resume_version(
+    name: str = Form("Master Resume"),
+    latex_content: str = Form(""),
+    extracted_text: str = Form(""),
+    set_active: bool = Form(True),
+    pdf_file: UploadFile | None = File(default=None),
+    tex_file: UploadFile | None = File(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Save a resume version (PDF and/or LaTeX) to Supabase Storage 'resumes' bucket & Postgres."""
+    supabase = get_supabase()
+    resume_id = str(uuid.uuid4())
+    pdf_path: str | None = None
+    tex_path: str | None = None
+
+    final_latex = latex_content
+    final_text = extracted_text.strip()
+
+    if tex_file is not None:
+        tex_bytes = await tex_file.read()
+        if tex_bytes:
+            final_latex = tex_bytes.decode("utf-8", errors="replace")
+            tex_path = f"{user_id}/{resume_id}.tex"
+            try:
+                supabase.storage.from_("resumes").upload(
+                    tex_path, tex_bytes, {"content-type": "application/x-tex"}
+                )
+            except Exception as exc:
+                logger.warning("Storage upload (.tex) failed: %s", exc)
+                tex_path = None
+    elif final_latex.strip():
+        tex_path = f"{user_id}/{resume_id}.tex"
+        try:
+            supabase.storage.from_("resumes").upload(
+                tex_path, final_latex.encode("utf-8"), {"content-type": "application/x-tex"}
+            )
+        except Exception as exc:
+            logger.warning("Storage upload (.tex) failed: %s", exc)
+            tex_path = None
+
+    if pdf_file is not None:
+        pdf_bytes = await pdf_file.read()
+        if pdf_bytes:
+            if not final_text:
+                final_text = _extract_text_from_bytes(
+                    pdf_file.filename or "resume.pdf", pdf_bytes
+                ).strip()
+            pdf_path = f"{user_id}/{resume_id}.pdf"
+            try:
+                supabase.storage.from_("resumes").upload(
+                    pdf_path, pdf_bytes, {"content-type": "application/pdf"}
+                )
+            except Exception as exc:
+                logger.warning("Storage upload (.pdf) failed: %s", exc)
+                pdf_path = None
+
+    if not final_text and final_latex.strip():
+        final_text = _strip_latex_to_text(final_latex)
+
+    if set_active:
+        supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
+
+    insert_res = (
+        supabase.table("resumes")
+        .insert(
+            {
+                "id": resume_id,
+                "user_id": user_id,
+                "name": name.strip() or "Untitled Resume",
+                "pdf_storage_path": pdf_path,
+                "tex_storage_path": tex_path,
+                "latex_content": final_latex,
+                "extracted_text": final_text,
+                "is_active": set_active,
+            }
+        )
+        .execute()
+    )
+
+    if set_active and final_text:
+        supabase.table("user_profiles").update(
+            {
+                "resume_text": final_text,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("user_id", user_id).execute()
+
+    saved_row = insert_res.data[0]
+    saved_row["pdf_url"] = None
+    if pdf_path:
+        try:
+            signed = supabase.storage.from_("resumes").create_signed_url(pdf_path, 3600)
+            saved_row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
+        except Exception as exc:
+            logger.warning("Signed URL error after upload: %s", exc)
+
+    return {"resume": saved_row}
+
+
+@app.patch("/api/resumes/{resume_id}/activate")
+def activate_resume_version(resume_id: str, user_id: str = Depends(get_current_user_id)):
+    """Select a resume version as active and sync its plain extracted text to user_profiles."""
+    supabase = get_supabase()
+    target = (
+        supabase.table("resumes")
+        .select("*")
+        .eq("id", resume_id)
+        .eq("user_id", user_id)
+        .single()
+        .execute()
+    )
+    if not target.data:
+        raise HTTPException(status_code=404, detail="Resume version not found")
+
+    row = target.data
+    plain_text = (row.get("extracted_text") or "").strip()
+    if not plain_text and row.get("latex_content"):
+        plain_text = _strip_latex_to_text(row["latex_content"])
+
+    supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
+    updated = (
+        supabase.table("resumes")
+        .update(
+            {
+                "is_active": True,
+                "extracted_text": plain_text,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        .eq("id", resume_id)
+        .eq("user_id", user_id)
+        .execute()
+    )
+
+    if plain_text:
+        supabase.table("user_profiles").update(
+            {
+                "resume_text": plain_text,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("user_id", user_id).execute()
+
+    return {"resume": updated.data[0]}
+
+
+@app.delete("/api/resumes/{resume_id}")
+def delete_resume_version(resume_id: str, user_id: str = Depends(get_current_user_id)):
+    """Delete a resume version and remove its files from Supabase Storage."""
+    supabase = get_supabase()
+    target = (
+        supabase.table("resumes")
+        .select("pdf_storage_path, tex_storage_path")
+        .eq("id", resume_id)
+        .eq("user_id", user_id)
+        .single()
+        .execute()
+    )
+    if not target.data:
+        raise HTTPException(status_code=404, detail="Resume version not found")
+
+    paths = [p for p in [target.data.get("pdf_storage_path"), target.data.get("tex_storage_path")] if p]
+    if paths:
+        try:
+            supabase.storage.from_("resumes").remove(paths)
+        except Exception as exc:
+            logger.warning("Storage remove failed for %s: %s", resume_id, exc)
+
+    supabase.table("resumes").delete().eq("id", resume_id).eq("user_id", user_id).execute()
+    return {"deleted": True}
+
+
+@app.post("/api/resumes/tailor-latex")
+def tailor_latex_resume(
+    payload: TailorLatexRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Explicitly tailor LaTeX resume code for a target job's missing ATS keywords."""
+    cfg = get_settings()
+    if not cfg.GROQ_API_KEY:
+        raise HTTPException(status_code=500, detail="GROQ_API_KEY not configured")
+    if not payload.latex_content.strip():
+        raise HTTPException(status_code=400, detail="LaTeX content is empty")
+
+    supabase = get_supabase()
+    keywords = list(payload.missing_keywords or [])
+    job_title = ""
+    company = ""
+
+    if payload.job_match_id:
+        job_resp = (
+            supabase.table("job_matches")
+            .select("title, company, missing_keywords")
+            .eq("id", payload.job_match_id)
+            .eq("user_id", user_id)
+            .single()
+            .execute()
+        )
+        if job_resp.data:
+            job_title = job_resp.data.get("title", "")
+            company = job_resp.data.get("company", "")
+            keywords = job_resp.data.get("missing_keywords") or keywords
+
+    from langchain_core.messages import HumanMessage, SystemMessage
+    from langchain_groq import ChatGroq
+
+    llm = ChatGroq(
+        api_key=cfg.GROQ_API_KEY,
+        model="openai/gpt-oss-120b",
+        temperature=0.2,
+    )
+    resp = llm.invoke(
+        [
+            SystemMessage(
+                content=(
+                    "You are an expert LaTeX resume editor. Return ONLY valid LaTeX source code (no markdown fences). "
+                    "Do NOT modify Education, Experience, Achievements, Open Source, or Projects sections. "
+                    "ONLY update the Skills section to add missing ATS keywords that are truthful to the candidate's background, "
+                    "preserving the exact LaTeX template structure and 1-page A4 fit."
+                )
+            ),
+            HumanMessage(
+                content=(
+                    f"Target Role: {job_title} at {company}\n"
+                    f"Missing ATS Keywords to weave in where truthful: {', '.join(keywords)}\n\n"
+                    f"Original LaTeX:\n{payload.latex_content[:12000]}"
+                )
+            ),
+        ]
+    )
+    tailored = str(resp.content).strip()
+    tailored = re.sub(r"^```(?:latex|tex)?\s*", "", tailored)
+    tailored = re.sub(r"\s*```$", "", tailored)
+    return {
+        "tailored_latex": tailored,
+        "extracted_text": _strip_latex_to_text(tailored),
+    }
+
+
+class CompileLatexRequest(BaseModel):
+    latex_content: str
+
+
+@app.post("/api/resumes/compile-latex")
+async def compile_latex_to_pdf(
+    payload: CompileLatexRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Compile LaTeX source into a real A4 PDF using LaTeX-on-HTTP (Overleaf-style)."""
+    if not payload.latex_content.strip():
+        raise HTTPException(status_code=400, detail="LaTeX content is empty")
+
+    import httpx
+
+    api_url = "https://latex.ytotech.com/builds/sync"
+    req_body = {
+        "compiler": "pdflatex",
+        "resources": [
+            {
+                "main": True,
+                "content": payload.latex_content,
+            }
+        ],
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(api_url, json=req_body)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"LaTeX compiler unreachable: {exc}") from exc
+
+    if not resp.is_success:
+        detail = resp.text[:1500]
+        try:
+            err_json = resp.json()
+            detail = err_json.get("logs") or err_json.get("error") or detail
+        except Exception:
+            pass
+        raise HTTPException(status_code=422, detail=f"LaTeX compilation failed:\n{detail}")
+
+    return Response(content=resp.content, media_type="application/pdf")

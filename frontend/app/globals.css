@@ -62,3 +62,29 @@ body {
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 0;
+  }
+  body {
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  header,
+  .no-print {
+    display: none !important;
+  }
+  .print-resume-sheet {
+    box-shadow: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    width: 210mm !important;
+    min-height: 297mm !important;
+    max-width: none !important;
+    padding: 0.32in 0.5in 0.25in 0.5in !important;
+    margin: 0 auto !important;
+  }
+}

@@ -1,17 +1,21 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Play, Save, Sparkles, CheckCircle2, XCircle, Loader2, ShieldCheck } from "lucide-react";
+import { Play, Save, Sparkles, CheckCircle2, XCircle, Loader2, ShieldCheck, Plus, X, MapPin, Briefcase } from "lucide-react";
 import { supabase, type DigestLog } from "@/lib/supabase";
 import { streamPipelineRun, type PipelineEvent } from "@/lib/api";
 
 export default function SettingsPage() {
-  const [rolesInput, setRolesInput] = useState("");
+  const [roles, setRoles] = useState<string[]>([]);
+  const [roleDraft, setRoleDraft] = useState("");
+  const [locations, setLocations] = useState<string[]>([]);
+  const [locationDraft, setLocationDraft] = useState("");
   const [yearsExp, setYearsExp] = useState(0);
   const [minComp, setMinComp] = useState("");
   const [emailHourUtc, setEmailHourUtc] = useState(13);
   const [logs, setLogs] = useState<DigestLog[]>([]);
   const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
   const [running, setRunning] = useState(false);
   const [streamEvents, setStreamEvents] = useState<PipelineEvent[]>([]);
   const streamContainerRef = useRef<HTMLDivElement>(null);
@@ -27,7 +31,8 @@ export default function SettingsPage() {
       .single();
 
     if (profile) {
-      setRolesInput((profile.target_roles || []).join(", "));
+      setRoles(profile.target_roles || []);
+      setLocations(profile.preferred_locations || []);
       setYearsExp(profile.years_experience || 0);
       setMinComp(profile.min_compensation || "");
       setEmailHourUtc(profile.email_hour_utc ?? 13);
@@ -45,25 +50,62 @@ export default function SettingsPage() {
     load();
   }, []);
 
+  function addRole() {
+    const items = roleDraft
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s && !roles.includes(s));
+    if (items.length) setRoles((prev) => [...prev, ...items]);
+    setRoleDraft("");
+  }
+
+  function addLocation() {
+    const items = locationDraft
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s && !locations.includes(s));
+    if (items.length) setLocations((prev) => [...prev, ...items]);
+    setLocationDraft("");
+  }
+
   async function handleSave() {
     setSaving(true);
+    const pendingRoles = roleDraft
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s && !roles.includes(s));
+    const finalRoles = [...roles, ...pendingRoles];
+
+    const pendingLocs = locationDraft
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s && !locations.includes(s));
+    const finalLocs = [...locations, ...pendingLocs];
+
+    if (pendingRoles.length) {
+      setRoles(finalRoles);
+      setRoleDraft("");
+    }
+    if (pendingLocs.length) {
+      setLocations(finalLocs);
+      setLocationDraft("");
+    }
+
     const { data: userResp } = await supabase.auth.getUser();
     if (userResp.user) {
-      const targetRoles = rolesInput
-        .split(",")
-        .map((r) => r.trim())
-        .filter(Boolean);
-
       await supabase.from("user_profiles").upsert({
         user_id: userResp.user.id,
         email: userResp.user.email || "",
-        target_roles: targetRoles,
+        target_roles: finalRoles,
+        preferred_locations: finalLocs,
         years_experience: Number(yearsExp) || 0,
         min_compensation: minComp,
         email_hour_utc: Number(emailHourUtc) || 13,
         onboarding_completed: true,
         updated_at: new Date().toISOString(),
       });
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2000);
     }
     setSaving(false);
   }
@@ -184,19 +226,101 @@ export default function SettingsPage() {
         </div>
       )}
 
-      <div className="slush-card space-y-4 p-6">
+      <div className="slush-card space-y-5 p-6">
         <h2 className="text-lg font-bold">Search Preferences</h2>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div className="sm:col-span-2">
-            <label className="mb-1.5 block text-xs font-semibold text-slushStone">
-              Target Roles (comma-separated)
+        <div className="grid gap-5 sm:grid-cols-2">
+          {/* Multiple Target Roles */}
+          <div className="sm:col-span-2 space-y-2">
+            <label className="flex items-center gap-1.5 text-xs font-semibold text-slushStone">
+              <Briefcase className="h-3.5 w-3.5 text-slushBlue" />
+              Target Roles (add multiple — all searched simultaneously)
             </label>
-            <input
-              value={rolesInput}
-              onChange={(e) => setRolesInput(e.target.value)}
-              className="w-full rounded-full border border-black/15 px-4 py-2.5 text-sm outline-none focus:border-slushBlue"
-            />
+            <div className="flex flex-wrap gap-2">
+              {roles.map((r) => (
+                <span
+                  key={r}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-slushBlueTint px-3.5 py-1.5 text-xs font-bold text-slushBlueDeep"
+                >
+                  {r}
+                  <button
+                    type="button"
+                    onClick={() => setRoles((prev) => prev.filter((x) => x !== r))}
+                    className="rounded-full hover:text-black"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <input
+                value={roleDraft}
+                onChange={(e) => setRoleDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addRole();
+                  }
+                }}
+                placeholder="Add role (e.g., AI Engineer, Backend Intern) and press Enter"
+                className="flex-1 rounded-full border border-black/15 px-4 py-2.5 text-sm outline-none focus:border-slushBlue"
+              />
+              <button
+                type="button"
+                onClick={addRole}
+                className="slush-pill inline-flex items-center gap-1 rounded-full bg-slushBlueTint px-4 py-2.5 text-xs font-bold text-slushBlueDeep hover:bg-slushBlue hover:text-white"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add
+              </button>
+            </div>
           </div>
+
+          {/* Preferred Locations */}
+          <div className="sm:col-span-2 space-y-2">
+            <label className="flex items-center gap-1.5 text-xs font-semibold text-slushStone">
+              <MapPin className="h-3.5 w-3.5 text-slushPurple" />
+              Preferred Locations (e.g., Bangalore, Hyderabad, Remote)
+            </label>
+            <div className="flex flex-wrap gap-2">
+              {locations.map((loc) => (
+                <span
+                  key={loc}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-slushVioletTint px-3.5 py-1.5 text-xs font-bold text-slushPurple"
+                >
+                  {loc}
+                  <button
+                    type="button"
+                    onClick={() => setLocations((prev) => prev.filter((x) => x !== loc))}
+                    className="rounded-full hover:text-black"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <input
+                value={locationDraft}
+                onChange={(e) => setLocationDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addLocation();
+                  }
+                }}
+                placeholder="Add location (e.g., Bangalore, Remote) and press Enter"
+                className="flex-1 rounded-full border border-black/15 px-4 py-2.5 text-sm outline-none focus:border-slushBlue"
+              />
+              <button
+                type="button"
+                onClick={addLocation}
+                className="slush-pill inline-flex items-center gap-1 rounded-full bg-slushVioletTint px-4 py-2.5 text-xs font-bold text-slushPurple hover:bg-slushPurple hover:text-white"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add
+              </button>
+            </div>
+          </div>
+
           <div>
             <label className="mb-1.5 block text-xs font-semibold text-slushStone">
               Years of Experience
@@ -240,7 +364,7 @@ export default function SettingsPage() {
             className="slush-pill flex items-center gap-1.5 rounded-full bg-black px-5 py-2.5 text-xs font-semibold text-white hover:bg-slushBlue disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
-            {saving ? "Saving..." : "Save Preferences"}
+            {savedNotice ? "Saved!" : saving ? "Saving..." : "Save Preferences"}
           </button>
         </div>
       </div>

@@ -50,8 +50,9 @@ class SearchPlanResult(BaseModel):
     )
     search_queries: list[str] = Field(
         description=(
-            "4 targeted web search queries for Tavily targeting specific open postings on "
-            "Greenhouse, Lever, Ashby, YC Jobs, and startup career pages."
+            "5 targeted web search queries for Tavily targeting specific open postings on "
+            "Greenhouse/Lever/Ashby, LinkedIn (linkedin.com/jobs or hiring posts), X.com (x.com hiring posts), "
+            "YC Jobs, Wellfound, and other reputable job portals."
         )
     )
 
@@ -119,6 +120,7 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
     settings = get_settings()
     profile = state["user_profile"]
     roles = profile.get("target_roles") or ["AI Engineer", "Software Engineer"]
+    locations = profile.get("preferred_locations") or ["Remote"]
     exp = profile.get("years_experience", 0)
     min_comp = profile.get("min_compensation") or "Paid / Competitive"
     resume_text = profile.get("resume_text") or ""
@@ -126,13 +128,20 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
     _emit(config, {
         "step": "plan",
         "status": "thinking",
-        "message": "Reading your Master Resume & preferences to draft a tailored opportunity research prompt...",
+        "message": (
+            f"Reading your Master Resume for {len(roles)} role(s) ({', '.join(roles)}) "
+            f"in {', '.join(locations)}..."
+        ),
     })
 
     if not settings.GROQ_API_KEY:
+        joined_roles = " OR ".join(f'"{r}"' for r in roles[:3])
+        joined_locs = " OR ".join(f'"{l}"' for l in locations[:3])
         fallback_queries = [
-            f'("{r}") (site:boards.greenhouse.io OR site:jobs.lever.co OR site:ashbyhq.com OR site:ycombinator.com/companies)'
-            for r in roles[:3]
+            f"({joined_roles}) ({joined_locs}) (site:boards.greenhouse.io OR site:jobs.lever.co OR site:ashbyhq.com)",
+            f"({joined_roles}) ({joined_locs}) (site:linkedin.com/jobs OR site:linkedin.com/posts)",
+            f'({joined_roles}) ("hiring" OR "apply" OR "DM") ({joined_locs}) site:x.com',
+            f"({joined_roles}) ({joined_locs}) (site:ycombinator.com/companies OR site:wellfound.com OR site:internshala.com)",
         ]
         return {"search_plan": {}, "search_queries": fallback_queries}
 
@@ -150,10 +159,12 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         "   - Prioritize locations from their resume/preferences (e.g. India: Bangalore, Hyderabad, Remote if applicable)\n"
         "   - Extract their exact degree/graduation year, technical skills, and deployed projects from the resume\n"
         "   - Enforce strict verification: real open roles only, exclude expired/generic portals, verify experience level matches\n"
-        "2) Generate 4 high-signal web search queries for Tavily targeting specific open postings on:\n"
-        "   - site:boards.greenhouse.io OR site:jobs.lever.co OR site:ashbyhq.com\n"
-        "   - site:ycombinator.com/companies or YC startups hiring\n"
-        "   - Startup career pages matching their core skills and location/remote preference."
+        "2) Generate 5 high-signal web search queries for Tavily covering ALL of these channels:\n"
+        "   - Query 1: ATS boards (site:boards.greenhouse.io OR site:jobs.lever.co OR site:ashbyhq.com)\n"
+        "   - Query 2: LinkedIn jobs & hiring posts (site:linkedin.com/jobs OR site:linkedin.com/posts)\n"
+        "   - Query 3: X.com / Twitter founder & engineering hiring posts (site:x.com \"hiring\")\n"
+        "   - Query 4: YC & startup portals (site:ycombinator.com/companies OR site:wellfound.com)\n"
+        "   - Query 5: Regional/general job portals (site:internshala.com OR site:naukri.com OR site:cutshort.io OR startup career pages)"
     )
 
     try:
@@ -162,7 +173,8 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
                 SystemMessage(content=system_prompt),
                 HumanMessage(
                     content=(
-                        f"Target Roles: {roles}\n"
+                        f"Target Roles (search all): {roles}\n"
+                        f"Preferred Locations: {locations}\n"
                         f"Years of Experience: {exp}\n"
                         f"Min Compensation: {min_comp}\n\n"
                         f"Master Resume:\n{resume_text[:5000] or 'No resume pasted yet.'}"
@@ -180,7 +192,7 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         })
         return {
             "search_plan": plan.model_dump(),
-            "search_queries": plan.search_queries[:4],
+            "search_queries": plan.search_queries[:6],
         }
     except Exception as exc:
         logger.warning("Search plan drafting failed (%s); using default queries", exc)
@@ -222,7 +234,7 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     discovered_urls: list[str] = []
     seen = set(existing_urls)
 
-    for query in queries[:4]:
+    for query in queries[:6]:
         _emit(config, {
             "step": "discover",
             "status": "thinking",
@@ -243,11 +255,11 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
                 "message": f"Search error: {exc}",
             })
 
-    selected = discovered_urls[:6]
+    selected = discovered_urls[:8]
     _emit(config, {
         "step": "discover",
         "status": "done",
-        "message": f"Discovered {len(selected)} new unique opportunity URL(s) after deduplication.",
+        "message": f"Discovered {len(selected)} new unique opportunity URL(s) across ATS, LinkedIn, X.com & job portals.",
     })
     return {"search_urls": selected}
 
@@ -270,7 +282,7 @@ def extract_jds(state: PipelineState, config: RunnableConfig) -> dict:
     extracted: list[dict] = []
 
     try:
-        res = tavily.extract(urls=urls[:6])
+        res = tavily.extract(urls=urls[:8])
         for item in res.get("results", []):
             raw_content = item.get("raw_content") or item.get("content") or ""
             url = item.get("url", "")
@@ -323,6 +335,7 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     criteria = (
         f"Candidate Summary: {plan_summary}\n"
         f"Target roles: {profile.get('target_roles')}\n"
+        f"Preferred locations: {profile.get('preferred_locations') or ['Any / Remote']}\n"
         f"Candidate years of experience: {profile.get('years_experience')}\n"
         f"Minimum compensation: {profile.get('min_compensation') or 'Any'}"
     )

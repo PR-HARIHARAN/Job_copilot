@@ -1,30 +1,81 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { useParams } from "next/navigation";
-import { Send, Sparkles, Copy, Check, ExternalLink, Plus } from "lucide-react";
-import { apiFetch, streamJobChat } from "@/lib/api";
-import type { ApplicationAnswer, ChatMessage, JobMatch } from "@/lib/supabase";
+import { useParams, useRouter } from "next/navigation";
+import {
+  Send,
+  Sparkles,
+  Copy,
+  Check,
+  ExternalLink,
+  Plus,
+  Trash2,
+  Wand2,
+  Loader2,
+  CheckCircle2,
+  AlertTriangle,
+  Download,
+  FileText,
+  Eye,
+} from "lucide-react";
+import { PdfViewerModal, type PdfViewerTarget } from "@/components/PdfViewerModal";
+import {
+  apiFetch,
+  fetchJobResumeSuggestions,
+  streamJobChat,
+  streamTailorResume,
+  type TailorEvent,
+} from "@/lib/api";
+import type {
+  ApplicationAnswer,
+  ChatMessage,
+  JobMatch,
+  ResumeVersion,
+} from "@/lib/supabase";
 
 export default function JobCopilotPage() {
   const { id } = useParams<{ id: string }>();
+  const router = useRouter();
   const [job, setJob] = useState<JobMatch | null>(null);
   const [answers, setAnswers] = useState<ApplicationAnswer[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [mappedResume, setMappedResume] = useState<ResumeVersion | null>(null);
+
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [loadingSuggestions, setLoadingSuggestions] = useState(false);
+
+  const [tailoring, setTailoring] = useState(false);
+  const [tailorEvents, setTailorEvents] = useState<TailorEvent[]>([]);
+
   const [input, setInput] = useState("");
   const [customQuestion, setCustomQuestion] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [popupTarget, setPopupTarget] = useState<PdfViewerTarget | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!id) return;
-    apiFetch<{ job: JobMatch; answers: ApplicationAnswer[]; messages: ChatMessage[] }>(
-      `/api/jobs/${id}`
-    ).then((res) => {
+    apiFetch<{
+      job: JobMatch;
+      answers: ApplicationAnswer[];
+      messages: ChatMessage[];
+      mapped_resume: ResumeVersion | null;
+    }>(`/api/jobs/${id}`).then((res) => {
       setJob(res.job);
       setAnswers(res.answers);
       setMessages(res.messages);
+      setMappedResume(res.mapped_resume);
+      if (res.job.resume_suggestions && res.job.resume_suggestions.length > 0) {
+        setSuggestions(res.job.resume_suggestions);
+      } else {
+        setLoadingSuggestions(true);
+        fetchJobResumeSuggestions(id)
+          .then(setSuggestions)
+          .catch(() => {})
+          .finally(() => setLoadingSuggestions(false));
+      }
     });
   }, [id]);
 
@@ -92,6 +143,44 @@ export default function JobCopilotPage() {
     }
   }
 
+  async function handleMakeResumeChanges() {
+    if (!id || tailoring) return;
+    setTailoring(true);
+    setTailorEvents([]);
+    try {
+      await streamTailorResume(id, (evt) => {
+        setTailorEvents((prev) => [...prev, evt]);
+        if (evt.saved_resume) {
+          setMappedResume(evt.saved_resume);
+        }
+      });
+    } catch (err) {
+      setTailorEvents((prev) => [
+        ...prev,
+        { step: "error", status: "error", message: (err as Error).message },
+      ]);
+    } finally {
+      setTailoring(false);
+    }
+  }
+
+  async function handleRejectAndDeleteSession() {
+    if (!id || deleting) return;
+    const confirmed = window.confirm(
+      "Reject & delete this job session? This will permanently remove the job, chat history, draft answers, and any tailored resume mapped to this session."
+    );
+    if (!confirmed) return;
+
+    setDeleting(true);
+    try {
+      await apiFetch(`/api/jobs/${id}`, { method: "DELETE" });
+      router.push("/scraped");
+    } catch (err) {
+      alert((err as Error).message);
+      setDeleting(false);
+    }
+  }
+
   async function saveAnswer(answerId: string, text: string) {
     await apiFetch(`/api/answers/${answerId}`, {
       method: "PATCH",
@@ -133,7 +222,7 @@ export default function JobCopilotPage() {
             Compensation: {job.compensation || "Not listed"}
           </p>
           <p className="mt-3 text-sm leading-relaxed text-black/80">{job.summary}</p>
-          <div className="mt-5">
+          <div className="mt-5 flex flex-wrap items-center gap-2">
             <a
               href={job.url}
               target="_blank"
@@ -142,6 +231,14 @@ export default function JobCopilotPage() {
             >
               Apply on {job.source_ats} <ExternalLink className="h-3.5 w-3.5" />
             </a>
+            <button
+              onClick={handleRejectAndDeleteSession}
+              disabled={deleting}
+              className="slush-pill inline-flex items-center gap-1.5 rounded-full border border-slushOrange/30 bg-slushOrange/10 px-4 py-2.5 text-xs font-bold text-slushOrange hover:bg-slushOrange hover:text-white disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {deleting ? "Deleting..." : "Reject & Delete Session"}
+            </button>
           </div>
         </div>
 
@@ -168,6 +265,105 @@ export default function JobCopilotPage() {
               <span className="text-xs text-slushStone">No major ATS gaps detected.</span>
             )}
           </div>
+        </div>
+
+        {/* Resume Suggestions & LangGraph Tailored A4 Resume Builder */}
+        <div className="slush-card space-y-4 p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="flex items-center gap-1.5 text-sm font-bold">
+                <FileText className="h-4 w-4 text-slushBlue" />
+                Resume Suggestions &amp; A4 Builder
+              </h2>
+              <p className="text-xs text-slushStone">
+                Grounded in your Knowledge Base &amp; saved resumes · verified for 1-page A4 fit.
+              </p>
+            </div>
+            <button
+              onClick={handleMakeResumeChanges}
+              disabled={tailoring}
+              className="slush-pill inline-flex items-center gap-1.5 rounded-full bg-slushBlue px-4 py-2 text-xs font-bold text-white hover:bg-slushBlueDeep disabled:opacity-50"
+            >
+              {tailoring ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Wand2 className="h-3.5 w-3.5" />
+              )}
+              {tailoring ? "Tailoring & Checking A4..." : "Make Changes & Build A4"}
+            </button>
+          </div>
+
+          {loadingSuggestions ? (
+            <p className="text-xs text-slushStone">Analyzing grounded resume improvements...</p>
+          ) : suggestions.length > 0 ? (
+            <ul className="space-y-1.5 rounded-[20px] bg-slushBlueTint/35 p-4 text-xs text-black/85">
+              {suggestions.map((s, idx) => (
+                <li key={idx} className="flex items-start gap-2">
+                  <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-slushBlue" />
+                  <span>{s}</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+
+          {tailorEvents.length > 0 && (
+            <div className="space-y-1.5 rounded-[20px] bg-slushVioletTint/60 p-3.5 text-xs">
+              {tailorEvents.map((evt, idx) => (
+                <div key={idx} className="flex items-start gap-2">
+                  {evt.status === "error" || evt.status === "warning" ? (
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slushOrange" />
+                  ) : evt.status === "done" ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slushGreen" />
+                  ) : (
+                    <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-slushPurple" />
+                  )}
+                  <span className="text-black/85">
+                    <strong className="uppercase">[{evt.step}]</strong> {evt.message}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {mappedResume && (mappedResume.pdf_url || mappedResume.latex_content) && (
+            <div className="space-y-3 pt-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="rounded-full bg-slushGreenTint px-3 py-1 text-[11px] font-bold text-black">
+                  Tailored Resume Mapped: {mappedResume.name}
+                </span>
+                {mappedResume.pdf_url && (
+                  <a
+                    href={mappedResume.pdf_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="slush-pill inline-flex items-center gap-1 rounded-full bg-black px-3.5 py-1.5 text-[11px] font-bold text-white hover:bg-slushBlue"
+                  >
+                    <Download className="h-3 w-3" /> Download PDF
+                  </a>
+                )}
+              </div>
+              {mappedResume.pdf_url ? (
+                <iframe
+                  src={mappedResume.pdf_url}
+                  title="Job Tailored A4 Resume PDF"
+                  className="h-[540px] w-full rounded-[20px] border border-black/10 bg-white"
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPopupTarget({
+                      title: mappedResume.name,
+                      latexContent: mappedResume.latex_content,
+                    })
+                  }
+                  className="flex w-full items-center justify-center gap-2 rounded-[20px] border border-dashed border-slushBlue/40 bg-slushBlueTint/30 p-6 text-xs font-bold text-slushBlueDeep hover:bg-slushBlueTint/60"
+                >
+                  <Eye className="h-4 w-4" /> Click to View &amp; Compile Mapped A4 PDF
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Paste Custom Question */}
@@ -234,12 +430,12 @@ export default function JobCopilotPage() {
       </div>
 
       {/* Right Pane: Streaming Chat */}
-      <div className="slush-card flex h-[calc(100vh-140px)] flex-col overflow-hidden lg:col-span-6">
+      <div className="slush-card flex h-[calc(100vh-140px)] flex-col overflow-hidden lg:sticky lg:top-24 lg:col-span-6">
         <div className="flex items-center gap-2 border-b border-black/10 bg-slushBlue px-6 py-4 text-white">
           <Sparkles className="h-4 w-4" />
           <span className="text-sm font-bold">LangGraph Job Copilot</span>
           <span className="ml-auto rounded-full bg-white/20 px-3 py-0.5 text-[11px] font-semibold">
-            RAG · Global KB + Resume
+            RAG · Global KB + All Resumes
           </span>
         </div>
 
@@ -292,6 +488,8 @@ export default function JobCopilotPage() {
           </button>
         </form>
       </div>
+
+      <PdfViewerModal target={popupTarget} onClose={() => setPopupTarget(null)} />
     </div>
   );
 }
