@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { Trash2 } from "lucide-react";
 import { supabase, type JobMatch, type JobStatus } from "@/lib/supabase";
 import { apiFetch } from "@/lib/api";
 
@@ -40,6 +41,15 @@ export default function ApplicationsPage() {
       method: "PATCH",
       body: JSON.stringify({ notes }),
     });
+  }
+
+  async function deleteSession(jobId: string) {
+    const confirmed = window.confirm(
+      "Delete this job session? This will permanently remove the job, chat history, draft answers, and any tailored resume mapped to it."
+    );
+    if (!confirmed) return;
+    await apiFetch(`/api/jobs/${jobId}`, { method: "DELETE" });
+    setJobs((prev) => prev.filter((j) => j.id !== jobId));
   }
 
   return (
@@ -88,19 +98,30 @@ export default function ApplicationsPage() {
                       {job.title}
                     </Link>
 
-                    <select
-                      value={job.status}
-                      onChange={(e) =>
-                        updateStatus(job.id, e.target.value as JobStatus)
-                      }
-                      className="w-full rounded-full border border-black/10 bg-white px-3 py-1.5 text-xs font-semibold outline-none"
-                    >
-                      {STATUSES.map((s) => (
-                        <option key={s.key} value={s.key}>
-                          {s.label}
-                        </option>
-                      ))}
-                    </select>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={job.status}
+                        onChange={(e) =>
+                          updateStatus(job.id, e.target.value as JobStatus)
+                        }
+                        className="flex-1 rounded-full border border-black/10 bg-white px-3 py-1.5 text-xs font-semibold outline-none"
+                      >
+                        {STATUSES.map((s) => (
+                          <option key={s.key} value={s.key}>
+                            {s.label}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => deleteSession(job.id)}
+                        className="slush-pill inline-flex items-center gap-1 rounded-full border border-slushOrange/30 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slushOrange hover:bg-slushOrange hover:text-white"
+                        title="Delete session & mapped resume"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        {job.status === "rejected" ? "Delete" : ""}
+                      </button>
+                    </div>
 
                     <input
                       defaultValue={job.notes}

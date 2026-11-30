@@ -444,6 +444,7 @@ export default function ResumePage() {
                       type="button"
                       onClick={() =>
                         setPopupTarget({
+                          id: r.id,
                           title: r.name,
                           pdfUrl: r.pdf_url,
                           latexContent: r.latex_content,
@@ -737,7 +738,18 @@ export default function ResumePage() {
         </div>
       )}
 
-      <PdfViewerModal target={popupTarget} onClose={() => setPopupTarget(null)} />
+      <PdfViewerModal
+        target={popupTarget}
+        compareOptions={resumes
+          .filter((r) => r.pdf_url || r.latex_content)
+          .map((r) => ({
+            id: r.id,
+            title: r.name,
+            pdfUrl: r.pdf_url,
+            latexContent: r.latex_content,
+          }))}
+        onClose={() => setPopupTarget(null)}
+      />
     </div>
   );
 }

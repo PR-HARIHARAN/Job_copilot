@@ -43,7 +43,10 @@ def _strip_latex_to_text(latex: str) -> str:
 
 class ResumeSuggestionsOutput(BaseModel):
     suggestions: list[str] = Field(
-        description="3-5 concrete, grounded bullet/section edits to address missing ATS keywords using only real projects/KB."
+        description="3-5 concrete Skills-section additions (including adjacent learnable technologies) grounded in the candidate's background. Plain text only, no asterisks or bullets."
+    )
+    low_weight_skills: list[str] = Field(
+        description="Up to 6 skills currently in the candidate's Skills section that add the least weightage for this specific role and can be safely removed to keep the resume 1 A4 page."
     )
 
 
@@ -59,6 +62,8 @@ class GroundednessVerdict(BaseModel):
 class TailorState(TypedDict):
     user_id: str
     job_match_id: str
+    skills_to_add: list[str]
+    skills_to_remove: list[str]
     job_match: dict
     base_latex: str
     grounding_context: str
@@ -157,27 +162,30 @@ def _load_grounding_bundle(user_id: str, job_match_id: str) -> tuple[dict, str, 
     return job, base_latex, grounding_context
 
 
-def generate_resume_suggestions(user_id: str, job_match_id: str) -> list[str]:
-    """Generate and cache concrete, grounded resume edit suggestions for a job match."""
+def generate_resume_suggestions(user_id: str, job_match_id: str) -> dict:
+    """Generate and cache Skills-section additions + low-weight skills that can be removed for 1-page A4 fit."""
     settings = get_settings()
     supabase = get_supabase()
     job, _base_latex, grounding_context = _load_grounding_bundle(user_id, job_match_id)
 
     if not job:
-        return []
+        return {"suggestions": [], "low_weight_skills": []}
 
-    cached = job.get("resume_suggestions") or []
-    if cached:
-        return cached
+    cached = job.get("resume_suggestions")
+    if isinstance(cached, dict) and cached.get("suggestions"):
+        return {
+            "suggestions": cached.get("suggestions", []),
+            "low_weight_skills": cached.get("low_weight_skills", []),
+        }
 
     if not settings.GROQ_API_KEY:
-        return []
+        return {"suggestions": [], "low_weight_skills": []}
 
     llm = ChatGroq(
         api_key=settings.GROQ_API_KEY,
         model="openai/gpt-oss-20b",
         temperature=0.2,
-    ).with_structured_output(ResumeSuggestionsOutput)
+    ).with_structured_output(ResumeSuggestionsOutput, method="json_schema")
 
     missing_kw = ", ".join(job.get("missing_keywords") or [])
     res: ResumeSuggestionsOutput = llm.invoke(
@@ -185,9 +193,9 @@ def generate_resume_suggestions(user_id: str, job_match_id: str) -> list[str]:
             SystemMessage(
                 content=(
                     "You are a senior technical resume coach. Do NOT suggest rewriting Experience, Education, "
-                    "Achievements, or Project bullets. ONLY suggest which missing ATS keywords should be added "
-                    "to the Skills section (grouped by category, e.g., AI Infrastructure, Machine Learning, Languages) "
-                    "using ONLY skills grounded in the candidate's saved resumes and Global Knowledge Base. "
+                    "Achievements, or Project bullets. ONLY suggest:\n"
+                    "1) Missing ATS keywords (or adjacent/learnable technologies closely related to their stack) to add to the Skills section.\n"
+                    "2) Up to 6 low-weightage skills currently in their Skills section that don't help for this specific role and can be removed to guarantee a 1-page A4 fit.\n"
                     "Return plain text strings without markdown asterisks (*) or leading bullet symbols."
                 )
             ),
@@ -202,14 +210,16 @@ def generate_resume_suggestions(user_id: str, job_match_id: str) -> list[str]:
     )
 
     suggestions = [re.sub(r"^[•\-\*]\s*", "", s).replace("*", "").strip() for s in res.suggestions[:5]]
+    low_weight = [s.strip() for s in res.low_weight_skills[:6] if s.strip()]
+    payload = {"suggestions": suggestions, "low_weight_skills": low_weight}
     try:
-        supabase.table("job_matches").update({"resume_suggestions": suggestions}).eq(
+        supabase.table("job_matches").update({"resume_suggestions": payload}).eq(
             "id", job_match_id
         ).eq("user_id", user_id).execute()
     except Exception as exc:
         logger.warning("Could not cache resume_suggestions: %s", exc)
 
-    return suggestions
+    return payload
 
 
 def retrieve_grounding_context_node(state: TailorState, config: RunnableConfig) -> dict:
@@ -227,14 +237,20 @@ def retrieve_grounding_context_node(state: TailorState, config: RunnableConfig) 
             "No LaTeX (.tex) resume found. Please save a LaTeX template in /resume -> Overleaf LaTeX Studio first."
         )
 
-    suggestions = job.get("resume_suggestions") or []
-    if not suggestions:
-        suggestions = generate_resume_suggestions(state["user_id"], state["job_match_id"])
+    raw_cached = job.get("resume_suggestions")
+    if isinstance(raw_cached, dict) and raw_cached.get("suggestions"):
+        suggestions = raw_cached.get("suggestions", [])
+    elif isinstance(raw_cached, list) and raw_cached:
+        suggestions = raw_cached
+    else:
+        suggestions = generate_resume_suggestions(state["user_id"], state["job_match_id"]).get("suggestions", [])
 
+    add_count = len(state.get("skills_to_add") or [])
+    rem_count = len(state.get("skills_to_remove") or [])
     _emit(config, {
         "step": "retrieve",
         "status": "done",
-        "message": f"Loaded grounding context & {len(suggestions)} resume suggestion(s).",
+        "message": f"Loaded grounding context ({add_count} skill(s) selected to add, {rem_count} to remove).",
     })
     return {
         "job_match": job,
@@ -267,15 +283,17 @@ def edit_latex_resume_node(state: TailorState, config: RunnableConfig) -> dict:
         temperature=0.2,
     )
 
-    missing_kw = ", ".join(job.get("missing_keywords") or [])
-    suggestions_str = "\n".join(f"- {s}" for s in (state.get("suggestions") or []))
+    add_skills = state.get("skills_to_add") or []
+    remove_skills = state.get("skills_to_remove") or []
+    add_str = ", ".join(add_skills) or "None (do NOT add any new skills)"
+    remove_str = ", ".join(remove_skills) or "None"
 
     prompt = (
         f"Target Role: {job.get('title')} at {job.get('company')}\n"
-        f"Missing ATS Keywords: {missing_kw}\n\n"
-        f"Approved Suggestions:\n{suggestions_str}\n\n"
+        f"Skills User Selected to ADD (ONLY add these): {add_str}\n"
+        f"Skills User Selected to REMOVE (drop these from Skills section): {remove_str}\n\n"
         f"Previous Critique to Fix: {critique or 'None'}\n\n"
-        f"### GROUNDING CONTEXT (ONLY USE FACTS FROM HERE)\n{state['grounding_context'][:7000]}\n\n"
+        f"### GROUNDING CONTEXT\n{state['grounding_context'][:7000]}\n\n"
         f"### ORIGINAL LATEX TEMPLATE (PRESERVE A4 GEOMETRY & STRUCTURE)\n"
         f"{state.get('tailored_latex') or state['base_latex']}"
     )
@@ -287,9 +305,12 @@ def edit_latex_resume_node(state: TailorState, config: RunnableConfig) -> dict:
                     "You are a precision LaTeX resume editor. Return ONLY valid LaTeX source code (no markdown fences).\n"
                     "STRICT RULES:\n"
                     "1) DO NOT modify, reword, or remove any text in Header, Education, Experience, Achievements, Open Source, or Projects sections. Keep them 100% verbatim.\n"
-                    "2) ONLY update the Skills section (\\section*{Skills} / \\section{Skills}) by adding missing ATS keywords that are strictly grounded in the candidate's saved resumes, coursework, or Knowledge Base.\n"
-                    "3) Preserve the exact A4 \\geometry, packages, and formatting so the compiled PDF fits strictly on 1 A4 page.\n"
-                    "4) If a previous critique mentions page overflow (>1 page), keep the Skills additions concise so it fits on 1 A4 page."
+                    "2) DO NOT create any new \\section, \\subsection, or new category line in Skills.\n"
+                    "3) Update ONLY the existing lines inside \\section*{Skills} / \\section{Skills} IN-PLACE:\n"
+                    "   - Insert ONLY the skills listed under 'Skills User Selected to ADD' inline into the most relevant existing category line (e.g. Languages:, Backend & Systems:, AI Infrastructure:, Machine Learning:, Cloud & Infra:).\n"
+                    "   - Remove the exact skills listed under 'Skills User Selected to REMOVE' from their existing lines.\n"
+                    "   - Keep the total number of lines in the Skills section equal to or fewer than the original so it never spills to page 2.\n"
+                    "4) Preserve A4 \\geometry and alignment. If a previous critique mentions >1 page overflow, shorten/merge Skills items in-place or slightly reduce \\geometry top/bottom margins by 0.04in and itemsep to 0.5pt so the compiled PDF fits strictly on 1 A4 page."
                 )
             ),
             HumanMessage(content=prompt),
@@ -321,17 +342,19 @@ def groundedness_verifier_node(state: TailorState, config: RunnableConfig) -> di
         api_key=settings.GROQ_API_KEY,
         model="openai/gpt-oss-20b",
         temperature=0,
-    ).with_structured_output(GroundednessVerdict)
+    ).with_structured_output(GroundednessVerdict, method="json_schema")
 
     plain_tailored = _strip_latex_to_text(state["tailored_latex"])
     verdict: GroundednessVerdict = llm.invoke(
         [
             SystemMessage(
                 content=(
-                    "You are a strict Groundedness Verifier. Compare the Tailored Resume against the Grounding Context "
-                    "(saved resumes + Knowledge Base). Verify that ONLY the Skills section was updated and every added skill "
-                    "is grounded in the candidate's projects, coursework, or KB. Return 'fail' if any ungrounded skill or "
-                    "unrequested rewrite of Experience/Projects occurred."
+                    "You are a pragmatic Groundedness Verifier. Compare the Tailored Resume against the Grounding Context "
+                    "(saved resumes + Knowledge Base).\n"
+                    "- ALLOW adjacent, similar, or easily learnable technologies in the Skills section (for example: "
+                    "if they know PyTorch/Scikit-Learn, TensorFlow/Keras is 'pass'; if they know FastAPI, Flask/GraphQL is 'pass'; "
+                    "if they know LangGraph/LLMs, Prompt Engineering/Model Evaluation is 'pass').\n"
+                    "- Only return 'fail' if Experience/Projects/Education were rewritten or a completely fabricated company/degree was added."
                 )
             ),
             HumanMessage(
@@ -488,7 +511,7 @@ def _route_groundedness(state: TailorState) -> str:
 
 
 def _route_a4_fit(state: TailorState) -> str:
-    if state.get("a4_fit") or state.get("revision_count", 0) >= 2:
+    if state.get("a4_fit") or state.get("revision_count", 0) >= 3:
         return "store"
     return "revise"
 

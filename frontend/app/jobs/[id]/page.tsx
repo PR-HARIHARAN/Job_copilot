@@ -42,6 +42,9 @@ export default function JobCopilotPage() {
   const [mappedResume, setMappedResume] = useState<ResumeVersion | null>(null);
 
   const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [skillsToAdd, setSkillsToAdd] = useState<string[]>([]);
+  const [lowWeightSkills, setLowWeightSkills] = useState<string[]>([]);
+  const [skillsToRemove, setSkillsToRemove] = useState<string[]>([]);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
 
   const [tailoring, setTailoring] = useState(false);
@@ -67,12 +70,19 @@ export default function JobCopilotPage() {
       setAnswers(res.answers);
       setMessages(res.messages);
       setMappedResume(res.mapped_resume);
-      if (res.job.resume_suggestions && res.job.resume_suggestions.length > 0) {
-        setSuggestions(res.job.resume_suggestions);
+      const cached = res.job.resume_suggestions;
+      if (Array.isArray(cached) && cached.length > 0) {
+        setSuggestions(cached);
+      } else if (cached && !Array.isArray(cached) && cached.suggestions?.length) {
+        setSuggestions(cached.suggestions);
+        setLowWeightSkills(cached.low_weight_skills || []);
       } else {
         setLoadingSuggestions(true);
         fetchJobResumeSuggestions(id)
-          .then(setSuggestions)
+          .then((data) => {
+            setSuggestions(data.suggestions);
+            setLowWeightSkills(data.low_weight_skills);
+          })
           .catch(() => {})
           .finally(() => setLoadingSuggestions(false));
       }
@@ -148,7 +158,7 @@ export default function JobCopilotPage() {
     setTailoring(true);
     setTailorEvents([]);
     try {
-      await streamTailorResume(id, (evt) => {
+      await streamTailorResume(id, skillsToAdd, skillsToRemove, (evt) => {
         setTailorEvents((prev) => [...prev, evt]);
         if (evt.saved_resume) {
           setMappedResume(evt.saved_resume);
@@ -296,14 +306,71 @@ export default function JobCopilotPage() {
           {loadingSuggestions ? (
             <p className="text-xs text-slushStone">Analyzing grounded resume improvements...</p>
           ) : suggestions.length > 0 ? (
-            <ul className="space-y-1.5 rounded-[20px] bg-slushBlueTint/35 p-4 text-xs text-black/85">
-              {suggestions.map((s, idx) => (
-                <li key={idx} className="flex items-start gap-2">
-                  <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-slushBlue" />
-                  <span>{s}</span>
-                </li>
-              ))}
-            </ul>
+            <div className="space-y-3">
+              <div className="rounded-[20px] bg-slushBlueTint/35 p-4 space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slushBlueDeep">
+                  Select Skills to Add to Resume
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {suggestions.map((skill) => {
+                    const selected = skillsToAdd.includes(skill);
+                    return (
+                      <button
+                        key={skill}
+                        type="button"
+                        onClick={() =>
+                          setSkillsToAdd((prev) =>
+                            selected
+                              ? prev.filter((x) => x !== skill)
+                              : [...prev, skill]
+                          )
+                        }
+                        className={`rounded-full px-3 py-1 text-[11px] font-bold transition ${
+                          selected
+                            ? "bg-slushGreen text-black"
+                            : "bg-white text-black border border-black/15 hover:bg-slushBlueTint"
+                        }`}
+                      >
+                        {selected ? `Add: ${skill}` : `+ ${skill}`}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {lowWeightSkills.length > 0 && (
+                <div className="rounded-[20px] bg-slushYellowTint/45 p-4 space-y-2">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-black">
+                    Optional: Select low-weight skills to remove (keeps 1-page A4 fit)
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {lowWeightSkills.map((skill) => {
+                      const selected = skillsToRemove.includes(skill);
+                      return (
+                        <button
+                          key={skill}
+                          type="button"
+                          onClick={() =>
+                            setSkillsToRemove((prev) =>
+                              selected
+                                ? prev.filter((x) => x !== skill)
+                                : [...prev, skill]
+                            )
+                          }
+                          className={`rounded-full px-3 py-1 text-[11px] font-bold transition ${
+                            selected
+                              ? "bg-slushOrange text-white line-through"
+                              : "bg-white text-black border border-black/15 hover:bg-slushYellow"
+                          }`}
+                        >
+                          {selected ? `Remove: ${skill}` : skill}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           ) : null}
 
           {tailorEvents.length > 0 && (

@@ -27,7 +27,7 @@ export interface JobMatch {
   jd_markdown: string;
   match_score: number;
   missing_keywords: string[];
-  resume_suggestions?: string[];
+  resume_suggestions?: string[] | { suggestions: string[]; low_weight_skills?: string[] };
   summary: string;
   status: JobStatus;
   applied_at: string | null;

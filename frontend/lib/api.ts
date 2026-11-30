@@ -239,22 +239,33 @@ export interface TailorEvent {
   saved_resume?: ResumeVersion;
 }
 
-export async function fetchJobResumeSuggestions(jobId: string): Promise<string[]> {
-  const res = await apiFetch<{ suggestions: string[] }>(
+export async function fetchJobResumeSuggestions(
+  jobId: string
+): Promise<{ suggestions: string[]; low_weight_skills: string[] }> {
+  const res = await apiFetch<{ suggestions?: string[]; low_weight_skills?: string[] }>(
     `/api/jobs/${jobId}/resume-suggestions`,
     { method: "POST" }
   );
-  return res.suggestions || [];
+  return {
+    suggestions: res.suggestions || [],
+    low_weight_skills: res.low_weight_skills || [],
+  };
 }
 
 export async function streamTailorResume(
   jobId: string,
+  skillsToAdd: string[],
+  skillsToRemove: string[],
   onEvent: (event: TailorEvent) => void
 ): Promise<void> {
   const headers = await getAuthHeaders();
   const res = await fetch(`${BACKEND_URL}/api/jobs/${jobId}/tailor-resume/stream`, {
     method: "POST",
     headers,
+    body: JSON.stringify({
+      skills_to_add: skillsToAdd,
+      skills_to_remove: skillsToRemove,
+    }),
   });
   if (!res.ok || !res.body) {
     const errText = await res.text().catch(() => "");

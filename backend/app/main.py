@@ -667,18 +667,28 @@ def get_job_detail(job_id: str, user_id: str = Depends(get_current_user_id)):
     }
 
 
+class TailorStreamRequest(BaseModel):
+    skills_to_add: list[str] = []
+    skills_to_remove: list[str] = []
+
+
 @app.post("/api/jobs/{job_id}/resume-suggestions")
 def get_job_resume_suggestions(job_id: str, user_id: str = Depends(get_current_user_id)):
-    """Generate grounded resume edit suggestions for a specific job match."""
-    suggestions = generate_resume_suggestions(user_id=user_id, job_match_id=job_id)
-    return {"suggestions": suggestions}
+    """Generate Skills-section additions and low-weight skills that can be removed for 1-page A4 fit."""
+    return generate_resume_suggestions(user_id=user_id, job_match_id=job_id)
 
 
 @app.post("/api/jobs/{job_id}/tailor-resume/stream")
-async def stream_tailor_resume_for_job(job_id: str, user_id: str = Depends(get_current_user_id)):
-    """Run LangGraph DAG + Reflection loop to edit, verify groundedness, check 1-page A4 fit, and store mapped resume."""
+async def stream_tailor_resume_for_job(
+    job_id: str,
+    payload: TailorStreamRequest | None = None,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Run LangGraph DAG + Reflection loop to edit Skills, verify groundedness/learnability, check 1-page A4 fit, and store mapped resume."""
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
+    skills_to_add = (payload.skills_to_add if payload else []) or []
+    skills_to_remove = (payload.skills_to_remove if payload else []) or []
 
     def emit(event: dict) -> None:
         loop.call_soon_threadsafe(queue.put_nowait, event)
@@ -689,6 +699,8 @@ async def stream_tailor_resume_for_job(job_id: str, user_id: str = Depends(get_c
                 {
                     "user_id": user_id,
                     "job_match_id": job_id,
+                    "skills_to_add": skills_to_add,
+                    "skills_to_remove": skills_to_remove,
                     "job_match": {},
                     "base_latex": "",
                     "grounding_context": "",

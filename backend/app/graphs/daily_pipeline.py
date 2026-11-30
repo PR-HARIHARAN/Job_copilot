@@ -149,7 +149,7 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         api_key=settings.GROQ_API_KEY,
         model="openai/gpt-oss-20b",
         temperature=0.1,
-    ).with_structured_output(SearchPlanResult)
+    ).with_structured_output(SearchPlanResult, method="json_schema")
 
     system_prompt = (
         "You are an expert Opportunity Research Strategist.\n"
@@ -329,7 +329,7 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
         api_key=settings.GROQ_API_KEY,
         model="openai/gpt-oss-20b",
         temperature=0,
-    ).with_structured_output(JobFilterResult)
+    ).with_structured_output(JobFilterResult, method="json_schema")
 
     surviving: list[dict] = []
     criteria = (
@@ -412,7 +412,7 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
         api_key=settings.GROQ_API_KEY,
         model="openai/gpt-oss-120b",
         temperature=0.2,
-    ).with_structured_output(JobAnalysisResult)
+    ).with_structured_output(JobAnalysisResult, method="json_schema")
 
     analyzed: list[dict] = []
 
