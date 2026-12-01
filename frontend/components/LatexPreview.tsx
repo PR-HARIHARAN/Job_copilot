@@ -117,13 +117,13 @@ function renderInlineLatex(raw: string): React.ReactNode[] {
             nodes.push(<em key={keyIdx++} className="italic">{renderInlineLatex(inner)}</em>);
           } else if (cmd === "texttt") {
             nodes.push(
-              <code key={keyIdx++} className="rounded bg-neutral-100 px-1 font-mono text-[9pt]">
+              <code key={keyIdx++} className="rounded bg-slushBlueTint/40 px-1 font-mono text-[9pt]">
                 {renderInlineLatex(inner)}
               </code>
             );
           } else if (cmd === "textnormal") {
             nodes.push(
-              <span key={keyIdx++} className="font-normal text-[9.5pt] text-neutral-700">
+              <span key={keyIdx++} className="font-normal text-[9.5pt] text-slushStone">
                 {renderInlineLatex(inner)}
               </span>
             );

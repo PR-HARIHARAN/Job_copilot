@@ -68,7 +68,6 @@ export default function ResumePage() {
   const [latexCode, setLatexCode] = useState(STARTER_LATEX);
   const [selectedJobId, setSelectedJobId] = useState("");
 
-  // PDF Viewer state (either compiled Blob URL or active Supabase Storage signed URL)
   const [compiledPdfBlob, setCompiledPdfBlob] = useState<Blob | null>(null);
   const [compiledPdfUrl, setCompiledPdfUrl] = useState<string | null>(null);
   const [storagePdfUrl, setStoragePdfUrl] = useState<string | null>(null);
@@ -336,35 +335,35 @@ export default function ResumePage() {
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-4xl font-bold tracking-[-0.03em] text-black">
-            Live Resume Studio
+          <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
+            Resume Studio
           </h1>
-          <p className="mt-1 text-sm text-slushStone">
-            Overleaf-style LaTeX compiler, embedded PDF viewer, and Supabase Storage multi-resume manager.
+          <p className="mt-1 text-sm text-originSubtle">
+            Overleaf-style LaTeX compiler, PDF viewer, and Supabase Storage multi-resume manager.
           </p>
         </div>
 
-        <div className="flex rounded-full bg-slushBlueTint/60 p-1">
+        <div className="flex rounded-full border border-originMist bg-white p-1 shadow-sm">
           <button
             onClick={() => setActiveTab("pdf")}
-            className={`rounded-full px-4 py-2 text-xs font-bold transition ${
-              activeTab === "pdf" ? "bg-black text-white" : "text-slushStone hover:text-black"
+            className={`rounded-full px-4 py-1.5 text-xs font-medium transition ${
+              activeTab === "pdf" ? "bg-originDeep text-white" : "text-originSubtle hover:text-originInk"
             }`}
           >
             1. Upload &amp; View PDF
           </button>
           <button
             onClick={() => setActiveTab("text")}
-            className={`rounded-full px-4 py-2 text-xs font-bold transition ${
-              activeTab === "text" ? "bg-black text-white" : "text-slushStone hover:text-black"
+            className={`rounded-full px-4 py-1.5 text-xs font-medium transition ${
+              activeTab === "text" ? "bg-originDeep text-white" : "text-originSubtle hover:text-originInk"
             }`}
           >
             2. Paste Text
           </button>
           <button
             onClick={() => setActiveTab("latex")}
-            className={`flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold transition ${
-              activeTab === "latex" ? "bg-slushBlue text-white" : "text-slushStone hover:text-black"
+            className={`flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-medium transition ${
+              activeTab === "latex" ? "bg-originCerulean text-white" : "text-originSubtle hover:text-originInk"
             }`}
           >
             <Code2 className="h-3.5 w-3.5" /> 3. Overleaf LaTeX Studio
@@ -373,33 +372,33 @@ export default function ResumePage() {
       </div>
 
       {statusMsg && (
-        <div className="flex items-center gap-2 rounded-full bg-slushGreenTint px-5 py-3 text-xs font-bold text-black">
+        <div className="flex items-center gap-2 rounded-full border border-teal-200 bg-teal-50 px-5 py-3 text-xs font-medium text-originSuccess">
           <CheckCircle2 className="h-4 w-4 shrink-0" />
           <span>{statusMsg}</span>
         </div>
       )}
       {errorMsg && (
-        <div className="whitespace-pre-wrap rounded-[22px] bg-slushOrange/15 px-5 py-3 text-xs font-bold text-slushOrange">
+        <div className="whitespace-pre-wrap rounded-2xl border border-red-200 bg-red-50 px-5 py-3 text-xs font-medium text-originDanger">
           {errorMsg}
         </div>
       )}
 
-      {/* Multi-Resume Switcher (Supabase Storage) */}
-      <div className="slush-card space-y-3 p-5">
+      {/* Multi-Resume Switcher */}
+      <div className="origin-card space-y-3 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-bold">
+          <h2 className="text-sm font-semibold text-originInk">
             Saved Resumes (Supabase Storage · Choose Active for Agent)
           </h2>
           <input
             value={resumeName}
             onChange={(e) => setResumeName(e.target.value)}
             placeholder="Version name (e.g., Master Resume)"
-            className="rounded-full border border-black/15 px-4 py-1.5 text-xs font-semibold outline-none focus:border-slushBlue"
+            className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-1.5 text-xs font-medium text-originInk outline-none focus:border-originDeep"
           />
         </div>
 
         {resumes.length === 0 ? (
-          <p className="text-xs text-slushStone">
+          <p className="text-xs text-originSlate">
             No saved resume versions yet. Upload a PDF, paste text, or save a LaTeX version below.
           </p>
         ) : (
@@ -407,23 +406,23 @@ export default function ResumePage() {
             {resumes.map((r) => (
               <div
                 key={r.id}
-                className={`flex flex-col justify-between gap-3 rounded-[20px] border p-4 ${
+                className={`flex flex-col justify-between gap-3 rounded-xl border p-4 ${
                   r.is_active
-                    ? "border-slushBlue bg-slushBlueTint/40"
-                    : "border-black/10 bg-white"
+                    ? "border-originCerulean bg-originMist/25"
+                    : "border-originMist/60 bg-originCanvas"
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-sm font-bold text-black">{r.name}</div>
-                    <div className="text-[11px] text-slushStone">
+                    <div className="text-sm font-semibold text-originInk">{r.name}</div>
+                    <div className="text-[11px] text-originSubtle">
                       {r.extracted_text.length.toLocaleString()} chars extracted
                       {r.latex_content ? " · LaTeX" : ""}
                       {r.pdf_storage_path ? " · PDF" : ""}
                     </div>
                   </div>
                   {r.is_active && (
-                    <span className="rounded-full bg-slushGreen px-2.5 py-0.5 text-[10px] font-bold text-black">
+                    <span className="rounded-full bg-teal-50 px-2.5 py-0.5 text-[10px] font-semibold text-originSuccess">
                       Active
                     </span>
                   )}
@@ -434,7 +433,7 @@ export default function ResumePage() {
                     <button
                       onClick={() => handleActivate(r.id)}
                       disabled={busy}
-                      className="inline-flex items-center gap-1 rounded-full bg-black px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-slushBlue"
+                      className="inline-flex items-center gap-1 rounded-full bg-originDeep px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-originCerulean"
                     >
                       <Check className="h-3 w-3" /> Use for Agent
                     </button>
@@ -450,7 +449,7 @@ export default function ResumePage() {
                           latexContent: r.latex_content,
                         })
                       }
-                      className="inline-flex items-center gap-1 rounded-full bg-slushBlueTint px-3 py-1.5 text-[11px] font-bold text-slushBlueDeep hover:bg-slushBlue hover:text-white"
+                      className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1.5 text-[11px] font-medium text-originDeep hover:bg-originDeep hover:text-white"
                     >
                       <Eye className="h-3 w-3" /> View PDF
                     </button>
@@ -460,14 +459,14 @@ export default function ResumePage() {
                       href={r.pdf_url}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 rounded-full border border-black/15 px-3 py-1.5 text-[11px] font-semibold text-black hover:bg-slushBlueTint"
+                      className="inline-flex items-center gap-1 rounded-full border border-originSlate/25 bg-white px-3 py-1.5 text-[11px] font-medium text-originSubtle hover:text-originInk"
                     >
                       <Download className="h-3 w-3" />
                     </a>
                   )}
                   <button
                     onClick={() => handleDelete(r.id)}
-                    className="ml-auto rounded-full p-1.5 text-slushStone hover:bg-slushOrange/10 hover:text-slushOrange"
+                    className="ml-auto rounded-full p-1.5 text-originSlate hover:bg-red-50 hover:text-originDanger"
                     title="Delete resume version"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -501,35 +500,35 @@ export default function ResumePage() {
                 if (f) handlePdfUpload(f);
               }}
               onClick={() => pdfInputRef.current?.click()}
-              className="slush-card flex cursor-pointer flex-col items-center justify-center gap-3 border-2 border-dashed border-slushBlue/40 bg-slushBlueTint/30 p-8 text-center transition hover:border-slushBlue"
+              className="origin-card flex cursor-pointer flex-col items-center justify-center gap-3 border-2 border-dashed border-originCerulean/40 bg-originMist/20 p-8 text-center transition hover:border-originDeep"
             >
-              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-white text-slushBlue shadow-sm">
+              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-originMist/50 text-originDeep">
                 {busy ? <Loader2 className="h-6 w-6 animate-spin" /> : <Upload className="h-6 w-6" />}
               </div>
-              <p className="text-sm font-bold text-black">
+              <p className="text-sm font-semibold text-originInk">
                 {busy ? "Uploading to Supabase Storage..." : "Drop PDF resume here or click to upload"}
               </p>
-              <p className="text-xs text-slushStone">
+              <p className="text-xs text-originSubtle">
                 Uploads PDF to Supabase Storage &amp; extracts text for agents.
               </p>
             </div>
 
-            <div className="slush-card space-y-2 p-5">
-              <div className="text-xs font-bold uppercase tracking-wider text-slushStone">
+            <div className="origin-card space-y-2 p-5">
+              <div className="origin-btn-mono text-originSlate">
                 Extracted Plain Text (Sent to AI Agents)
               </div>
               <textarea
                 rows={18}
                 value={resumeText}
                 onChange={(e) => setResumeText(e.target.value)}
-                className="w-full rounded-[20px] border border-black/10 bg-slushBlueTint/20 p-4 font-mono text-xs leading-relaxed outline-none"
+                className="w-full rounded-xl border border-originSlate/20 bg-originCanvas p-4 font-mono text-xs leading-relaxed text-originInk outline-none"
               />
             </div>
           </div>
 
-          <div className="slush-card flex flex-col p-5 lg:col-span-7">
+          <div className="origin-card flex flex-col p-5 lg:col-span-7">
             <div className="mb-3 flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-slushStone">
+              <span className="origin-btn-mono text-originSlate">
                 Embedded PDF Viewer (Supabase Storage)
               </span>
               {storagePdfUrl && (
@@ -537,7 +536,7 @@ export default function ResumePage() {
                   href={storagePdfUrl}
                   target="_blank"
                   rel="noreferrer"
-                  className="inline-flex items-center gap-1 rounded-full bg-slushBlueTint px-3 py-1 text-xs font-bold text-slushBlueDeep"
+                  className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-xs font-medium text-originDeep"
                 >
                   <Download className="h-3.5 w-3.5" /> Open Full PDF
                 </a>
@@ -547,10 +546,10 @@ export default function ResumePage() {
               <iframe
                 src={storagePdfUrl}
                 title="Uploaded Resume PDF Viewer"
-                className="h-[740px] w-full rounded-[22px] border border-black/10 bg-white"
+                className="h-[740px] w-full rounded-xl border border-originMist bg-white"
               />
             ) : (
-              <div className="flex h-[740px] items-center justify-center rounded-[22px] border border-dashed border-black/15 text-xs text-slushStone">
+              <div className="flex h-[740px] items-center justify-center rounded-xl border border-dashed border-originMist text-xs text-originSlate">
                 Upload a PDF on the left to view it here.
               </div>
             )}
@@ -558,20 +557,22 @@ export default function ResumePage() {
         </div>
       )}
 
-      {/* TAB 2: User Copies & Pastes Plain Text */}
+      {/* TAB 2: Paste Plain Text */}
       {activeTab === "text" && (
-        <div className="slush-card space-y-4 p-6">
+        <div className="origin-card space-y-4 p-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-lg font-bold">Paste Plain Text From Your Resume</h2>
-              <p className="text-xs text-slushStone">
+              <h2 className="font-serif text-2xl font-normal text-originInk">
+                Paste Plain Text From Your Resume
+              </h2>
+              <p className="text-xs text-originSubtle">
                 Copy text directly from your PDF and save it as your active agent context.
               </p>
             </div>
             <button
               onClick={handleSavePlainText}
               disabled={busy || !resumeText.trim()}
-              className="slush-pill flex items-center gap-1.5 rounded-full bg-black px-5 py-2.5 text-xs font-semibold text-white hover:bg-slushBlue disabled:opacity-50"
+              className="origin-pill origin-btn-mono flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
             >
               <Save className="h-4 w-4" />
               Save &amp; Set Active for Agent
@@ -582,15 +583,15 @@ export default function ResumePage() {
             value={resumeText}
             onChange={(e) => setResumeText(e.target.value)}
             placeholder="Paste plain text copied from your PDF resume..."
-            className="w-full rounded-[22px] border border-black/15 bg-slushBlueTint/20 p-4 font-mono text-xs leading-relaxed outline-none focus:border-slushBlue"
+            className="w-full rounded-xl border border-originSlate/25 bg-originCanvas p-4 font-mono text-xs leading-relaxed text-originInk outline-none focus:border-originDeep"
           />
         </div>
       )}
 
-      {/* TAB 3: Overleaf-Style Split-Screen LaTeX Editor + Real A4 PDF Viewer */}
+      {/* TAB 3: Overleaf-Style Split-Screen LaTeX Studio */}
       {activeTab === "latex" && (
         <div className="space-y-4">
-          <div className="slush-card flex flex-wrap items-center justify-between gap-3 p-4">
+          <div className="origin-card flex flex-wrap items-center justify-between gap-3 p-4">
             <div className="flex flex-wrap items-center gap-2">
               <input
                 ref={texInputRef}
@@ -605,7 +606,7 @@ export default function ResumePage() {
               <button
                 type="button"
                 onClick={() => texInputRef.current?.click()}
-                className="slush-pill inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-4 py-2 text-xs font-bold text-black hover:bg-slushBlueTint"
+                className="origin-pill inline-flex items-center gap-1.5 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs font-medium text-originInk hover:border-originDeep"
               >
                 <FileText className="h-3.5 w-3.5" /> Upload .tex
               </button>
@@ -615,7 +616,7 @@ export default function ResumePage() {
                   <select
                     value={selectedJobId}
                     onChange={(e) => setSelectedJobId(e.target.value)}
-                    className="max-w-[200px] rounded-full border border-black/15 bg-white px-3 py-2 text-xs font-semibold outline-none"
+                    className="max-w-[200px] rounded-full border border-originSlate/25 bg-originCanvas px-3 py-2 text-xs font-medium text-originInk outline-none"
                   >
                     {jobs.map((j) => (
                       <option key={j.id} value={j.id}>
@@ -627,7 +628,7 @@ export default function ResumePage() {
                     type="button"
                     onClick={handleTailorLatex}
                     disabled={busy}
-                    className="slush-pill inline-flex items-center gap-1.5 rounded-full bg-slushPurple px-4 py-2 text-xs font-bold text-white disabled:opacity-50"
+                    className="origin-pill inline-flex items-center gap-1.5 rounded-full border border-originCerulean/40 bg-originMist/30 px-4 py-2 text-xs font-medium text-originDeep hover:bg-originMist/60 disabled:opacity-50"
                   >
                     <Sparkles className="h-3.5 w-3.5" /> Tailor LaTeX
                   </button>
@@ -640,7 +641,7 @@ export default function ResumePage() {
                 type="button"
                 onClick={handleCompileOverleafPdf}
                 disabled={compiling}
-                className="slush-pill inline-flex items-center gap-1.5 rounded-full bg-slushGreen px-5 py-2 text-xs font-bold text-black disabled:opacity-50"
+                className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originSuccess px-5 py-2 text-white disabled:opacity-50"
               >
                 {compiling ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
                 {compiling ? "Compiling A4 PDF..." : "Recompile PDF"}
@@ -649,7 +650,7 @@ export default function ResumePage() {
               <button
                 type="button"
                 onClick={handleIsolatedA4Print}
-                className="slush-pill inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-4 py-2 text-xs font-bold text-black hover:bg-slushBlueTint"
+                className="origin-pill inline-flex items-center gap-1.5 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs font-medium text-originInk hover:border-originDeep"
               >
                 <Printer className="h-3.5 w-3.5" /> Print A4
               </button>
@@ -658,7 +659,7 @@ export default function ResumePage() {
                 type="button"
                 onClick={handleSaveLatexAndPdf}
                 disabled={busy || compiling}
-                className="slush-pill inline-flex items-center gap-1.5 rounded-full bg-black px-5 py-2 text-xs font-bold text-white hover:bg-slushBlue disabled:opacity-50"
+                className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
               >
                 <Save className="h-3.5 w-3.5" /> Save PDF &amp; Extract Text
               </button>
@@ -666,11 +667,11 @@ export default function ResumePage() {
           </div>
 
           <div className="grid items-start gap-6 lg:grid-cols-12">
-            {/* Left: Overleaf-Style Dark Code Editor */}
-            <div className="slush-card flex flex-col bg-[#111114] p-5 text-white lg:col-span-6">
-              <div className="mb-3 flex items-center justify-between text-xs font-bold text-white/70">
-                <span>main.tex (Overleaf Editor · never sent raw to agents)</span>
-                <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[10px]">
+            {/* Left: Overleaf Code Editor */}
+            <div className="origin-card flex flex-col p-5 lg:col-span-6">
+              <div className="mb-3 flex items-center justify-between text-xs font-medium text-originSubtle">
+                <span>main.tex (never sent raw to daily/chat agents)</span>
+                <span className="rounded-full bg-originMist/45 px-2.5 py-0.5 font-mono text-[10px] text-originDeep">
                   pdflatex · A4
                 </span>
               </div>
@@ -678,19 +679,19 @@ export default function ResumePage() {
                 value={latexCode}
                 onChange={(e) => setLatexCode(e.target.value)}
                 spellCheck={false}
-                className="min-h-[760px] w-full flex-1 resize-y rounded-[20px] border border-white/10 bg-[#18181B] p-4 font-mono text-xs leading-relaxed text-[#FAFAFA] outline-none focus:border-slushBlue"
+                className="min-h-[760px] w-full flex-1 resize-y rounded-xl border border-originSlate/25 bg-originCanvas p-4 font-mono text-xs leading-relaxed text-originInk outline-none focus:border-originDeep"
               />
             </div>
 
-            {/* Right: Real Compiled PDF Viewer OR Instant Preview */}
-            <div className="slush-card flex flex-col p-5 lg:col-span-6">
+            {/* Right: Compiled PDF Viewer OR Instant Preview */}
+            <div className="origin-card flex flex-col p-5 lg:col-span-6">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex rounded-full bg-slushBlueTint/60 p-1">
+                <div className="flex rounded-full border border-originMist bg-originCanvas p-1">
                   <button
                     type="button"
                     onClick={() => setPreviewMode("pdf")}
-                    className={`rounded-full px-3 py-1 text-[11px] font-bold ${
-                      previewMode === "pdf" ? "bg-black text-white" : "text-slushStone"
+                    className={`rounded-full px-3 py-1 text-[11px] font-medium ${
+                      previewMode === "pdf" ? "bg-originDeep text-white" : "text-originSubtle"
                     }`}
                   >
                     Compiled PDF Viewer
@@ -698,8 +699,8 @@ export default function ResumePage() {
                   <button
                     type="button"
                     onClick={() => setPreviewMode("instant")}
-                    className={`rounded-full px-3 py-1 text-[11px] font-bold ${
-                      previewMode === "instant" ? "bg-black text-white" : "text-slushStone"
+                    className={`rounded-full px-3 py-1 text-[11px] font-medium ${
+                      previewMode === "instant" ? "bg-originDeep text-white" : "text-originSubtle"
                     }`}
                   >
                     Instant HTML Preview
@@ -710,7 +711,7 @@ export default function ResumePage() {
                   <a
                     href={activeViewerPdf}
                     download={`${resumeName || "resume"}.pdf`}
-                    className="inline-flex items-center gap-1 rounded-full bg-slushBlueTint px-3 py-1 text-[11px] font-bold text-slushBlueDeep"
+                    className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-[11px] font-medium text-originDeep"
                   >
                     <Download className="h-3 w-3" /> Download PDF
                   </a>
@@ -721,12 +722,12 @@ export default function ResumePage() {
                 <iframe
                   src={activeViewerPdf}
                   title="Compiled A4 PDF Viewer"
-                  className="h-[760px] w-full rounded-[20px] border border-black/10 bg-white"
+                  className="h-[760px] w-full rounded-xl border border-originMist bg-white"
                 />
               ) : (
                 <div ref={instantPreviewRef} className="max-h-[760px] overflow-y-auto">
                   {previewMode === "pdf" && !activeViewerPdf && (
-                    <div className="mb-3 rounded-full bg-slushYellowTint px-4 py-2 text-center text-xs font-semibold text-black">
+                    <div className="mb-3 rounded-full border border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-originWarn">
                       Click <strong>Recompile PDF</strong> above to render the genuine pdflatex A4 PDF here.
                     </div>
                   )}

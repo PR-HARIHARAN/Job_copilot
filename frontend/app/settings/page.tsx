@@ -17,6 +17,7 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [running, setRunning] = useState(false);
+  const [channels, setChannels] = useState<string[]>(["tavily", "linkedin", "x"]);
   const [streamEvents, setStreamEvents] = useState<PipelineEvent[]>([]);
   const streamContainerRef = useRef<HTMLDivElement>(null);
 
@@ -117,12 +118,13 @@ export default function SettingsPage() {
   }, [streamEvents]);
 
   async function handleRunScraper() {
+    if (channels.length === 0) return;
     setRunning(true);
     setStreamEvents([]);
     try {
       await streamPipelineRun((evt) => {
         setStreamEvents((prev) => [...prev, evt]);
-      });
+      }, channels);
       await load();
     } catch (err) {
       setStreamEvents((prev) => [
@@ -138,87 +140,121 @@ export default function SettingsPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-4xl font-bold tracking-[-0.03em] text-black">
+          <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
             Settings &amp; Digest Logs
           </h1>
-          <p className="mt-1 text-sm text-slushStone">
-            Configure job search criteria, daily email schedule, or stream a live scrape.
+          <p className="mt-1 text-sm text-originSubtle">
+            Configure search criteria, daily email schedule, or stream a live scrape.
           </p>
         </div>
         <button
           onClick={handleRunScraper}
-          disabled={running}
-          className="slush-pill flex items-center gap-2 rounded-full bg-slushBlue px-6 py-3 text-xs font-bold text-white shadow-md hover:bg-slushBlueDeep disabled:opacity-50"
+          disabled={running || channels.length === 0}
+          className="origin-pill origin-btn-mono flex items-center gap-2 rounded-full bg-originDeep px-6 py-2.5 text-white hover:bg-originCerulean disabled:opacity-50"
         >
           <Play className="h-3.5 w-3.5 fill-current" />
           {running ? "Streaming Agent..." : "Run Scraper Now"}
         </button>
       </div>
 
+      {/* Manual Run Channel Toggles */}
+      <div className="origin-card flex flex-wrap items-center justify-between gap-3 px-6 py-4">
+        <div className="text-xs font-medium text-originInk">
+          Manual Scrape Channels <span className="text-originSlate">(Daily Cron always runs all 3)</span>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {[
+            { id: "tavily", label: "ATS & Portals (Tavily)" },
+            { id: "linkedin", label: "LinkedIn Posts (Apify)" },
+            { id: "x", label: "X.com Posts (Apify)" },
+          ].map((ch) => {
+            const active = channels.includes(ch.id);
+            return (
+              <button
+                key={ch.id}
+                type="button"
+                onClick={() =>
+                  setChannels((prev) =>
+                    active ? prev.filter((c) => c !== ch.id) : [...prev, ch.id]
+                  )
+                }
+                className={`origin-pill rounded-full px-4 py-1.5 text-xs font-medium ${
+                  active
+                    ? "bg-originDeep text-white font-semibold"
+                    : "border border-originSlate/25 bg-originCanvas text-originSubtle hover:text-originInk"
+                }`}
+              >
+                {active ? `✓ ${ch.label}` : ch.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {(running || streamEvents.length > 0) && (
-        <div className="slush-card space-y-3 p-6">
+        <div className="origin-card space-y-3 p-6">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               {running ? (
-                <Loader2 className="h-4 w-4 animate-spin text-slushBlue" />
+                <Loader2 className="h-4 w-4 animate-spin text-originCerulean" />
               ) : (
-                <Sparkles className="h-4 w-4 text-slushGreen" />
+                <Sparkles className="h-4 w-4 text-originSuccess" />
               )}
-              <h2 className="text-base font-bold">
+              <h2 className="font-serif text-xl font-normal text-originInk">
                 Live Agent Thinking &amp; Verification Stream
               </h2>
             </div>
-            <span className="rounded-full bg-slushBlueTint px-3 py-1 text-[11px] font-bold uppercase text-slushBlueDeep">
+            <span className="origin-btn-mono rounded-full border border-originMist bg-originCanvas px-3 py-1 text-originDeep">
               {running ? "Streaming..." : "Completed"}
             </span>
           </div>
 
           <div
             ref={streamContainerRef}
-            className="max-h-96 space-y-2.5 overflow-y-auto rounded-[22px] bg-slushBlueTint/35 p-4"
+            className="origin-surface max-h-96 space-y-2.5 overflow-y-auto p-4"
           >
             {streamEvents.map((evt, i) => (
               <div
                 key={i}
-                className="flex items-start gap-3 rounded-[20px] bg-white px-4 py-3 text-xs shadow-sm"
+                className="flex items-start gap-3 rounded-xl border border-originMist/60 bg-white px-4 py-3 text-xs"
               >
                 {evt.status === "reject" || evt.status === "error" ? (
-                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-slushOrange" />
+                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-originWarn" />
                 ) : evt.status === "keep" || evt.status === "done" ? (
-                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-slushGreen" />
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-originSuccess" />
                 ) : (
-                  <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-slushBlue" />
+                  <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-originCerulean" />
                 )}
 
                 <div className="min-w-0 flex-1 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="rounded-full bg-black px-2.5 py-0.5 text-[10px] font-bold uppercase text-white">
+                    <span className="origin-btn-mono rounded-full bg-originDeep px-2.5 py-0.5 text-[10px] text-white">
                       {evt.step}
                     </span>
                     {evt.company && (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-slushBlueTint px-2.5 py-0.5 text-[10px] font-bold text-slushBlueDeep">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-2.5 py-0.5 text-[10px] font-semibold text-originDeep">
                         <ShieldCheck className="h-3 w-3" />
                         {evt.company} · {evt.company_verified ? "Verified" : "Unverified"}
                       </span>
                     )}
                     {evt.posting_year && (
-                      <span className="rounded-full bg-slushVioletTint px-2.5 py-0.5 text-[10px] font-bold text-slushPurple">
+                      <span className="rounded-full bg-sky-50 px-2.5 py-0.5 text-[10px] font-medium text-originCerulean">
                         Year: {evt.posting_year}
                       </span>
                     )}
                     {typeof evt.experience_matches === "boolean" && (
                       <span
-                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
                           evt.experience_matches
-                            ? "bg-slushGreenTint text-black"
-                            : "bg-slushYellowTint text-black"
+                            ? "bg-teal-50 text-originSuccess"
+                            : "bg-amber-50 text-originWarn"
                         }`}
                       >
                         Exp Match: {evt.experience_matches ? "Yes" : "No"}
                       </span>
                     )}
                   </div>
-                  <p className="leading-relaxed text-black/85">{evt.message}</p>
+                  <p className="leading-relaxed text-originSubtle">{evt.message}</p>
                 </div>
               </div>
             ))}
@@ -226,26 +262,26 @@ export default function SettingsPage() {
         </div>
       )}
 
-      <div className="slush-card space-y-5 p-6">
-        <h2 className="text-lg font-bold">Search Preferences</h2>
+      <div className="origin-card space-y-5 p-6">
+        <h2 className="font-serif text-2xl font-normal text-originInk">Search Preferences</h2>
         <div className="grid gap-5 sm:grid-cols-2">
           {/* Multiple Target Roles */}
-          <div className="sm:col-span-2 space-y-2">
-            <label className="flex items-center gap-1.5 text-xs font-semibold text-slushStone">
-              <Briefcase className="h-3.5 w-3.5 text-slushBlue" />
+          <div className="space-y-2 sm:col-span-2">
+            <label className="flex items-center gap-1.5 text-xs font-medium text-originSubtle">
+              <Briefcase className="h-3.5 w-3.5 text-originCerulean" />
               Target Roles (add multiple — all searched simultaneously)
             </label>
             <div className="flex flex-wrap gap-2">
               {roles.map((r) => (
                 <span
                   key={r}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-slushBlueTint px-3.5 py-1.5 text-xs font-bold text-slushBlueDeep"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-originMist/45 px-3.5 py-1 text-xs font-medium text-originDeep"
                 >
                   {r}
                   <button
                     type="button"
                     onClick={() => setRoles((prev) => prev.filter((x) => x !== r))}
-                    className="rounded-full hover:text-black"
+                    className="rounded-full hover:text-originInk"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -263,12 +299,12 @@ export default function SettingsPage() {
                   }
                 }}
                 placeholder="Add role (e.g., AI Engineer, Backend Intern) and press Enter"
-                className="flex-1 rounded-full border border-black/15 px-4 py-2.5 text-sm outline-none focus:border-slushBlue"
+                className="flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
               />
               <button
                 type="button"
                 onClick={addRole}
-                className="slush-pill inline-flex items-center gap-1 rounded-full bg-slushBlueTint px-4 py-2.5 text-xs font-bold text-slushBlueDeep hover:bg-slushBlue hover:text-white"
+                className="origin-pill inline-flex items-center gap-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs font-medium text-originInk hover:border-originDeep"
               >
                 <Plus className="h-3.5 w-3.5" /> Add
               </button>
@@ -276,22 +312,22 @@ export default function SettingsPage() {
           </div>
 
           {/* Preferred Locations */}
-          <div className="sm:col-span-2 space-y-2">
-            <label className="flex items-center gap-1.5 text-xs font-semibold text-slushStone">
-              <MapPin className="h-3.5 w-3.5 text-slushPurple" />
+          <div className="space-y-2 sm:col-span-2">
+            <label className="flex items-center gap-1.5 text-xs font-medium text-originSubtle">
+              <MapPin className="h-3.5 w-3.5 text-originCerulean" />
               Preferred Locations (e.g., Bangalore, Hyderabad, Remote)
             </label>
             <div className="flex flex-wrap gap-2">
               {locations.map((loc) => (
                 <span
                   key={loc}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-slushVioletTint px-3.5 py-1.5 text-xs font-bold text-slushPurple"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-sky-50 px-3.5 py-1 text-xs font-medium text-originCerulean"
                 >
                   {loc}
                   <button
                     type="button"
                     onClick={() => setLocations((prev) => prev.filter((x) => x !== loc))}
-                    className="rounded-full hover:text-black"
+                    className="rounded-full hover:text-originInk"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -309,12 +345,12 @@ export default function SettingsPage() {
                   }
                 }}
                 placeholder="Add location (e.g., Bangalore, Remote) and press Enter"
-                className="flex-1 rounded-full border border-black/15 px-4 py-2.5 text-sm outline-none focus:border-slushBlue"
+                className="flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
               />
               <button
                 type="button"
                 onClick={addLocation}
-                className="slush-pill inline-flex items-center gap-1 rounded-full bg-slushVioletTint px-4 py-2.5 text-xs font-bold text-slushPurple hover:bg-slushPurple hover:text-white"
+                className="origin-pill inline-flex items-center gap-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs font-medium text-originInk hover:border-originDeep"
               >
                 <Plus className="h-3.5 w-3.5" /> Add
               </button>
@@ -322,7 +358,7 @@ export default function SettingsPage() {
           </div>
 
           <div>
-            <label className="mb-1.5 block text-xs font-semibold text-slushStone">
+            <label className="mb-1.5 block text-xs font-medium text-originSubtle">
               Years of Experience
             </label>
             <input
@@ -330,21 +366,21 @@ export default function SettingsPage() {
               min={0}
               value={yearsExp}
               onChange={(e) => setYearsExp(Number(e.target.value))}
-              className="w-full rounded-full border border-black/15 px-4 py-2.5 text-sm outline-none focus:border-slushBlue"
+              className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none focus:border-originDeep"
             />
           </div>
           <div>
-            <label className="mb-1.5 block text-xs font-semibold text-slushStone">
+            <label className="mb-1.5 block text-xs font-medium text-originSubtle">
               Minimum Compensation
             </label>
             <input
               value={minComp}
               onChange={(e) => setMinComp(e.target.value)}
-              className="w-full rounded-full border border-black/15 px-4 py-2.5 text-sm outline-none focus:border-slushBlue"
+              className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none focus:border-originDeep"
             />
           </div>
           <div>
-            <label className="mb-1.5 block text-xs font-semibold text-slushStone">
+            <label className="mb-1.5 block text-xs font-medium text-originSubtle">
               Daily Email Hour (UTC, 0–23)
             </label>
             <input
@@ -353,7 +389,7 @@ export default function SettingsPage() {
               max={23}
               value={emailHourUtc}
               onChange={(e) => setEmailHourUtc(Number(e.target.value))}
-              className="w-full rounded-full border border-black/15 px-4 py-2.5 text-sm outline-none focus:border-slushBlue"
+              className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none focus:border-originDeep"
             />
           </div>
         </div>
@@ -361,7 +397,7 @@ export default function SettingsPage() {
           <button
             onClick={handleSave}
             disabled={saving}
-            className="slush-pill flex items-center gap-1.5 rounded-full bg-black px-5 py-2.5 text-xs font-semibold text-white hover:bg-slushBlue disabled:opacity-50"
+            className="origin-pill origin-btn-mono flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
             {savedNotice ? "Saved!" : saving ? "Saving..." : "Save Preferences"}
@@ -369,28 +405,30 @@ export default function SettingsPage() {
         </div>
       </div>
 
-      <div className="slush-card p-6">
-        <h2 className="mb-4 text-lg font-bold">Digest Run History</h2>
+      <div className="origin-card p-6">
+        <h2 className="mb-4 font-serif text-2xl font-normal text-originInk">
+          Digest Run History
+        </h2>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead>
-              <tr className="border-b border-black/10 text-xs font-bold text-slushStone">
+              <tr className="border-b border-originMist text-xs font-medium text-originSlate">
                 <th className="pb-2.5">Sent At</th>
                 <th className="pb-2.5">Jobs Found</th>
                 <th className="pb-2.5">Email Status</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-black/5">
+            <tbody className="divide-y divide-originMist/60">
               {logs.map((log) => (
                 <tr key={log.id}>
-                  <td className="py-3 text-xs font-medium">
+                  <td className="py-3 text-xs text-originSubtle">
                     {new Date(log.sent_at).toLocaleString()}
                   </td>
-                  <td className="tabular-nums py-3 text-xs font-bold">
+                  <td className="tabular-nums py-3 text-xs font-semibold text-originInk">
                     {log.jobs_found}
                   </td>
                   <td className="py-3 text-xs">
-                    <span className="rounded-full bg-slushBlueTint px-2.5 py-0.5 font-semibold text-slushBlueDeep">
+                    <span className="rounded-full bg-originMist/45 px-2.5 py-0.5 font-medium text-originDeep">
                       {log.email_status}
                     </span>
                   </td>
@@ -398,7 +436,7 @@ export default function SettingsPage() {
               ))}
               {logs.length === 0 && (
                 <tr>
-                  <td colSpan={3} className="py-6 text-center text-xs text-slushStone">
+                  <td colSpan={3} className="py-6 text-center text-xs text-originSlate">
                     No digest runs recorded yet.
                   </td>
                 </tr>

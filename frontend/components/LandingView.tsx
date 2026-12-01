@@ -1,192 +1,185 @@
 "use client";
 
 import Link from "next/link";
-import {
-  ArrowUpRight,
-  Brain,
-  CheckCircle2,
-  Mail,
-  Radar,
-  ShieldCheck,
-  Sparkles,
-  Zap,
-} from "lucide-react";
+import { ArrowRight, CheckCircle2, FileText, Radar, Sparkles } from "lucide-react";
+
+const PLATFORM_LOGOS = [
+  "Greenhouse",
+  "Lever",
+  "Ashby",
+  "LinkedIn Posts",
+  "X.com",
+  "YC Jobs",
+  "Wellfound",
+];
 
 export function LandingView() {
   return (
-    <div className="min-h-screen pb-16">
-      {/* Sticky Slush Public Nav */}
-      <header className="sticky top-3 z-30 mx-auto mb-6 max-w-[1440px] px-4 sm:px-6">
-        <div className="slush-nav flex items-center justify-between rounded-full px-4 py-2.5">
+    <div className="min-h-screen bg-originCanvas pb-20 text-originInk">
+      {/* Sticky Origin Nav */}
+      <header className="sticky top-3 z-30 mx-auto mb-6 max-w-[1200px] px-4 sm:px-6">
+        <div className="origin-nav flex items-center justify-between rounded-full px-5 py-2.5">
           <Link href="/landing" className="flex items-center gap-2.5 pl-1">
-            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-slushBlue text-white">
-              <Sparkles className="h-4 w-4" />
-            </div>
-            <span className="text-base font-bold tracking-tight text-black">
+            <span className="flex h-7 w-7 items-center justify-center rounded-full bg-originDeep font-serif text-xs font-medium text-white">
+              O
+            </span>
+            <span className="font-serif text-xl font-normal tracking-tight text-originInk">
               Job Copilot
             </span>
           </Link>
 
-          <nav className="hidden items-center gap-2 md:flex">
+          <nav className="hidden items-center gap-6 md:flex">
             <a
               href="#how-it-works"
-              className="slush-pill rounded-full px-4 py-2 text-sm font-semibold text-black/80 hover:bg-slushBlueTint"
+              className="text-sm font-medium text-originSubtle transition hover:text-originDeep"
             >
-              How It Works
+              Capabilities
             </a>
             <a
-              href="#features"
-              className="slush-pill rounded-full px-4 py-2 text-sm font-semibold text-black/80 hover:bg-slushBlueTint"
+              href="#sources"
+              className="text-sm font-medium text-originSubtle transition hover:text-originDeep"
             >
-              Features
+              Channels
             </a>
+            <Link
+              href="/login"
+              className="text-sm font-medium text-originSubtle transition hover:text-originDeep"
+            >
+              Log In
+            </Link>
           </nav>
 
-          <div className="flex items-center gap-2">
-            <Link
-              href="/login"
-              className="slush-pill rounded-full border border-black/15 bg-white px-4 py-2 text-xs font-bold text-black hover:bg-slushBlueTint"
-            >
-              Sign In
-            </Link>
-            <Link
-              href="/login"
-              className="slush-pill inline-flex items-center gap-1 rounded-full bg-black px-5 py-2 text-xs font-bold text-white hover:bg-slushBlue"
-            >
-              Get Started <ArrowUpRight className="h-3.5 w-3.5" />
-            </Link>
-          </div>
+          <Link
+            href="/login"
+            className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean"
+          >
+            Get Started <ArrowRight className="h-3.5 w-3.5" />
+          </Link>
         </div>
       </header>
 
-      <div className="mx-auto max-w-[1440px] space-y-10 px-4 sm:px-6">
-        {/* Marquee Hero */}
-        <section className="slush-hero relative overflow-hidden p-8 text-white sm:p-14">
-          <div className="pointer-events-none absolute -right-20 -top-20 h-80 w-80 rounded-full bg-slushBlueSky/40 blur-3xl" />
-          <div className="pointer-events-none absolute bottom-0 right-1/3 h-56 w-56 rounded-full bg-white/15 blur-2xl" />
-
-          <div className="relative z-10 max-w-3xl space-y-6">
-            <span className="inline-flex items-center gap-2 rounded-full bg-white/20 px-4 py-1.5 text-xs font-bold uppercase tracking-wider backdrop-blur-sm">
-              <Zap className="h-3.5 w-3.5 fill-current text-slushYellow" />
-              Powered by LangGraph · Groq · Voyage AI · Tavily
+      <div className="mx-auto max-w-[1200px] space-y-12 px-4 sm:px-6">
+        {/* Marquee Hero: Cerulean Sky + Centered Serif Stack + Emerging Mockup */}
+        <section className="origin-sky-hero overflow-hidden px-6 pt-14 text-center text-white sm:px-12 sm:pt-16">
+          <div className="mx-auto max-w-3xl space-y-6">
+            <span className="origin-btn-mono inline-flex items-center gap-2 rounded-full border border-white/30 bg-white/15 px-4 py-1.5 text-white backdrop-blur-md">
+              <Sparkles className="h-3.5 w-3.5" />
+              Proactive Career Copilot · $0/mo Stack
             </span>
-            <h1 className="text-4xl font-extrabold leading-[0.98] tracking-[-0.03em] sm:text-6xl">
-              Your AI Job Hunter. Running Every Morning.
+
+            <h1 className="font-serif text-5xl font-light leading-[1.08] tracking-tight text-white sm:text-7xl">
+              Meet your proactive AI Career Copilot.
             </h1>
-            <p className="max-w-2xl text-base text-white/90 sm:text-lg">
-              Automatically discover Greenhouse, Lever, and Ashby roles, verify company authenticity &amp; experience match, detect missing ATS keywords, and draft tailored answers from your personal Knowledge Base.
+
+            <p className="mx-auto max-w-xl text-base leading-relaxed text-white/85 sm:text-lg">
+              Discover verified roles across ATS boards, LinkedIn posts, and X.com. Tailor strict 1-page A4 LaTeX resumes grounded in your Knowledge Base.
             </p>
-            <div className="flex flex-wrap gap-3 pt-2">
+
+            <div className="pt-2">
               <Link
                 href="/login"
-                className="slush-pill inline-flex items-center gap-2 rounded-full bg-black px-7 py-3.5 text-sm font-bold text-white"
+                className="origin-pill origin-btn-mono inline-flex items-center gap-2 rounded-full bg-white px-7 py-3.5 text-originDeep shadow-lg hover:bg-originMist"
               >
-                Start Free Today <ArrowUpRight className="h-4 w-4" />
+                Get Started <ArrowRight className="h-3.5 w-3.5" />
               </Link>
-              <a
-                href="#how-it-works"
-                className="slush-pill inline-flex items-center gap-2 rounded-full bg-white px-7 py-3.5 text-sm font-bold text-black"
+            </div>
+          </div>
+
+          {/* Partial App Mockup emerging from bottom edge */}
+          <div className="mx-auto mt-12 max-w-3xl rounded-t-3xl border border-b-0 border-white/40 bg-white/95 p-6 pb-8 text-left text-originInk shadow-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-originMist/60 pb-4">
+              <div>
+                <span className="origin-btn-mono text-originCerulean">
+                  Daily Digest · Verified Match
+                </span>
+                <h2 className="mt-1 font-serif text-2xl font-normal text-originInk">
+                  Software Engineer Intern — Weekday Works
+                </h2>
+              </div>
+              <span className="rounded-full bg-originDeep px-4 py-1 font-mono text-xs font-medium text-white tabular-nums">
+                94% FIT
+              </span>
+            </div>
+
+            <div className="mt-5 grid gap-4 sm:grid-cols-3">
+              <div className="origin-surface p-3.5">
+                <div className="origin-btn-mono text-originSlate">ATS Check</div>
+                <div className="mt-1 flex items-center gap-1.5 text-sm font-medium text-originSuccess">
+                  <CheckCircle2 className="h-4 w-4" /> Company Verified
+                </div>
+              </div>
+              <div className="origin-surface p-3.5">
+                <div className="origin-btn-mono text-originSlate">LaTeX Tailor</div>
+                <div className="mt-1 flex items-center gap-1.5 text-sm font-medium text-originDeep">
+                  <FileText className="h-4 w-4" /> 1-Page A4 Fit
+                </div>
+              </div>
+              <div className="origin-surface p-3.5">
+                <div className="origin-btn-mono text-originSlate">Knowledge RAG</div>
+                <div className="mt-1 text-sm font-medium text-originInk">
+                  3 Grounded Stories
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Channels Strip */}
+        <section
+          id="sources"
+          className="origin-card flex flex-wrap items-center justify-between gap-4 px-6 py-4"
+        >
+          <span className="origin-btn-mono text-originSlate">
+            Multi-Channel Discovery
+          </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {PLATFORM_LOGOS.map((name) => (
+              <span
+                key={name}
+                className="rounded-full border border-originMist bg-originCanvas px-3.5 py-1 text-xs font-medium text-originSubtle"
               >
-                See How It Works
-              </a>
-            </div>
+                {name}
+              </span>
+            ))}
           </div>
         </section>
 
-        {/* How It Works */}
-        <section id="how-it-works" className="space-y-5">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <h2 className="text-3xl font-extrabold tracking-[-0.03em] text-black sm:text-4xl">
-              From Scraping to Tailored Answers in 3 Steps
-            </h2>
-            <span className="rounded-full bg-slushYellow px-4 py-1.5 text-xs font-bold text-black">
-              \$0/mo Free-Tier Stack
-            </span>
+        {/* Editorial Feature Trio */}
+        <section id="how-it-works" className="grid gap-6 md:grid-cols-3">
+          <div className="origin-card space-y-3 p-7">
+            <div className="origin-btn-mono flex items-center gap-2 text-originCerulean">
+              <Radar className="h-4 w-4" /> 01 · Discovery
+            </div>
+            <h3 className="font-serif text-3xl font-light leading-tight text-originInk">
+              Multi-channel verification
+            </h3>
+            <p className="text-sm leading-relaxed text-originSubtle">
+              Combines Tavily ATS search with cookie-less Apify LinkedIn &amp; X.com scrapers, filtering out expired listings and duplicate roles.
+            </p>
           </div>
 
-          <div className="grid gap-5 md:grid-cols-3">
-            <div className="slush-card space-y-3 p-7">
-              <div className="inline-flex h-11 w-11 items-center justify-center rounded-full bg-slushBlueTint text-slushBlueDeep">
-                <Radar className="h-5 w-5" />
-              </div>
-              <h3 className="text-xl font-bold tracking-tight">
-                1. Discover &amp; Verify
-              </h3>
-              <p className="text-sm leading-relaxed text-slushStone">
-                Tavily searches Greenhouse, Lever, and Ashby daily. Our filter agent verifies the company is real and checks posting year &amp; experience match.
-              </p>
+          <div className="origin-card space-y-3 p-7">
+            <div className="origin-btn-mono flex items-center gap-2 text-originCerulean">
+              <FileText className="h-4 w-4" /> 02 · A4 Tailor DAG
             </div>
-
-            <div className="slush-card space-y-3 p-7">
-              <div className="inline-flex h-11 w-11 items-center justify-center rounded-full bg-slushVioletTint text-slushPurple">
-                <Brain className="h-5 w-5" />
-              </div>
-              <h3 className="text-xl font-bold tracking-tight">
-                2. RAG Answer Drafting
-              </h3>
-              <p className="text-sm leading-relaxed text-slushStone">
-                Voyage AI retrieves your best project &amp; failure stories from Supabase pgvector so Groq drafts metric-backed answers to custom application questions.
-              </p>
-            </div>
-
-            <div className="slush-card space-y-3 p-7">
-              <div className="inline-flex h-11 w-11 items-center justify-center rounded-full bg-slushGreenTint text-black">
-                <Mail className="h-5 w-5" />
-              </div>
-              <h3 className="text-xl font-bold tracking-tight">
-                3. Digest &amp; Copilot
-              </h3>
-              <p className="text-sm leading-relaxed text-slushStone">
-                Wake up to a clean Resend HTML digest. Click any role to open the split-screen LangGraph Copilot with missing ATS keyword pills.
-              </p>
-            </div>
-          </div>
-        </section>
-
-        {/* Feature Highlights */}
-        <section id="features" className="grid gap-5 md:grid-cols-2">
-          <div className="slush-card flex items-start gap-4 p-7">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-slushBlue text-white">
-              <ShieldCheck className="h-5 w-5" />
-            </div>
-            <div>
-              <h3 className="text-lg font-bold">Live Agent Verification Stream</h3>
-              <p className="mt-1 text-sm text-slushStone">
-                Watch the agent think in real time—verifying company authenticity, checking cohort/posting year, and explaining every keep/reject decision.
-              </p>
-            </div>
+            <h3 className="font-serif text-3xl font-light leading-tight text-originInk">
+              Grounded Overleaf PDFs
+            </h3>
+            <p className="text-sm leading-relaxed text-originSubtle">
+              Select skills to add or low-weight keywords to remove, verify groundedness against your Knowledge Base, and enforce strict 1-page A4 fit.
+            </p>
           </div>
 
-          <div className="slush-card flex items-start gap-4 p-7">
-            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-slushGreen text-black">
-              <CheckCircle2 className="h-5 w-5" />
+          <div className="origin-card space-y-3 p-7">
+            <div className="origin-btn-mono flex items-center gap-2 text-originCerulean">
+              <Sparkles className="h-4 w-4" /> 03 · RAG Copilot
             </div>
-            <div>
-              <h3 className="text-lg font-bold">Full Application Funnel</h3>
-              <p className="mt-1 text-sm text-slushStone">
-                Track every role from Scraped to Applied, Shortlisted, and Interview—while spotting your most-missed ATS keywords across all JDs.
-              </p>
-            </div>
-          </div>
-        </section>
-
-        {/* Bottom CTA */}
-        <section className="rounded-[30px] bg-black p-8 text-white sm:p-12">
-          <div className="flex flex-col items-start justify-between gap-6 md:flex-row md:items-center">
-            <div className="space-y-2">
-              <h2 className="text-3xl font-extrabold tracking-tight">
-                Ready to automate your daily job search?
-              </h2>
-              <p className="text-sm text-white/75">
-                Set up your target roles, master resume, and 2 starter stories in under 2 minutes.
-              </p>
-            </div>
-            <Link
-              href="/login"
-              className="slush-pill inline-flex shrink-0 items-center gap-2 rounded-full bg-slushBlue px-7 py-3.5 text-sm font-bold text-white hover:bg-slushBlueBright"
-            >
-              Launch Job Copilot <ArrowUpRight className="h-4 w-4" />
-            </Link>
+            <h3 className="font-serif text-3xl font-light leading-tight text-originInk">
+              Answers &amp; daily digest
+            </h3>
+            <p className="text-sm leading-relaxed text-originSubtle">
+              Voyage AI + pgvector retrieves your real project stories to draft tailored DM/portal answers and deliver daily Resend alerts.
+            </p>
           </div>
         </section>
       </div>

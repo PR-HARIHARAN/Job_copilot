@@ -78,13 +78,20 @@ def health_check():
 
 
 # --- Cron & Pipeline ---
-def _run_pipeline_for_profile(profile: dict) -> dict:
+class RunPipelineRequest(BaseModel):
+    channels: list[str] = ["tavily", "linkedin", "x"]
+
+
+def _run_pipeline_for_profile(profile: dict, channels: list[str] | None = None) -> dict:
     result = daily_pipeline_graph.invoke(
         {
             "user_profile": profile,
+            "channels": channels or ["tavily", "linkedin", "x"],
             "search_plan": {},
             "search_queries": [],
+            "social_queries": [],
             "search_urls": [],
+            "social_posts": [],
             "extracted_jobs": [],
             "filtered_jobs": [],
             "analyzed_jobs": [],
@@ -100,7 +107,7 @@ def _run_pipeline_for_profile(profile: dict) -> dict:
 
 @app.post("/api/cron/daily-digest")
 def run_daily_digest_cron(authorization: str | None = Header(default=None)):
-    """Triggered daily by GitHub Actions with CRON_SECRET."""
+    """Triggered daily by GitHub Actions with CRON_SECRET (always runs all channels)."""
     cfg = get_settings()
     expected = f"Bearer {cfg.CRON_SECRET}" if cfg.CRON_SECRET else ""
     if not cfg.CRON_SECRET or authorization != expected:
@@ -117,7 +124,7 @@ def run_daily_digest_cron(authorization: str | None = Header(default=None)):
     results = []
     for profile in profiles:
         try:
-            results.append(_run_pipeline_for_profile(profile))
+            results.append(_run_pipeline_for_profile(profile, channels=["tavily", "linkedin", "x"]))
         except Exception as exc:
             logger.error("Pipeline failed for user %s: %s", profile.get("user_id"), exc)
             results.append({"user_id": profile.get("user_id"), "error": str(exc)})
@@ -126,7 +133,10 @@ def run_daily_digest_cron(authorization: str | None = Header(default=None)):
 
 
 @app.post("/api/jobs/run-pipeline")
-def trigger_user_pipeline(user_id: str = Depends(get_current_user_id)):
+def trigger_user_pipeline(
+    payload: RunPipelineRequest | None = None,
+    user_id: str = Depends(get_current_user_id),
+):
     """Manual trigger from /settings 'Run Scraper Now' button."""
     supabase = get_supabase()
     profile_resp = (
@@ -138,11 +148,15 @@ def trigger_user_pipeline(user_id: str = Depends(get_current_user_id)):
     )
     if not profile_resp.data:
         raise HTTPException(status_code=404, detail="User profile not found. Complete onboarding first.")
-    return _run_pipeline_for_profile(profile_resp.data)
+    channels = (payload.channels if payload else None) or ["tavily", "linkedin", "x"]
+    return _run_pipeline_for_profile(profile_resp.data, channels=channels)
 
 
 @app.post("/api/jobs/run-pipeline/stream")
-async def stream_user_pipeline(user_id: str = Depends(get_current_user_id)):
+async def stream_user_pipeline(
+    payload: RunPipelineRequest | None = None,
+    user_id: str = Depends(get_current_user_id),
+):
     """Stream live LangGraph agent thinking, company verification, and experience checks via SSE."""
     supabase = get_supabase()
     profile_resp = (
@@ -156,6 +170,7 @@ async def stream_user_pipeline(user_id: str = Depends(get_current_user_id)):
         raise HTTPException(status_code=404, detail="User profile not found. Complete onboarding first.")
 
     profile = profile_resp.data
+    channels = (payload.channels if payload else None) or ["tavily", "linkedin", "x"]
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
 
@@ -167,9 +182,12 @@ async def stream_user_pipeline(user_id: str = Depends(get_current_user_id)):
             res = daily_pipeline_graph.invoke(
                 {
                     "user_profile": profile,
+                    "channels": channels,
                     "search_plan": {},
                     "search_queries": [],
+                    "social_queries": [],
                     "search_urls": [],
+                    "social_posts": [],
                     "extracted_jobs": [],
                     "filtered_jobs": [],
                     "analyzed_jobs": [],

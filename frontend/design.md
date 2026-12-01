@@ -1,103 +1,73 @@
-# Slush design system
+# Origin design system
 
 > Extracted by [Inspo](https://github.com/Nutlope/inspo) (open source, MIT, powered by Together AI). Reference material for *intentional* design decisions: adapt, don't copy.
 
-> Save this as `DESIGN.md` in your project and re-reference it as you build; re-fetch anytime at https://inspomcp.dev/d/slush-app/DESIGN.md
+> Save this as `DESIGN.md` in your project and re-reference it as you build; re-fetch anytime at https://inspomcp.dev/d/useorigin-com/DESIGN.md
 
-- **Source:** https://slush.app
+- **Source:** https://useorigin.com
 - **Captured:** 2026-09-10
 - **Mode:** light
 - **Macrostructure:** Marquee Hero
+- **Stack:** Webflow
 
 ## Tone
 
-High-energy composition featuring massive black sans-serif typography overlaid on a 3D blue organic shape. Playful 3D icons and pill-shaped navigation buttons create a tactile, modern web3 aesthetic.  ·  crypto hero, 3d playful web design, bold typography fintech, saturated blue landing page, web3 playful aesthetic
+High-contrast composition featuring a deep blue sky background and elegant serif typography. The layout uses a centered, airy hierarchy with a floating promotional pill and a partial mobile device mockup for visual proof.  ·  fintech hero, serif typography, blue gradient background, luxury ai landing page, editorial fintech design
 
 ## Colors
 
 | Hex | Role (heuristic) |
 |---|---|
-| `#0b83ef` | support |
-| `#6bc3f1` | support |
-| `#0454ac` | accent |
-| `#757066` | support |
-| `#bca4cc` | muted |
+| `#0c649c` | support |
+| `#84b4cc` | support |
+| `#045991` | accent |
+| `#658ba5` | support |
+| `#bcd1de` | muted |
 
-Color words: *saturated*, *cool*, *high-contrast*
+Color words: *cool*, *saturated*
 
 ## Typography
 
-Detected typefaces: **Lateral**, **Aeonik Pro**
+Detected typefaces: **Lyondisplay App**, **Suisseintltrial**
 
 | Role | Family | Size | Weight | Line-height | Letter-spacing |
 |---|---|---|---|---|---|
-| h2 | Aeonik Pro | 64px | 500 | 1 | -0.64px |
-| h3 | Aeonik Pro | 64px | 500 | 1 | -0.64px |
-| body | Aeonik Pro | 16px | 500 | 1.25 | 0 |
-| button | Aeonik Pro | 16px | 500 | 1.25 | 0 |
+| h1 | Lyondisplay App | 96px | 300 | 1.15 | 0 |
+| h2 | Lyondisplay App | 48px | 300 | 1.15 | 0 |
+| h3 | Lyondisplay App | 36px | 300 | 1.15 | 0 |
+| body | Suisseintltrial | 16px | 400 | 1.5 | 0 |
+| button | Roboto Mono | 12px | 500 | 2 | 0 |
 
 ## Spacing scale
 
-`6px` · `100px` · `166px` · `180px` · `192px`
+`8px` · `16px` · `32px` · `45px` · `48px` · `60px` · `96px` · `100px`
 
 Base step looks like **4px**.
 
 ## Border radius
 
-`0px` · `30px`
+`0px` · `8px` · `24px`
 
 ## Container
 
-Max content width: **1440px**
+Max content width: **1200px**
 
 ## CSS variables exposed by the source
 
 ```css
 :root {
-  --color--orange-800: #fb4903;
-  --color-ease: cubic-bezier(.216, .62, .356, 1);
-  --gap-ml: 1.5em;
-  --gap-xl: 3em;
-  --radius-container: 2.5em;
-  --color--yellow-700: #ffd731;
-  --color--green-700: #55db9c;
-  --gap-xxl: 4em;
-  --size-unit: 16;
-  --gap-sm: 1em;
-  --color--blue-100: #dceeff;
-  --gap-s: .75em;
-  --color--violet-100: #f8f0ff;
-  --color--green-100: #99e9c4;
-  --size-font: calc(clamp(992px, 100vw, 2250px) / (1440 / 16));
-  --gap-l: 2em;
-  --color--blue-700: #4da2ff;
-  --gap-xs: .5em;
-  --gap-m: 1.25em;
-  --size-container: clamp(992px, 100vw, 2250px);
-  --size-container-min: 992px;
-  --size-container-ideal: 1440;
-  --color--yellow-100: #ffefad;
-  --color--purple-800: #5c4ade;
-  --color--dark: black;
-  --color--violet-700: #e9ccff;
-  --size-container-max: 2250px;
-  --gap-xxs: .25em;
-  --color--light: white;
-  --duration-fade: 0.15s;
-  --page-padding: .75em;
-  --cubic-bounce: linear(0, 1.3, 1, 0.92, 1, 0.99, 1, 1.004, 0.998, 1 100% 100%);
-  --smooth-ease: cubic-bezier(.32, .72, 0, 1);
-  --duration-medium: 0.85s;
-  --cubic-default: cubic-bezier(0.65, 0.05, 0, 1);
-  --duration-default: 0.75s;
+  --radius: 230px;
+  --size: 450px;
+  --fs-list-renderindex: 0;
+  --icon-size: 170px;
 }
 ```
 
 ## Components present
 
-- hero fullbleed
-- hero with cta
 - sticky nav
+- hero with cta
+- hero fullbleed
 
 ## Notes for the agent
 

@@ -59,37 +59,37 @@ export default function KnowledgePage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-4xl font-bold tracking-[-0.03em] text-black">
+          <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
             Global Knowledge Base
           </h1>
-          <p className="mt-1 text-sm text-slushStone">
-            Projects, metrics, and failure stories embedded via Voyage AI (<code>voyage-3-lite</code>).
+          <p className="mt-1 text-sm text-originSubtle">
+            Projects, metrics, and failure stories embedded via Voyage AI (<code className="font-mono text-originDeep">voyage-3-lite</code>).
           </p>
         </div>
         <button
           onClick={handleSyncEmbeddings}
-          className="slush-pill flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-4 py-2.5 text-xs font-semibold text-black hover:bg-slushBlueTint"
+          className="origin-pill origin-btn-mono flex items-center gap-1.5 rounded-full border border-originSlate/30 bg-white px-4 py-2 text-originDeep hover:border-originDeep"
         >
           <RefreshCw className="h-3.5 w-3.5" />
           Sync Missing Embeddings
         </button>
       </div>
 
-      <form onSubmit={handleCreate} className="slush-card space-y-4 p-6">
+      <form onSubmit={handleCreate} className="origin-card space-y-4 p-6">
         <div className="grid gap-3 sm:grid-cols-4">
           <input
             value={title}
             onChange={(e) => setTitle(e.target.value)}
             placeholder="Story / Project title"
             required
-            className="rounded-full border border-black/15 bg-slushBlueTint/30 px-4 py-2.5 text-sm font-medium outline-none focus:border-slushBlue sm:col-span-3"
+            className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep sm:col-span-3"
           />
           <select
             value={category}
             onChange={(e) =>
               setCategory(e.target.value as KnowledgeBaseItem["category"])
             }
-            className="rounded-full border border-black/15 bg-white px-4 py-2.5 text-sm font-semibold outline-none"
+            className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none"
           >
             {CATEGORIES.map((c) => (
               <option key={c} value={c}>
@@ -104,13 +104,13 @@ export default function KnowledgePage() {
           onChange={(e) => setContent(e.target.value)}
           placeholder="Describe architecture, metrics, trade-offs, and outcomes..."
           required
-          className="w-full rounded-[22px] border border-black/15 bg-slushBlueTint/20 p-4 text-sm outline-none focus:border-slushBlue"
+          className="w-full rounded-2xl border border-originSlate/25 bg-originCanvas p-4 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
         />
         <div className="flex justify-end">
           <button
             type="submit"
             disabled={saving}
-            className="slush-pill flex items-center gap-1.5 rounded-full bg-black px-5 py-2.5 text-xs font-semibold text-white hover:bg-slushBlue disabled:opacity-50"
+            className="origin-pill origin-btn-mono flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
           >
             <Plus className="h-4 w-4" />
             {saving ? "Embedding & Saving..." : "Add to Knowledge Base"}
@@ -120,33 +120,33 @@ export default function KnowledgePage() {
 
       <div className="grid gap-5 md:grid-cols-2">
         {items.map((item) => (
-          <div key={item.id} className="slush-card space-y-3 p-6">
+          <div key={item.id} className="origin-card space-y-3 p-6">
             <div className="flex items-center justify-between">
-              <span className="rounded-full bg-slushBlueTint px-3 py-1 text-[11px] font-bold uppercase text-slushBlueDeep">
+              <span className="origin-btn-mono rounded-full bg-originMist/45 px-3 py-1 text-originDeep">
                 {item.category}
               </span>
               <div className="flex items-center gap-2">
                 {item.embedded ? (
-                  <span className="flex items-center gap-1 rounded-full bg-slushGreenTint px-2.5 py-0.5 text-[11px] font-bold text-black">
+                  <span className="flex items-center gap-1 rounded-full bg-teal-50 px-2.5 py-0.5 text-[11px] font-medium text-originSuccess">
                     <CheckCircle2 className="h-3.5 w-3.5" /> Embedded
                   </span>
                 ) : (
-                  <span className="flex items-center gap-1 rounded-full bg-slushYellowTint px-2.5 py-0.5 text-[11px] font-bold text-black">
+                  <span className="flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-originWarn">
                     <Clock className="h-3.5 w-3.5" /> Pending
                   </span>
                 )}
                 <button
                   onClick={() => handleDelete(item.id)}
-                  className="rounded-full p-1.5 text-slushStone hover:bg-slushOrange/10 hover:text-slushOrange"
+                  className="rounded-full p-1.5 text-originSlate hover:bg-red-50 hover:text-originDanger"
                 >
                   <Trash2 className="h-4 w-4" />
                 </button>
               </div>
             </div>
-            <h3 className="text-lg font-bold tracking-tight text-black">
+            <h3 className="font-serif text-xl font-normal tracking-tight text-originInk">
               {item.title}
             </h3>
-            <p className="text-xs leading-relaxed text-slushStone">{item.content}</p>
+            <p className="text-xs leading-relaxed text-originSubtle">{item.content}</p>
           </div>
         ))}
       </div>

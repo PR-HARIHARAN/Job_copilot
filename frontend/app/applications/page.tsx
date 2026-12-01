@@ -7,12 +7,12 @@ import { supabase, type JobMatch, type JobStatus } from "@/lib/supabase";
 import { apiFetch } from "@/lib/api";
 
 const STATUSES: { key: JobStatus; label: string; badge: string }[] = [
-  { key: "new", label: "New", badge: "bg-slushBlueTint text-slushBlueDeep" },
-  { key: "saved", label: "Saved", badge: "bg-slushBlue text-white" },
-  { key: "applied", label: "Applied", badge: "bg-slushYellow text-black" },
-  { key: "shortlisted", label: "Shortlisted", badge: "bg-slushGreen text-black" },
-  { key: "interview", label: "Interview", badge: "bg-slushPurple text-white" },
-  { key: "rejected", label: "Rejected", badge: "bg-slushOrange text-white" },
+  { key: "new", label: "New", badge: "bg-originMist/45 text-originDeep" },
+  { key: "saved", label: "Saved", badge: "bg-sky-100 text-originCerulean" },
+  { key: "applied", label: "Applied", badge: "bg-amber-50 text-originWarn" },
+  { key: "shortlisted", label: "Shortlisted", badge: "bg-teal-50 text-originSuccess" },
+  { key: "interview", label: "Interview", badge: "bg-originDeep text-white" },
+  { key: "rejected", label: "Rejected", badge: "bg-red-50 text-originDanger" },
 ];
 
 export default function ApplicationsPage() {
@@ -55,11 +55,11 @@ export default function ApplicationsPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-4xl font-bold tracking-[-0.03em] text-black">
+        <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
           Application Tracker
         </h1>
-        <p className="mt-1 text-sm text-slushStone">
-          Update statuses and notes to drive your Dashboard funnel KPIs.
+        <p className="mt-1 text-sm text-originSubtle">
+          Update statuses and notes to drive your Overview funnel KPIs.
         </p>
       </div>
 
@@ -67,12 +67,12 @@ export default function ApplicationsPage() {
         {STATUSES.map((col) => {
           const colJobs = jobs.filter((j) => j.status === col.key);
           return (
-            <div key={col.key} className="slush-card space-y-3 p-5">
+            <div key={col.key} className="origin-card space-y-3 p-5">
               <div className="flex items-center justify-between">
-                <span className={`rounded-full px-3.5 py-1 text-xs font-bold ${col.badge}`}>
+                <span className={`origin-btn-mono rounded-full px-3.5 py-1 ${col.badge}`}>
                   {col.label}
                 </span>
-                <span className="tabular-nums text-sm font-bold text-slushStone">
+                <span className="tabular-nums font-serif text-xl font-normal text-originSlate">
                   {colJobs.length}
                 </span>
               </div>
@@ -81,19 +81,19 @@ export default function ApplicationsPage() {
                 {colJobs.map((job) => (
                   <div
                     key={job.id}
-                    className="space-y-2.5 rounded-[22px] border border-black/10 bg-slushBlueTint/20 p-4"
+                    className="origin-surface space-y-2.5 p-4"
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-bold uppercase text-slushStone">
+                      <span className="origin-btn-mono text-originSlate">
                         {job.company}
                       </span>
-                      <span className="tabular-nums rounded-full bg-white px-2.5 py-0.5 text-xs font-bold text-slushBlueDeep">
+                      <span className="tabular-nums rounded-full bg-white px-2.5 py-0.5 font-mono text-xs font-medium text-originDeep">
                         {job.match_score}%
                       </span>
                     </div>
                     <Link
                       href={`/jobs/${job.id}`}
-                      className="block text-sm font-bold text-black hover:text-slushBlue"
+                      className="block font-serif text-lg font-normal text-originInk hover:text-originDeep"
                     >
                       {job.title}
                     </Link>
@@ -104,7 +104,7 @@ export default function ApplicationsPage() {
                         onChange={(e) =>
                           updateStatus(job.id, e.target.value as JobStatus)
                         }
-                        className="flex-1 rounded-full border border-black/10 bg-white px-3 py-1.5 text-xs font-semibold outline-none"
+                        className="flex-1 rounded-full border border-originSlate/25 bg-white px-3 py-1.5 text-xs font-medium text-originInk outline-none"
                       >
                         {STATUSES.map((s) => (
                           <option key={s.key} value={s.key}>
@@ -115,7 +115,7 @@ export default function ApplicationsPage() {
                       <button
                         type="button"
                         onClick={() => deleteSession(job.id)}
-                        className="slush-pill inline-flex items-center gap-1 rounded-full border border-slushOrange/30 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slushOrange hover:bg-slushOrange hover:text-white"
+                        className="origin-pill inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-originDanger hover:bg-originDanger hover:text-white"
                         title="Delete session & mapped resume"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -127,12 +127,12 @@ export default function ApplicationsPage() {
                       defaultValue={job.notes}
                       onBlur={(e) => updateNotes(job.id, e.target.value)}
                       placeholder="Add interview/referral notes..."
-                      className="w-full rounded-full bg-white px-3 py-1.5 text-xs outline-none"
+                      className="w-full rounded-full border border-originSlate/20 bg-white px-3 py-1.5 text-xs text-originInk outline-none placeholder:text-originSlate"
                     />
                   </div>
                 ))}
                 {colJobs.length === 0 && (
-                  <p className="py-6 text-center text-xs font-medium text-slushStone">
+                  <p className="py-6 text-center text-xs text-originSlate">
                     No applications
                   </p>
                 )}

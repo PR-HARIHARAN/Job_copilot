@@ -1,6 +1,8 @@
+import json
 import logging
+import re
 import time
-from typing import Callable, TypedDict
+from typing import Callable, Type, TypeVar, TypedDict
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_groq import ChatGroq
@@ -10,10 +12,40 @@ from tavily import TavilyClient
 
 from app.config import get_settings
 from app.db import get_supabase
+from app.services.apify_search import search_linkedin_posts, search_x_posts
 from app.services.emailer import send_daily_digest_email
 from app.services.embeddings import embed_query
 
 logger = logging.getLogger(__name__)
+TModel = TypeVar("TModel", bound=BaseModel)
+
+GENERIC_LISTING_PATTERNS = (
+    r"glassdoor\.co(?:\.in|\.uk)?/Job/",
+    r"indeed\.com/jobs\?",
+    r"linkedin\.com/jobs/search",
+    r"naukri\.com/.*-jobs",
+    r"internshala\.com/internships/?$",
+    r"wellfound\.com/jobs/?$",
+)
+
+
+def _is_generic_listing_url(url: str) -> bool:
+    return any(re.search(pat, url, re.IGNORECASE) for pat in GENERIC_LISTING_PATTERNS)
+
+
+def _invoke_json_model(llm: ChatGroq, schema_cls: Type[TModel], messages: list) -> TModel:
+    """Invoke Groq in json_mode and validate with Pydantic (avoids gpt-oss-20b schema-echo bug)."""
+    json_llm = llm.bind(response_format={"type": "json_object"})
+    resp = json_llm.invoke(messages)
+    raw = str(resp.content).strip()
+    raw = re.sub(r"^```(?:json)?\s*", "", raw)
+    raw = re.sub(r"\s*```$", "", raw)
+    data = json.loads(raw)
+    return schema_cls.model_validate(data)
+
+
+def _norm_role_key(company: str, title: str) -> tuple[str, str]:
+    return (re.sub(r"\s+", " ", (company or "").strip().lower()), re.sub(r"\s+", " ", (title or "").strip().lower()))
 
 
 def _emit(config: RunnableConfig | None, event: dict) -> None:
@@ -27,9 +59,12 @@ def _emit(config: RunnableConfig | None, event: dict) -> None:
 
 class PipelineState(TypedDict):
     user_profile: dict
+    channels: list[str]
     search_plan: dict
     search_queries: list[str]
+    social_queries: list[str]
     search_urls: list[str]
+    social_posts: list[dict]
     extracted_jobs: list[dict]
     filtered_jobs: list[dict]
     analyzed_jobs: list[dict]
@@ -51,14 +86,20 @@ class SearchPlanResult(BaseModel):
     search_queries: list[str] = Field(
         description=(
             "5 targeted web search queries for Tavily targeting specific open postings on "
-            "Greenhouse/Lever/Ashby, LinkedIn (linkedin.com/jobs or hiring posts), X.com (x.com hiring posts), "
-            "YC Jobs, Wellfound, and other reputable job portals."
+            "Greenhouse/Lever/Ashby, YC Jobs, Wellfound, and other reputable job portals."
+        )
+    )
+    social_queries: list[str] = Field(
+        description=(
+            "2 unquoted natural phrases targeting founder/recruiter hiring posts on LinkedIn & X.com "
+            "(e.g. \"I'm hiring for AI Engineer Intern\", \"hiring Python Developer Intern Bangalore\")."
         )
     )
 
 
 class JobFilterResult(BaseModel):
     company_name: str = Field(description="Extracted company/startup name.")
+    role_title: str = Field(default="", description="Extracted job role title.")
     company_verified: bool = Field(
         description="True if this is an authentic, identifiable company posting (not a generic portal or dead/404 page)."
     )
@@ -139,36 +180,33 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         joined_locs = " OR ".join(f'"{l}"' for l in locations[:3])
         fallback_queries = [
             f"({joined_roles}) ({joined_locs}) (site:boards.greenhouse.io OR site:jobs.lever.co OR site:ashbyhq.com)",
-            f"({joined_roles}) ({joined_locs}) (site:linkedin.com/jobs OR site:linkedin.com/posts)",
-            f'({joined_roles}) ("hiring" OR "apply" OR "DM") ({joined_locs}) site:x.com',
             f"({joined_roles}) ({joined_locs}) (site:ycombinator.com/companies OR site:wellfound.com OR site:internshala.com)",
         ]
-        return {"search_plan": {}, "search_queries": fallback_queries}
+        fallback_social = [
+            f"{roles[0]} hiring {locations[0]}",
+            f"{roles[0]} referral",
+        ]
+        return {"search_plan": {}, "search_queries": fallback_queries, "social_queries": fallback_social}
 
     llm = ChatGroq(
         api_key=settings.GROQ_API_KEY,
         model="openai/gpt-oss-20b",
         temperature=0.1,
-    ).with_structured_output(SearchPlanResult, method="json_schema")
+    )
 
     system_prompt = (
-        "You are an expert Opportunity Research Strategist.\n"
-        "Given the candidate's Master Resume and preferences, do two things:\n"
-        "1) Draft a crisp, structured Opportunity Research Prompt modeled on best-in-class startup/AI job hunting:\n"
-        "   - Target paid internships, entry-level, or matching-experience roles at early-stage/YC/recently-funded startups and tech companies\n"
-        "   - Prioritize locations from their resume/preferences (e.g. India: Bangalore, Hyderabad, Remote if applicable)\n"
-        "   - Extract their exact degree/graduation year, technical skills, and deployed projects from the resume\n"
-        "   - Enforce strict verification: real open roles only, exclude expired/generic portals, verify experience level matches\n"
-        "2) Generate 5 high-signal web search queries for Tavily covering ALL of these channels:\n"
-        "   - Query 1: ATS boards (site:boards.greenhouse.io OR site:jobs.lever.co OR site:ashbyhq.com)\n"
-        "   - Query 2: LinkedIn jobs & hiring posts (site:linkedin.com/jobs OR site:linkedin.com/posts)\n"
-        "   - Query 3: X.com / Twitter founder & engineering hiring posts (site:x.com \"hiring\")\n"
-        "   - Query 4: YC & startup portals (site:ycombinator.com/companies OR site:wellfound.com)\n"
-        "   - Query 5: Regional/general job portals (site:internshala.com OR site:naukri.com OR site:cutshort.io OR startup career pages)"
+        "You are an expert Opportunity Research Strategist. Return ONLY a JSON object with keys: "
+        "candidate_summary (string), research_prompt (string), search_queries (array of 3-4 strings), social_queries (array of 2 strings).\n"
+        "1) Draft a structured Opportunity Research Prompt tailored to the resume.\n"
+        "2) Generate 3-4 Tavily queries targeting specific postings on site:boards.greenhouse.io, site:jobs.lever.co, site:ashbyhq.com, site:ycombinator.com/companies, or site:wellfound.com (avoid generic Glassdoor/Indeed search pages).\n"
+        "3) Generate 2 SHORT keyword-only LinkedIn/X.com search queries (3 to 5 words MAX, NO full sentences, NO commas or periods). "
+        "Examples: \"AI Engineer Intern hiring\", \"Python Intern hiring Bangalore\", \"Software Intern referral\"."
     )
 
     try:
-        plan: SearchPlanResult = llm.invoke(
+        plan: SearchPlanResult = _invoke_json_model(
+            llm,
+            SearchPlanResult,
             [
                 SystemMessage(content=system_prompt),
                 HumanMessage(
@@ -177,11 +215,22 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
                         f"Preferred Locations: {locations}\n"
                         f"Years of Experience: {exp}\n"
                         f"Min Compensation: {min_comp}\n\n"
-                        f"Master Resume:\n{resume_text[:5000] or 'No resume pasted yet.'}"
+                        f"Master Resume:\n{resume_text[:4000] or 'No resume pasted yet.'}"
                     )
                 ),
-            ]
+            ],
         )
+        # Guardrail: LinkedIn/X search returns 0 results for long sentences; enforce <= 6 words per social query
+        clean_social: list[str] = []
+        for q in plan.social_queries[:2]:
+            words = [w.strip(".,;:!?'\"") for w in q.split() if w.strip(".,;:!?'\"")]
+            if 2 <= len(words) <= 6:
+                clean_social.append(" ".join(words))
+        if not clean_social:
+            clean_social = [
+                f"{roles[0]} hiring {locations[0]}".strip(),
+                f"{roles[1] if len(roles) > 1 else roles[0]} hiring".strip(),
+            ]
         _emit(config, {
             "step": "plan",
             "status": "done",
@@ -192,7 +241,8 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         })
         return {
             "search_plan": plan.model_dump(),
-            "search_queries": plan.search_queries[:6],
+            "search_queries": plan.search_queries[:4],
+            "social_queries": clean_social[:2],
         }
     except Exception as exc:
         logger.warning("Search plan drafting failed (%s); using default queries", exc)
@@ -200,29 +250,25 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
             f'("{r}") (site:boards.greenhouse.io OR site:jobs.lever.co OR site:ashbyhq.com)'
             for r in roles[:3]
         ]
+        fallback_social = [f"{r} hiring" for r in roles[:2]]
         _emit(config, {
             "step": "plan",
             "status": "warning",
             "message": f"Using fallback search queries ({exc}).",
         })
-        return {"search_plan": {}, "search_queries": fallback_queries}
+        return {"search_plan": {}, "search_queries": fallback_queries, "social_queries": fallback_social}
 
 
 def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
-    """Node 1: Execute drafted search queries via Tavily and deduplicate."""
+    """Node 1: Execute drafted search queries via selected channels (Tavily, Apify LinkedIn, Apify X.com) and deduplicate."""
     settings = get_settings()
     profile = state["user_profile"]
     user_id = profile["user_id"]
+    channels = set(state.get("channels") or ["tavily", "linkedin", "x"])
     queries = state.get("search_queries") or []
+    social_queries = state.get("social_queries") or []
 
-    if not settings.TAVILY_API_KEY:
-        logger.warning("TAVILY_API_KEY not configured; skipping job discovery")
-        _emit(config, {"step": "discover", "status": "warning", "message": "TAVILY_API_KEY not configured."})
-        return {"search_urls": []}
-
-    tavily = TavilyClient(api_key=settings.TAVILY_API_KEY)
     supabase = get_supabase()
-
     existing_resp = (
         supabase.table("job_matches")
         .select("url")
@@ -234,80 +280,146 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     discovered_urls: list[str] = []
     seen = set(existing_urls)
 
-    for query in queries[:6]:
-        _emit(config, {
-            "step": "discover",
-            "status": "thinking",
-            "message": f"Searching web: {query}",
-        })
-        try:
-            res = tavily.search(query=query, max_results=5, search_depth="advanced", days=14)
-            for item in res.get("results", []):
-                url = item.get("url", "").strip()
-                if url and url not in seen:
-                    seen.add(url)
-                    discovered_urls.append(url)
-        except Exception as exc:
-            logger.error("Tavily search failed for query %s: %s", query, exc)
+    # 1) Tavily Web Search (basic depth = 1 credit/query, pre-filters generic listing pages)
+    if "tavily" in channels:
+        if settings.TAVILY_API_KEY:
+            tavily = TavilyClient(api_key=settings.TAVILY_API_KEY)
+            for query in queries[:4]:
+                _emit(config, {
+                    "step": "discover",
+                    "status": "thinking",
+                    "message": f"Tavily search (basic): {query}",
+                })
+                try:
+                    res = tavily.search(query=query, max_results=4, search_depth="basic", days=14)
+                    for item in res.get("results", []):
+                        url = item.get("url", "").strip()
+                        if url and url not in seen and not _is_generic_listing_url(url):
+                            seen.add(url)
+                            discovered_urls.append(url)
+                except Exception as exc:
+                    logger.error("Tavily search failed for query %s: %s", query, exc)
+                    _emit(config, {
+                        "step": "discover",
+                        "status": "warning",
+                        "message": f"Tavily search error: {exc}",
+                    })
+        else:
+            _emit(config, {"step": "discover", "status": "warning", "message": "TAVILY_API_KEY not configured."})
+
+    # 2) Apify LinkedIn Post Search + X.com Search (cookie-less, capped for low credits)
+    social_posts: list[dict] = []
+    if settings.APIFY_API_TOKEN and social_queries:
+        li_posts: list[dict] = []
+        x_posts: list[dict] = []
+
+        if "linkedin" in channels:
             _emit(config, {
                 "step": "discover",
-                "status": "warning",
-                "message": f"Search error: {exc}",
+                "status": "thinking",
+                "message": f"Running Apify LinkedIn Post Search ({settings.APIFY_LINKEDIN_ACTOR}) with queries: {social_queries}...",
+            })
+            li_posts = search_linkedin_posts(social_queries, max_posts=5)
+            _emit(config, {
+                "step": "discover",
+                "status": "done",
+                "message": f"Apify LinkedIn found {len(li_posts)} hiring/referral post(s).",
             })
 
-    selected = discovered_urls[:8]
+        if "x" in channels:
+            _emit(config, {
+                "step": "discover",
+                "status": "thinking",
+                "message": f"Running Apify X.com Search ({settings.APIFY_X_ACTOR}) with queries: {social_queries}...",
+            })
+            x_posts = search_x_posts(social_queries, max_items=5)
+            _emit(config, {
+                "step": "discover",
+                "status": "done",
+                "message": f"Apify X.com found {len(x_posts)} hiring post(s).",
+            })
+
+        for post in li_posts + x_posts:
+            apply_urls = [u for u in (post.get("apply_urls") or []) if not _is_generic_listing_url(u)]
+            target_url = next((u for u in apply_urls if u not in seen), None) or post["post_url"]
+            if target_url in seen or _is_generic_listing_url(target_url):
+                continue
+            seen.add(target_url)
+            post["target_url"] = target_url
+            social_posts.append(post)
+            if apply_urls and target_url == apply_urls[0]:
+                discovered_urls.append(target_url)
+
+    selected = discovered_urls[:6]
     _emit(config, {
         "step": "discover",
         "status": "done",
-        "message": f"Discovered {len(selected)} new unique opportunity URL(s) across ATS, LinkedIn, X.com & job portals.",
+        "message": f"Discovered {len(selected)} portal URL(s) and {len(social_posts)} LinkedIn/X.com post(s).",
     })
-    return {"search_urls": selected}
+    return {"search_urls": selected, "social_posts": social_posts[:6]}
 
 
 def extract_jds(state: PipelineState, config: RunnableConfig) -> dict:
-    """Node 2: Extract clean Markdown JDs and application questions via Tavily."""
+    """Node 2: Extract clean Markdown JDs via Tavily and merge LinkedIn/X.com posts."""
     urls = state.get("search_urls") or []
-    if not urls:
-        _emit(config, {"step": "extract", "status": "done", "message": "No new URLs to extract."})
+    social_posts = state.get("social_posts") or []
+
+    if not urls and not social_posts:
+        _emit(config, {"step": "extract", "status": "done", "message": "No new URLs or posts to extract."})
         return {"extracted_jobs": []}
 
     _emit(config, {
         "step": "extract",
         "status": "thinking",
-        "message": f"Extracting full Markdown JDs & application questions from {len(urls)} posting(s)...",
+        "message": f"Extracting {len(urls)} portal URL(s) and processing {len(social_posts)} LinkedIn/X.com post(s)...",
     })
 
     settings = get_settings()
-    tavily = TavilyClient(api_key=settings.TAVILY_API_KEY)
-    extracted: list[dict] = []
+    extracted_by_url: dict[str, dict] = {}
 
-    try:
-        res = tavily.extract(urls=urls[:8])
-        for item in res.get("results", []):
-            raw_content = item.get("raw_content") or item.get("content") or ""
-            url = item.get("url", "")
-            if url and raw_content:
-                extracted.append(
-                    {
+    if urls and settings.TAVILY_API_KEY:
+        tavily = TavilyClient(api_key=settings.TAVILY_API_KEY)
+        try:
+            res = tavily.extract(urls=urls[:8])
+            for item in res.get("results", []):
+                raw_content = item.get("raw_content") or item.get("content") or ""
+                url = item.get("url", "")
+                if url and raw_content:
+                    extracted_by_url[url] = {
                         "url": url,
                         "source_ats": _detect_ats(url),
                         "jd_markdown": raw_content[:12000],
                     }
-                )
-    except Exception as exc:
-        logger.error("Tavily extract failed: %s", exc)
-        _emit(config, {"step": "extract", "status": "warning", "message": f"Extract error: {exc}"})
+        except Exception as exc:
+            logger.error("Tavily extract failed: %s", exc)
+            _emit(config, {"step": "extract", "status": "warning", "message": f"Extract error: {exc}"})
 
+    # Merge social posts (enriching extracted portal pages or keeping direct DM/referral posts)
+    for post in social_posts:
+        t_url = post.get("target_url") or post["post_url"]
+        if t_url in extracted_by_url:
+            extracted_by_url[t_url]["jd_markdown"] = (
+                f"{post['text']}\n\n--- LINKED APPLICATION PORTAL ---\n"
+                f"{extracted_by_url[t_url]['jd_markdown']}"
+            )[:12000]
+        else:
+            extracted_by_url[t_url] = {
+                "url": t_url,
+                "source_ats": _detect_ats(t_url),
+                "jd_markdown": post["text"][:12000],
+            }
+
+    extracted = list(extracted_by_url.values())
     _emit(config, {
         "step": "extract",
         "status": "done",
-        "message": f"Successfully extracted {len(extracted)} job description(s).",
+        "message": f"Prepared {len(extracted)} opportunity description(s) for verification.",
     })
     return {"extracted_jobs": extracted}
 
 
 def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
-    """Node 3: Strictly verify company, open status, year/experience match, and priority rank."""
+    """Node 3: Verify company, open status, year/experience match, and deduplicate by (company, title)."""
     jobs = state.get("extracted_jobs") or []
     if not jobs:
         _emit(config, {"step": "filter", "status": "done", "message": "No extracted jobs to verify."})
@@ -320,16 +432,32 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     _emit(config, {
         "step": "filter",
         "status": "thinking",
-        "message": f"Verifying company authenticity, open status & experience/year match for {len(jobs)} posting(s)...",
+        "message": f"Verifying company authenticity, open status & duplicate roles for {len(jobs)} posting(s)...",
     })
 
+    supabase = get_supabase()
     profile = state["user_profile"]
+    user_id = profile["user_id"]
+
+    # Load existing (company, title) pairs to prevent duplicate roles across different URLs/platforms
+    existing_roles_resp = (
+        supabase.table("job_matches")
+        .select("company, title")
+        .eq("user_id", user_id)
+        .execute()
+    )
+    seen_roles: set[tuple[str, str]] = {
+        _norm_role_key(r.get("company", ""), r.get("title", ""))
+        for r in (existing_roles_resp.data or [])
+        if r.get("company") and r.get("title")
+    }
+
     plan_summary = (state.get("search_plan") or {}).get("candidate_summary", "")
     llm = ChatGroq(
         api_key=settings.GROQ_API_KEY,
         model="openai/gpt-oss-20b",
         temperature=0,
-    ).with_structured_output(JobFilterResult, method="json_schema")
+    )
 
     surviving: list[dict] = []
     criteria = (
@@ -341,24 +469,47 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     )
 
     for job in jobs:
+        if _is_generic_listing_url(job["url"]) or len((job.get("jd_markdown") or "").strip()) < 120:
+            _emit(config, {
+                "step": "filter",
+                "status": "reject",
+                "message": f"REJECTED {job['url']} — Generic search listing or insufficient posting text (0 LLM tokens used).",
+            })
+            continue
+
         try:
-            decision: JobFilterResult = llm.invoke(
+            decision: JobFilterResult = _invoke_json_model(
+                llm,
+                JobFilterResult,
                 [
                     SystemMessage(
                         content=(
-                            "You are a strict opportunity verification & company-quality agent.\n"
-                            "1) Verify the company is real, reputable, and worth applying to (is_good_company=False for pay-to-play training programs, unpaid certificate mills, spam, or generic job portals).\n"
-                            "2) Verify this is a specific active opening (exclude expired/closed jobs).\n"
-                            "3) Extract location/remote status and any posting date/year or graduation cohort year.\n"
-                            "4) Check whether required experience matches the candidate (reject opportunities requiring several years of experience if candidate is entry-level/fresher).\n"
-                            "5) Assign priority_rank 1-10 (higher for YC/recently-funded startups, small teams, recent postings, strong skill overlap)."
+                            "You are a strict opportunity verification & company-quality agent. Return ONLY a JSON object with keys: "
+                            "company_name (string), role_title (optional string), company_verified (bool), is_good_company (bool), "
+                            "company_tier (string), is_open (bool), location (string), posting_year (string), "
+                            "experience_matches (bool), priority_rank (int 1-10), keep (bool), reason (string).\n"
+                            "Rules:\n"
+                            "1) Reject pay-to-play training mills, spam, expired jobs, and generic job search listing pages.\n"
+                            "2) Reject roles requiring several years of experience if candidate is entry-level/fresher."
                         )
                     ),
                     HumanMessage(
-                        content=f"Candidate Criteria:\n{criteria}\n\nURL: {job['url']}\n\nJob Posting:\n{job['jd_markdown'][:4000]}"
+                        content=f"Candidate Criteria:\n{criteria}\n\nURL: {job['url']}\n\nJob Posting:\n{job['jd_markdown'][:3500]}"
                     ),
-                ]
+                ],
             )
+            # Check duplicate (company, title) if title mentioned in JD or decision
+            inferred_title = getattr(decision, "role_title", None) or ""
+            role_key = _norm_role_key(decision.company_name, inferred_title)
+            if inferred_title and role_key in seen_roles:
+                _emit(config, {
+                    "step": "filter",
+                    "status": "reject",
+                    "company": decision.company_name,
+                    "message": f"SKIPPED DUPLICATE {decision.company_name} — {inferred_title} (already saved in your matches).",
+                })
+                continue
+
             _emit(config, {
                 "step": "filter",
                 "status": "keep" if decision.keep else "reject",
@@ -373,18 +524,19 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
                 ),
             })
             if decision.keep:
+                if inferred_title:
+                    seen_roles.add(role_key)
                 job["location"] = decision.location
                 job["posting_year"] = decision.posting_year
                 job["priority_rank"] = decision.priority_rank
                 surviving.append(job)
         except Exception as exc:
-            logger.warning("Filter failed for %s (%s); keeping by default", job["url"], exc)
+            logger.warning("Filter parse failed for %s (%s); rejecting unsafe page", job["url"], exc)
             _emit(config, {
                 "step": "filter",
                 "status": "warning",
-                "message": f"Verification fallback (kept) for {job['url']}: {exc}",
+                "message": f"Skipped {job['url']} due to verification parse error: {exc}",
             })
-            surviving.append(job)
 
     surviving.sort(key=lambda j: j.get("priority_rank", 5), reverse=True)
     _emit(config, {
@@ -392,7 +544,7 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
         "status": "done",
         "message": f"{len(surviving)} of {len(jobs)} posting(s) verified open and ranked by priority.",
     })
-    return {"filtered_jobs": surviving}
+    return {"filtered_jobs": surviving[:5]}
 
 
 def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
@@ -412,7 +564,19 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
         api_key=settings.GROQ_API_KEY,
         model="openai/gpt-oss-120b",
         temperature=0.2,
-    ).with_structured_output(JobAnalysisResult, method="json_schema")
+    )
+
+    existing_roles_resp = (
+        supabase.table("job_matches")
+        .select("company, title")
+        .eq("user_id", user_id)
+        .execute()
+    )
+    seen_roles: set[tuple[str, str]] = {
+        _norm_role_key(r.get("company", ""), r.get("title", ""))
+        for r in (existing_roles_resp.data or [])
+        if r.get("company") and r.get("title")
+    }
 
     analyzed: list[dict] = []
 
@@ -434,7 +598,7 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
         kb_context = "No knowledge base stories available."
         try:
             if settings.VOYAGE_API_KEY:
-                jd_embedding = embed_query(job["jd_markdown"][:4000])
+                jd_embedding = embed_query(job["jd_markdown"][:2000])
                 kb_resp = supabase.rpc(
                     "match_kb_chunks",
                     {
@@ -455,17 +619,19 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
             f"### CANDIDATE MASTER RESUME\n{resume_text}\n\n"
             f"### CANDIDATE GLOBAL KNOWLEDGE BASE\n{kb_context}\n\n"
             "### TASK\n"
-            "Analyze the provided Job Description against the candidate's resume and knowledge base. "
-            "Compute an honest match_score (0-100), list missing ATS keywords, write a crisp 2-3 sentence summary in second-person voice ('Your experience...') explaining why their profile is a good fit, "
-            "extract any public custom application questions, and draft tailored, metric-backed answers."
+            "Return ONLY a JSON object with keys: company (string), title (string), compensation (string), "
+            "match_score (int 0-100), missing_keywords (array of strings), summary (string, 2-3 sentences in second-person 'Your experience...'), "
+            "extracted_questions (array of strings), draft_answers (array of strings, 1-to-1 with extracted_questions)."
         )
 
         try:
-            analysis: JobAnalysisResult = llm.invoke(
+            analysis: JobAnalysisResult = _invoke_json_model(
+                llm,
+                JobAnalysisResult,
                 [
                     SystemMessage(content=system_prompt),
-                    HumanMessage(content=f"URL: {job['url']}\n\nJob Description:\n{job['jd_markdown'][:8000]}"),
-                ]
+                    HumanMessage(content=f"URL: {job['url']}\n\nJob Description:\n{job['jd_markdown'][:7000]}"),
+                ],
             )
         except Exception as exc:
             logger.error("Analysis failed for %s: %s", job["url"], exc)
@@ -475,6 +641,16 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
                 "message": f"Analysis failed for {job['url']}: {exc}",
             })
             continue
+
+        role_key = _norm_role_key(analysis.company, analysis.title)
+        if role_key in seen_roles:
+            _emit(config, {
+                "step": "analyze",
+                "status": "reject",
+                "message": f"Skipped duplicate role: {analysis.company} — {analysis.title} (already saved).",
+            })
+            continue
+        seen_roles.add(role_key)
 
         insert_payload = {
             "user_id": user_id,

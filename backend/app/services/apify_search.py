@@ -1,0 +1,212 @@
+import logging
+import os
+import re
+from langchain_apify import ApifyWrapper
+from langchain_core.documents import Document
+from app.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+URL_REGEX = re.compile(r"https?://[^\s\)\]>\"']+")
+IGNORED_DOMAINS = (
+    "linkedin.com/in/",
+    "linkedin.com/company/",
+    "licdn.com",
+    "x.com/",
+    "twitter.com/",
+    "t.co/",
+    "youtu.be",
+    "youtube.com",
+    "instagram.com",
+)
+
+
+def extract_apply_urls(text: str) -> list[str]:
+    """Extract candidate application portal URLs from post text or comments."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    for match in URL_REGEX.findall(text or ""):
+        clean = match.rstrip(".,;:!?")
+        lower = clean.lower()
+        if any(bad in lower for bad in IGNORED_DOMAINS):
+            continue
+        if clean not in seen:
+            seen.add(clean)
+            urls.append(clean)
+    return urls
+
+
+def _get_apify_wrapper() -> ApifyWrapper | None:
+    settings = get_settings()
+    if not settings.APIFY_API_TOKEN:
+        return None
+    os.environ["APIFY_API_TOKEN"] = settings.APIFY_API_TOKEN
+    os.environ["APIFY_TOKEN"] = settings.APIFY_API_TOKEN
+    return ApifyWrapper()
+
+
+SPAM_MARKERS = ("#jobalert", "#jobsearch", "#freshersjobs", "telegram.me", "t.me/")
+
+
+def _is_aggregator_spam(text: str) -> bool:
+    lower = (text or "").lower()
+    return any(m in lower for m in SPAM_MARKERS)
+
+
+def search_linkedin_posts(queries: list[str], max_posts: int = 5) -> list[dict]:
+    """Run cookie-less harvestapi/linkedin-post-search via langchain-apify ApifyWrapper (low-credit)."""
+    settings = get_settings()
+    apify = _get_apify_wrapper()
+    if not apify or not queries:
+        return []
+
+    clean_queries = [
+        " ".join(w.strip(".,;:!?'\"") for w in q.split() if w.strip(".,;:!?'\""))
+        for q in queries[:2]
+    ]
+    clean_queries = [q for q in clean_queries if q]
+    if not clean_queries:
+        return []
+
+    run_input = {
+        "searchQueries": clean_queries,
+        "postedLimit": "month",
+        "sortBy": "date",
+        "maxPosts": max_posts,
+        "maxComments": 3,
+        "scrapeReactions": False,
+        "postNestedReactions": False,
+        "scrapeComments": True,
+        "postNestedComments": True,
+    }
+
+    def _map_linkedin_item(item: dict) -> Document:
+        # Skip standalone comment items; nested comments are attached to posts
+        if item.get("type") == "comment":
+            return Document(page_content="", metadata={"has_text": False})
+
+        post_text = item.get("content") or item.get("text") or ""
+        post_url = item.get("linkedinUrl") or item.get("url") or item.get("shareLinkedinUrl") or ""
+        author = item.get("author") or {}
+        author_name = author.get("name") or item.get("authorName") or "LinkedIn Author"
+        author_headline = author.get("info") or author.get("headline") or ""
+
+        # Extract any links embedded in contentAttributes (e.g. lnkd.in or external URLs)
+        attr_links: list[str] = []
+        for attr in item.get("contentAttributes") or []:
+            if isinstance(attr, dict):
+                for k in ("textLink", "hyperlink", "url"):
+                    val = attr.get(k)
+                    if val and str(val).startswith("http"):
+                        attr_links.append(str(val))
+
+        comments = item.get("comments") or []
+        comment_texts = []
+        for c in comments[:8]:
+            if isinstance(c, dict):
+                ct = c.get("text") or c.get("content") or c.get("commentary") or ""
+                if ct:
+                    comment_texts.append(ct)
+            elif isinstance(c, str):
+                comment_texts.append(c)
+
+        combined_text = (
+            f"Source: LinkedIn Post by {author_name} ({author_headline})\n"
+            f"Post URL: {post_url}\n\n"
+            f"{post_text}\n\n"
+            + ("Links: " + " ".join(attr_links) + "\n\n" if attr_links else "")
+            + ("Comments:\n" + "\n".join(comment_texts) if comment_texts else "")
+        ).strip()
+
+        return Document(
+            page_content=combined_text[:10000],
+            metadata={"source": "linkedin_post", "post_url": post_url, "has_text": bool(post_text.strip())},
+        )
+
+    results: list[dict] = []
+    try:
+        loader = apify.call_actor(
+            actor_id=settings.APIFY_LINKEDIN_ACTOR,
+            run_input=run_input,
+            dataset_mapping_function=_map_linkedin_item,
+        )
+        for doc in loader.load():
+            post_url = doc.metadata.get("post_url", "")
+            if not post_url or not doc.metadata.get("has_text") or _is_aggregator_spam(doc.page_content):
+                continue
+            results.append(
+                {
+                    "source": "linkedin_post",
+                    "post_url": post_url,
+                    "apply_urls": extract_apply_urls(doc.page_content),
+                    "text": doc.page_content,
+                }
+            )
+    except Exception as exc:
+        logger.error("Apify LinkedIn post search (langchain-apify) failed: %s", exc)
+
+    return results
+
+
+def search_x_posts(queries: list[str], max_items: int = 5) -> list[dict]:
+    """Run low-cost cookie-less Apify X.com search actor via langchain-apify ApifyWrapper."""
+    settings = get_settings()
+    apify = _get_apify_wrapper()
+    if not apify or not queries:
+        return []
+
+    run_input = {
+        "searchTerms": queries[:2],
+        "searchQueries": queries[:2],
+        "maxItems": max_items,
+        "maxTweets": max_items,
+        "queryType": "Latest",
+        "lang": "en",
+    }
+
+    def _map_x_item(item: dict) -> Document:
+        tweet_text = item.get("text") or item.get("fullText") or ""
+        tweet_url = item.get("url") or item.get("twitterUrl") or ""
+        author = item.get("author") or {}
+        handle = author.get("userName") or author.get("username") or "user"
+
+        expanded_urls: list[str] = []
+        for u in (item.get("entities") or {}).get("urls") or []:
+            if isinstance(u, dict) and u.get("expanded_url"):
+                expanded_urls.append(u["expanded_url"])
+
+        combined_text = (
+            f"Source: X.com Post by @{handle}\n"
+            f"Post URL: {tweet_url}\n\n"
+            f"{tweet_text}\n"
+            + ("\nLinks: " + " ".join(expanded_urls) if expanded_urls else "")
+        ).strip()
+
+        return Document(
+            page_content=combined_text[:8000],
+            metadata={"source": "x_post", "post_url": tweet_url, "has_text": bool(tweet_text.strip())},
+        )
+
+    results: list[dict] = []
+    try:
+        loader = apify.call_actor(
+            actor_id=settings.APIFY_X_ACTOR,
+            run_input=run_input,
+            dataset_mapping_function=_map_x_item,
+        )
+        for doc in loader.load():
+            tweet_url = doc.metadata.get("post_url", "")
+            if not tweet_url or not doc.metadata.get("has_text") or _is_aggregator_spam(doc.page_content):
+                continue
+            results.append(
+                {
+                    "source": "x_post",
+                    "post_url": tweet_url,
+                    "apply_urls": extract_apply_urls(doc.page_content),
+                    "text": doc.page_content,
+                }
+            )
+    except Exception as exc:
+        logger.error("Apify X.com search (langchain-apify) failed: %s", exc)
+
+    return results

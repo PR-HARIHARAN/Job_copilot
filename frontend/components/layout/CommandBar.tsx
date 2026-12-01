@@ -5,11 +5,11 @@ import { useRouter } from "next/navigation";
 import { Search } from "lucide-react";
 
 const QUICK_ROUTES = [
-  { label: "Dashboard", href: "/" },
-  { label: "Companies Scraped", href: "/scraped" },
+  { label: "Overview", href: "/" },
+  { label: "Discover Opportunities", href: "/scraped" },
   { label: "Application Tracker", href: "/applications" },
   { label: "Global Knowledge Base", href: "/knowledge" },
-  { label: "Master Resume", href: "/resume" },
+  { label: "Resume Studio", href: "/resume" },
   { label: "Settings & Live Scraper", href: "/settings" },
 ];
 
@@ -44,21 +44,21 @@ export function CommandBar({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 p-4 pt-24 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-originInk/35 p-4 pt-24 backdrop-blur-md"
       onClick={() => setOpen(false)}
     >
       <div
-        className="slush-card w-full max-w-lg p-4"
+        className="origin-card w-full max-w-lg p-4 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center gap-2.5 rounded-full bg-slushBlueTint/60 px-4 py-2.5">
-          <Search className="h-4 w-4 text-slushBlueDeep" />
+        <div className="flex items-center gap-2.5 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2.5">
+          <Search className="h-4 w-4 text-originCerulean" />
           <input
             autoFocus
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Jump to page..."
-            className="w-full bg-transparent text-sm font-medium text-black outline-none placeholder:text-slushStone"
+            placeholder="Jump to workspace..."
+            className="w-full bg-transparent text-sm text-originInk outline-none placeholder:text-originSlate"
           />
         </div>
         <div className="mt-3 space-y-1">
@@ -70,10 +70,10 @@ export function CommandBar({
                 setQuery("");
                 router.push(item.href);
               }}
-              className="flex w-full items-center justify-between rounded-full px-4 py-2.5 text-left text-sm font-semibold text-black transition hover:bg-slushBlue hover:text-white"
+              className="flex w-full items-center justify-between rounded-full px-4 py-2.5 text-left text-sm font-medium text-originInk transition hover:bg-originDeep hover:text-white"
             >
               <span>{item.label}</span>
-              <span className="text-xs opacity-60">{item.href}</span>
+              <span className="font-mono text-xs opacity-70">{item.href}</span>
             </button>
           ))}
         </div>

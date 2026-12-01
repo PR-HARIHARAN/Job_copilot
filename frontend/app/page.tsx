@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowUpRight, Briefcase, CheckCircle2, Radar, Sparkles, Play } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Briefcase, CheckCircle2, Radar, Sparkles, Play } from "lucide-react";
 import { supabase, type JobMatch } from "@/lib/supabase";
 import { LandingView } from "@/components/LandingView";
 
@@ -36,8 +36,8 @@ export default function DashboardPage() {
 
   if (isAuthenticated === null) {
     return (
-      <div className="flex min-h-screen items-center justify-center">
-        <div className="h-7 w-7 animate-spin rounded-full border-4 border-slushBlue border-t-transparent" />
+      <div className="flex min-h-screen items-center justify-center bg-originCanvas">
+        <div className="h-7 w-7 animate-spin rounded-full border-4 border-originCerulean border-t-transparent" />
       </div>
     );
   }
@@ -60,89 +60,86 @@ export default function DashboardPage() {
     .slice(0, 3);
 
   const funnel = [
-    { label: "Scraped", count: jobs.length, bar: "bg-slushBlue", chip: "bg-slushBlueTint text-slushBlueDeep" },
-    { label: "Applied", count: totalApplied, bar: "bg-slushYellow", chip: "bg-slushYellowTint text-black" },
-    { label: "Shortlisted", count: shortlisted, bar: "bg-slushGreen", chip: "bg-slushGreenTint text-black" },
-    { label: "Interview", count: interviews, bar: "bg-slushPurple", chip: "bg-slushViolet text-slushPurple" },
+    { label: "Scraped", count: jobs.length, bar: "bg-originCerulean", chip: "bg-originCerulean/10 text-originDeep" },
+    { label: "Applied", count: totalApplied, bar: "bg-originWarn", chip: "bg-amber-50 text-originWarn" },
+    { label: "Shortlisted", count: shortlisted, bar: "bg-originSuccess", chip: "bg-teal-50 text-originSuccess" },
+    { label: "Interview", count: interviews, bar: "bg-originSky", chip: "bg-originMist/45 text-originDeep" },
   ];
 
   return (
     <div className="space-y-8">
-      {/* Slush Marquee Hero */}
-      <section className="slush-hero relative overflow-hidden p-7 text-white sm:p-10">
-        <div className="pointer-events-none absolute -right-16 -top-16 h-64 w-64 rounded-full bg-slushBlueSky/40 blur-2xl" />
-        <div className="pointer-events-none absolute bottom-0 right-1/4 h-40 w-40 rounded-full bg-white/15 blur-xl" />
+      {/* Cerulean Sky Hero + KPI Grid */}
+      <section className="origin-sky-hero grid items-center gap-8 p-7 text-white lg:grid-cols-12 lg:p-10">
+        <div className="space-y-5 lg:col-span-7">
+          <span className="origin-btn-mono inline-flex items-center gap-1.5 rounded-full border border-white/30 bg-white/15 px-3.5 py-1 text-white backdrop-blur-md">
+            <Sparkles className="h-3.5 w-3.5" /> Daily Opportunity Studio
+          </span>
+          <h1 className="font-serif text-4xl font-light leading-[1.08] tracking-tight text-white sm:text-5xl">
+            High-signal roles, verified and tailored.
+          </h1>
+          <p className="max-w-xl text-sm leading-relaxed text-white/85 sm:text-base">
+            ATS boards, LinkedIn hiring posts, and X.com opportunities ranked against your Knowledge Base and 1-page A4 resume.
+          </p>
+          <div className="flex flex-wrap gap-3 pt-1">
+            <Link
+              href="/settings"
+              className="origin-pill origin-btn-mono inline-flex items-center gap-2 rounded-full bg-white px-6 py-3 text-originDeep shadow-md hover:bg-originMist"
+            >
+              <Play className="h-3 w-3 fill-current" /> Run Live Scraper
+            </Link>
+            <Link
+              href="/scraped"
+              className="origin-pill origin-btn-mono inline-flex items-center gap-2 rounded-full border border-white/35 bg-white/10 px-6 py-3 text-white hover:bg-white/20"
+            >
+              Browse {jobs.length} Roles <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          </div>
+        </div>
 
-        <div className="relative z-10 flex flex-col justify-between gap-8 lg:flex-row lg:items-end">
-          <div className="max-w-2xl space-y-4">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-white/20 px-4 py-1.5 text-xs font-bold uppercase tracking-wider backdrop-blur-sm">
-              <Sparkles className="h-3.5 w-3.5" /> Daily AI Job Pipeline
-            </span>
-            <h1 className="text-4xl font-bold leading-[1.02] tracking-[-0.03em] sm:text-5xl">
-              Land your next role with zero manual busywork.
-            </h1>
-            <p className="max-w-xl text-sm text-white/85 sm:text-base">
-              Verified postings, experience-matched roles, ATS gap detection, and RAG-drafted custom answers ready in one workspace.
-            </p>
-            <div className="flex flex-wrap gap-3 pt-2">
-              <Link
-                href="/settings"
-                className="slush-pill inline-flex items-center gap-2 rounded-full bg-black px-6 py-3 text-sm font-semibold text-white"
-              >
-                <Play className="h-4 w-4 fill-current" /> Run Live Scraper
-              </Link>
-              <Link
-                href="/scraped"
-                className="slush-pill inline-flex items-center gap-2 rounded-full bg-white px-6 py-3 text-sm font-semibold text-black"
-              >
-                Browse {jobs.length} Roles <ArrowUpRight className="h-4 w-4" />
-              </Link>
+        {/* Right: 2x2 Frosted Editorial KPI Grid */}
+        <div className="grid grid-cols-2 gap-3.5 lg:col-span-5">
+          <div className="rounded-2xl border border-white/30 bg-white/95 p-4 text-originInk shadow-sm">
+            <div className="origin-btn-mono flex items-center gap-1.5 text-originSlate">
+              <Radar className="h-3.5 w-3.5 text-originCerulean" /> Scraped Today
+            </div>
+            <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-originInk">
+              {scrapedToday}
             </div>
           </div>
-
-          {/* Hero KPI Pills */}
-          <div className="grid grid-cols-2 gap-3 sm:w-auto">
-            <div className="rounded-[22px] bg-white/95 p-4 text-black shadow-lg">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase text-slushStone">
-                <Radar className="h-3.5 w-3.5 text-slushBlue" /> Scraped Today
-              </div>
-              <div className="tabular-nums mt-1 text-3xl font-bold tracking-tight">
-                {scrapedToday}
-              </div>
+          <div className="rounded-2xl border border-white/30 bg-white/95 p-4 text-originInk shadow-sm">
+            <div className="origin-btn-mono flex items-center gap-1.5 text-originSlate">
+              <Briefcase className="h-3.5 w-3.5 text-originWarn" /> Applied
             </div>
-            <div className="rounded-[22px] bg-white/95 p-4 text-black shadow-lg">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase text-slushStone">
-                <Briefcase className="h-3.5 w-3.5 text-slushOrange" /> Applied
-              </div>
-              <div className="tabular-nums mt-1 text-3xl font-bold tracking-tight">
-                {totalApplied}
-              </div>
+            <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-originInk">
+              {totalApplied}
             </div>
-            <div className="rounded-[22px] bg-white/95 p-4 text-black shadow-lg">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase text-slushStone">
-                <CheckCircle2 className="h-3.5 w-3.5 text-slushGreen" /> Shortlisted
-              </div>
-              <div className="tabular-nums mt-1 text-3xl font-bold tracking-tight">
-                {shortlisted}
-              </div>
+          </div>
+          <div className="rounded-2xl border border-white/30 bg-white/95 p-4 text-originInk shadow-sm">
+            <div className="origin-btn-mono flex items-center gap-1.5 text-originSlate">
+              <CheckCircle2 className="h-3.5 w-3.5 text-originSuccess" /> Shortlisted
             </div>
-            <div className="rounded-[22px] bg-slushYellow p-4 text-black shadow-lg">
-              <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase text-black/70">
-                <Sparkles className="h-3.5 w-3.5" /> Avg Match
-              </div>
-              <div className="tabular-nums mt-1 text-3xl font-bold tracking-tight">
-                {avgScore}%
-              </div>
+            <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-originInk">
+              {shortlisted}
+            </div>
+          </div>
+          <div className="rounded-2xl border border-white/40 bg-originDeep/90 p-4 text-white shadow-sm">
+            <div className="origin-btn-mono flex items-center gap-1.5 text-originMist">
+              <Sparkles className="h-3.5 w-3.5" /> Avg Match
+            </div>
+            <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-white">
+              {avgScore}%
             </div>
           </div>
         </div>
       </section>
 
       {/* Conversion Funnel */}
-      <section className="slush-card p-6 sm:p-8">
+      <section className="origin-card p-6 sm:p-8">
         <div className="mb-5 flex items-center justify-between">
-          <h2 className="text-xl font-bold tracking-tight">Conversion Funnel</h2>
-          <span className="rounded-full bg-slushBlueTint px-3 py-1 text-xs font-semibold text-slushBlueDeep">
+          <h2 className="font-serif text-2xl font-normal tracking-tight text-originInk">
+            Conversion Funnel
+          </h2>
+          <span className="origin-btn-mono rounded-full border border-originMist bg-originCanvas px-3.5 py-1 text-originSlate">
             Live Pipeline
           </span>
         </div>
@@ -152,12 +149,14 @@ export default function DashboardPage() {
             return (
               <div key={stage.label} className="space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className={`rounded-full px-3 py-1 text-xs font-bold ${stage.chip}`}>
+                  <span className={`rounded-full px-3 py-1 text-xs font-medium ${stage.chip}`}>
                     {stage.label}
                   </span>
-                  <span className="tabular-nums text-lg font-bold">{stage.count}</span>
+                  <span className="tabular-nums font-serif text-2xl font-normal text-originInk">
+                    {stage.count}
+                  </span>
                 </div>
-                <div className="h-3 w-full overflow-hidden rounded-full bg-black/5">
+                <div className="h-2 w-full overflow-hidden rounded-full bg-originMist/40">
                   <div
                     className={`h-full rounded-full ${stage.bar}`}
                     style={{ width: `${pct}%` }}
@@ -172,23 +171,25 @@ export default function DashboardPage() {
       {/* Top 3 Matches */}
       <section className="space-y-4">
         <div className="flex items-center justify-between">
-          <h2 className="text-2xl font-bold tracking-tight">Today&apos;s Top Matches</h2>
+          <h2 className="font-serif text-3xl font-light tracking-tight text-originInk">
+            Top Matches
+          </h2>
           <Link
             href="/scraped"
-            className="slush-pill rounded-full bg-black px-4 py-2 text-xs font-semibold text-white"
+            className="origin-pill origin-btn-mono rounded-full border border-originSlate/30 bg-white px-4 py-1.5 text-originDeep hover:border-originDeep"
           >
             View All &rarr;
           </Link>
         </div>
 
         {loading ? (
-          <div className="slush-card p-10 text-center text-sm text-slushStone">
+          <div className="origin-card p-10 text-center text-sm text-originSubtle">
             Loading matches...
           </div>
         ) : topMatches.length === 0 ? (
-          <div className="slush-card p-10 text-center text-sm text-slushStone">
+          <div className="origin-card p-10 text-center text-sm text-originSubtle">
             No job matches yet. Head to{" "}
-            <Link href="/settings" className="font-bold text-slushBlue underline">
+            <Link href="/settings" className="font-medium text-originDeep underline">
               Settings
             </Link>{" "}
             and click <strong>Run Scraper Now</strong>.
@@ -198,40 +199,40 @@ export default function DashboardPage() {
             {topMatches.map((job) => (
               <div
                 key={job.id}
-                className="slush-card flex flex-col justify-between p-6"
+                className="origin-card flex flex-col justify-between p-6"
               >
                 <div>
-                  <div className="mb-3 flex items-center justify-between">
-                    <span className="rounded-full bg-slushBlueTint px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-slushBlueDeep">
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <span className="origin-btn-mono rounded-full border border-originMist bg-originCanvas px-3 py-1 text-originSlate">
                       {job.company || "Company"}
                     </span>
                     <span
-                      className={`tabular-nums rounded-full px-3 py-1 text-xs font-bold ${
+                      className={`tabular-nums rounded-full px-3 py-1 font-mono text-xs font-medium ${
                         job.match_score >= 80
-                          ? "bg-slushGreen text-black"
+                          ? "bg-teal-50 text-originSuccess"
                           : job.match_score >= 60
-                          ? "bg-slushBlue text-white"
-                          : "bg-slushYellow text-black"
+                          ? "bg-originMist/45 text-originDeep"
+                          : "bg-amber-50 text-originWarn"
                       }`}
                     >
                       {job.match_score}% Match
                     </span>
                   </div>
-                  <h3 className="text-lg font-bold tracking-tight text-black">
+                  <h3 className="font-serif text-2xl font-normal leading-snug text-originInk">
                     {job.title}
                   </h3>
-                  <p className="mt-2 line-clamp-3 text-xs leading-relaxed text-slushStone">
+                  <p className="mt-2 line-clamp-3 text-xs leading-relaxed text-originSubtle">
                     {job.summary}
                   </p>
                 </div>
 
-                <div className="mt-5 flex items-center justify-between border-t border-black/5 pt-4">
-                  <span className="text-xs font-semibold text-slushStone">
+                <div className="mt-5 flex items-center justify-between border-t border-originMist/50 pt-4">
+                  <span className="text-xs font-medium text-originSlate">
                     {job.compensation || "Not listed"}
                   </span>
                   <Link
                     href={`/jobs/${job.id}`}
-                    className="slush-pill inline-flex items-center gap-1 rounded-full bg-black px-4 py-2 text-xs font-semibold text-white hover:bg-slushBlue"
+                    className="origin-pill origin-btn-mono inline-flex items-center gap-1 rounded-full bg-originDeep px-4 py-1.5 text-white hover:bg-originCerulean"
                   >
                     Open Copilot <ArrowUpRight className="h-3.5 w-3.5" />
                   </Link>

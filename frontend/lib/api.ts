@@ -94,12 +94,14 @@ export interface PipelineEvent {
 }
 
 export async function streamPipelineRun(
-  onEvent: (event: PipelineEvent) => void
+  onEvent: (event: PipelineEvent) => void,
+  channels: string[] = ["tavily", "linkedin", "x"]
 ): Promise<void> {
   const headers = await getAuthHeaders();
   const res = await fetch(`${BACKEND_URL}/api/jobs/run-pipeline/stream`, {
     method: "POST",
     headers,
+    body: JSON.stringify({ channels }),
   });
   if (!res.ok || !res.body) {
     const errText = await res.text().catch(() => "");

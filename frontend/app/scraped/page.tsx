@@ -55,30 +55,30 @@ export default function ScrapedPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-4xl font-bold tracking-[-0.03em] text-black">
-            Companies Scraped
+          <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
+            Discover Opportunities
           </h1>
-          <p className="mt-1 text-sm text-slushStone">
-            Verified roles discovered across Greenhouse, Lever, Ashby, and startups.
+          <p className="mt-1 text-sm text-originSubtle">
+            Verified roles across ATS boards, LinkedIn, X.com, and startups.
           </p>
         </div>
-        <span className="rounded-full bg-slushBlueTint px-4 py-1.5 text-xs font-bold text-slushBlueDeep">
+        <span className="origin-btn-mono rounded-full border border-originMist bg-white px-4 py-1.5 text-originDeep">
           {filtered.length} Role(s)
         </span>
       </div>
 
       {/* Filters */}
-      <div className="slush-card flex flex-wrap items-center gap-3 p-4">
+      <div className="origin-card flex flex-wrap items-center gap-3 p-4">
         <input
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Filter by company or title..."
-          className="min-w-[220px] flex-1 rounded-full border border-black/15 bg-slushBlueTint/30 px-4 py-2.5 text-sm font-medium outline-none focus:border-slushBlue"
+          className="min-w-[220px] flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
         />
         <select
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
-          className="rounded-full border border-black/15 bg-white px-4 py-2.5 text-sm font-semibold outline-none"
+          className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none"
         >
           <option value="active">Active (Hide Rejected)</option>
           <option value="all">All Statuses</option>
@@ -88,18 +88,18 @@ export default function ScrapedPage() {
         <select
           value={atsFilter}
           onChange={(e) => setAtsFilter(e.target.value)}
-          className="rounded-full border border-black/15 bg-white px-4 py-2.5 text-sm font-semibold outline-none"
+          className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none"
         >
-          <option value="all">All ATS</option>
+          <option value="all">All Sources</option>
           <option value="greenhouse">Greenhouse</option>
           <option value="lever">Lever</option>
           <option value="ashby">Ashby</option>
-          <option value="other">Startup / Other</option>
+          <option value="other">Social / Startup</option>
         </select>
         <select
           value={minScore}
           onChange={(e) => setMinScore(Number(e.target.value))}
-          className="rounded-full border border-black/15 bg-white px-4 py-2.5 text-sm font-semibold outline-none"
+          className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none"
         >
           <option value={0}>Any Match %</option>
           <option value={60}>60%+ Match</option>
@@ -112,46 +112,46 @@ export default function ScrapedPage() {
         {filtered.map((job) => (
           <div
             key={job.id}
-            className={`slush-card flex flex-col justify-between gap-4 p-6 sm:flex-row sm:items-center ${
-              job.status === "rejected" ? "opacity-65" : ""
+            className={`origin-card flex flex-col justify-between gap-4 p-6 sm:flex-row sm:items-center ${
+              job.status === "rejected" ? "opacity-55" : ""
             }`}
           >
             <div className="space-y-2">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded-full bg-slushBlueTint px-3 py-1 text-[11px] font-bold uppercase tracking-wider text-slushBlueDeep">
+                <span className="origin-btn-mono rounded-full border border-originMist bg-originCanvas px-3 py-1 text-originSlate">
                   {job.company}
                 </span>
-                <span className="rounded-full bg-slushVioletTint px-3 py-1 text-[11px] font-bold uppercase text-slushPurple">
+                <span className="origin-btn-mono rounded-full bg-originMist/45 px-3 py-1 text-originDeep">
                   {job.source_ats}
                 </span>
                 <span
-                  className={`tabular-nums rounded-full px-3 py-1 text-xs font-bold ${
+                  className={`tabular-nums rounded-full px-3 py-1 font-mono text-xs font-medium ${
                     job.match_score >= 80
-                      ? "bg-slushGreen text-black"
+                      ? "bg-teal-50 text-originSuccess"
                       : job.match_score >= 60
-                      ? "bg-slushBlue text-white"
-                      : "bg-slushYellow text-black"
+                      ? "bg-originMist/45 text-originDeep"
+                      : "bg-amber-50 text-originWarn"
                   }`}
                 >
                   {job.match_score}% Match
                 </span>
                 {job.status === "rejected" && (
-                  <span className="rounded-full bg-slushOrange px-3 py-1 text-[11px] font-bold uppercase text-white">
+                  <span className="origin-btn-mono rounded-full bg-red-50 px-3 py-1 text-originDanger">
                     Rejected
                   </span>
                 )}
               </div>
-              <h3 className="text-xl font-bold tracking-tight text-black">
+              <h3 className="font-serif text-2xl font-normal tracking-tight text-originInk">
                 {job.title}
               </h3>
-              <p className="text-sm text-slushStone">{job.summary}</p>
+              <p className="text-sm text-originSubtle">{job.summary}</p>
               <div className="flex flex-wrap gap-1.5 pt-1">
                 {(job.missing_keywords || []).slice(0, 5).map((kw) => (
                   <span
                     key={kw}
-                    className="rounded-full bg-slushYellowTint px-3 py-1 text-[11px] font-semibold text-black"
+                    className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-[11px] font-medium text-originWarn"
                   >
-                    Missing: {kw}
+                    + {kw}
                   </span>
                 ))}
               </div>
@@ -162,7 +162,7 @@ export default function ScrapedPage() {
                 href={job.url}
                 target="_blank"
                 rel="noreferrer"
-                className="slush-pill rounded-full border border-black/15 p-2.5 text-black hover:bg-slushBlueTint"
+                className="origin-pill rounded-full border border-originSlate/25 p-2.5 text-originSubtle hover:border-originDeep hover:text-originDeep"
                 title="Open original posting"
               >
                 <ExternalLink className="h-4 w-4" />
@@ -170,30 +170,30 @@ export default function ScrapedPage() {
               <button
                 onClick={() => updateJobStatus(job.id, "applied")}
                 disabled={job.status === "applied"}
-                className="slush-pill flex items-center gap-1.5 rounded-full border border-black/15 px-4 py-2.5 text-xs font-semibold text-black hover:bg-slushGreenTint disabled:opacity-50"
+                className="origin-pill flex items-center gap-1.5 rounded-full border border-originSlate/25 px-4 py-2 text-xs font-medium text-originInk hover:border-originSuccess hover:bg-teal-50 disabled:opacity-45"
               >
-                <Check className="h-3.5 w-3.5" />
+                <Check className="h-3.5 w-3.5 text-originSuccess" />
                 {job.status === "applied" ? "Applied" : "Mark Applied"}
               </button>
               <button
                 onClick={() => updateJobStatus(job.id, "rejected")}
                 disabled={job.status === "rejected"}
-                className="slush-pill flex items-center gap-1.5 rounded-full border border-black/15 px-3.5 py-2.5 text-xs font-semibold text-black hover:bg-slushYellowTint disabled:opacity-50"
+                className="origin-pill flex items-center gap-1.5 rounded-full border border-originSlate/25 px-3.5 py-2 text-xs font-medium text-originSubtle hover:border-originWarn hover:text-originWarn disabled:opacity-45"
                 title="Reject company/role"
               >
-                <XCircle className="h-3.5 w-3.5 text-slushOrange" />
+                <XCircle className="h-3.5 w-3.5 text-originWarn" />
                 Reject
               </button>
               <button
                 onClick={() => deleteJob(job.id)}
-                className="slush-pill rounded-full border border-black/15 p-2.5 text-slushStone hover:bg-slushOrange/10 hover:text-slushOrange"
+                className="origin-pill rounded-full border border-originSlate/25 p-2.5 text-originSlate hover:border-originDanger hover:text-originDanger"
                 title="Delete permanently"
               >
                 <Trash2 className="h-4 w-4" />
               </button>
               <Link
                 href={`/jobs/${job.id}`}
-                className="slush-pill flex items-center gap-1 rounded-full bg-black px-5 py-2.5 text-xs font-semibold text-white hover:bg-slushBlue"
+                className="origin-pill origin-btn-mono flex items-center gap-1 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean"
               >
                 Open Copilot <ArrowUpRight className="h-3.5 w-3.5" />
               </Link>
@@ -201,7 +201,7 @@ export default function ScrapedPage() {
           </div>
         ))}
         {filtered.length === 0 && (
-          <div className="slush-card p-10 text-center text-sm text-slushStone">
+          <div className="origin-card p-10 text-center text-sm text-originSubtle">
             No jobs match your current filters.
           </div>
         )}

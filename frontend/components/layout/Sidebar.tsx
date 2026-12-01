@@ -2,15 +2,15 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { LogOut, Sparkles, Search, Command } from "lucide-react";
+import { LogOut, Search, Command } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 
 const NAV_ITEMS = [
-  { href: "/", label: "Dashboard" },
-  { href: "/scraped", label: "Scraped" },
+  { href: "/", label: "Overview" },
+  { href: "/scraped", label: "Discover" },
   { href: "/applications", label: "Tracker" },
   { href: "/knowledge", label: "Knowledge" },
-  { href: "/resume", label: "Resume" },
+  { href: "/resume", label: "Resume Studio" },
   { href: "/settings", label: "Settings" },
 ];
 
@@ -24,13 +24,13 @@ export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
   }
 
   return (
-    <header className="sticky top-3 z-30 mx-auto mb-6 max-w-[1440px] px-4 sm:px-6">
-      <div className="slush-nav flex flex-wrap items-center justify-between gap-3 rounded-full px-3 py-2 sm:px-4">
+    <header className="sticky top-3 z-30 mx-auto mb-6 max-w-[1200px] px-4 sm:px-6">
+      <div className="origin-nav flex flex-wrap items-center justify-between gap-3 rounded-full px-5 py-2.5">
         <Link href="/" className="flex items-center gap-2.5 pl-1">
-          <div className="flex h-9 w-9 items-center justify-center rounded-full bg-slushBlue text-white shadow-sm">
-            <Sparkles className="h-4 w-4" />
-          </div>
-          <span className="text-base font-bold tracking-tight text-black">
+          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-originDeep text-xs font-serif font-medium text-white">
+            O
+          </span>
+          <span className="font-serif text-xl font-normal tracking-tight text-originInk">
             Job Copilot
           </span>
         </Link>
@@ -45,10 +45,10 @@ export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
               <Link
                 key={item.href}
                 href={item.href}
-                className={`slush-pill rounded-full px-4 py-2 text-sm font-medium ${
+                className={`origin-pill rounded-full px-3.5 py-1.5 text-[13px] font-medium ${
                   active
-                    ? "bg-black text-white"
-                    : "text-black/80 hover:bg-slushBlueTint hover:text-slushBlueDeep"
+                    ? "bg-originDeep text-white shadow-sm"
+                    : "text-originSubtle hover:bg-originMist/35 hover:text-originInk"
                 }`}
               >
                 {item.label}
@@ -61,18 +61,18 @@ export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
           {onOpenCommand && (
             <button
               onClick={onOpenCommand}
-              className="slush-pill flex items-center gap-2 rounded-full bg-slushBlueTint px-3.5 py-2 text-xs font-semibold text-slushBlueDeep"
+              className="origin-pill flex items-center gap-2 rounded-full border border-originSlate/25 bg-white px-3.5 py-1.5 text-xs font-medium text-originSubtle hover:border-originCerulean hover:text-originDeep"
             >
               <Search className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">Search</span>
-              <kbd className="inline-flex items-center gap-0.5 rounded-full bg-white px-1.5 py-0.5 text-[10px] font-bold text-black">
+              <kbd className="inline-flex items-center gap-0.5 rounded-full bg-originMist/40 px-1.5 py-0.5 font-mono text-[10px] font-medium text-originDeep">
                 <Command className="h-2.5 w-2.5" />K
               </kbd>
             </button>
           )}
           <button
             onClick={handleSignOut}
-            className="slush-pill flex items-center gap-1.5 rounded-full border border-black/10 bg-white px-3.5 py-2 text-xs font-semibold text-black hover:bg-black hover:text-white"
+            className="origin-pill origin-btn-mono flex items-center gap-1.5 rounded-full border border-originSlate/25 bg-transparent px-3.5 py-1.5 text-originSubtle hover:border-originDeep hover:text-originDeep"
           >
             <LogOut className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Sign Out</span>
@@ -80,7 +80,7 @@ export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
         </div>
       </div>
 
-      {/* Mobile horizontal pill nav */}
+      {/* Mobile nav */}
       <nav className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-1 lg:hidden">
         {NAV_ITEMS.map((item) => {
           const active =
@@ -91,10 +91,10 @@ export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
             <Link
               key={item.href}
               href={item.href}
-              className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-semibold ${
+              className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-medium ${
                 active
-                  ? "bg-black text-white"
-                  : "bg-white text-black border border-black/10"
+                  ? "bg-originDeep text-white"
+                  : "border border-originSlate/25 bg-white text-originSubtle"
               }`}
             >
               {item.label}

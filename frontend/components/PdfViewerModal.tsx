@@ -67,20 +67,20 @@ function PdfPane({
   error: string | null;
 }) {
   return (
-    <div className="flex h-full flex-col overflow-hidden rounded-[22px] border border-black/10 bg-slushBlueTint/25">
+    <div className="flex h-full flex-col overflow-hidden rounded-xl border border-originMist bg-originCanvas">
       {loading ? (
-        <div className="flex h-full flex-col items-center justify-center gap-3 text-sm font-semibold text-slushBlueDeep">
-          <Loader2 className="h-7 w-7 animate-spin text-slushBlue" />
+        <div className="flex h-full flex-col items-center justify-center gap-3 text-sm font-medium text-originDeep">
+          <Loader2 className="h-7 w-7 animate-spin text-originCerulean" />
           <span>Compiling A4 PDF via pdflatex...</span>
         </div>
       ) : error ? (
-        <div className="flex h-full items-center justify-center p-6 text-center text-xs font-bold text-slushOrange">
+        <div className="flex h-full items-center justify-center p-6 text-center text-xs font-medium text-originDanger">
           {error}
         </div>
       ) : url ? (
         <iframe src={url} title={title} className="h-full w-full bg-white" />
       ) : (
-        <div className="flex h-full items-center justify-center p-6 text-xs text-slushStone">
+        <div className="flex h-full items-center justify-center p-6 text-xs text-originSlate">
           No PDF or LaTeX source available for this resume.
         </div>
       )}
@@ -128,26 +128,26 @@ export function PdfViewerModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-originInk/45 p-4 backdrop-blur-md"
       onClick={onClose}
     >
       <div
-        className={`slush-card flex h-[88vh] w-full flex-col overflow-hidden bg-white p-4 sm:p-5 ${
+        className={`origin-card flex h-[88vh] w-full flex-col overflow-hidden p-4 shadow-2xl sm:p-5 ${
           isComparing ? "max-w-7xl" : "max-w-5xl"
         }`}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Slush Modal Header */}
+        {/* Modal Header */}
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-slushBlue text-white">
+            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-originDeep text-white">
               <FileText className="h-4 w-4" />
             </div>
             <div>
-              <h3 className="text-base font-bold tracking-tight text-black">
+              <h3 className="font-serif text-lg font-normal tracking-tight text-originInk">
                 {target.title}
               </h3>
-              <p className="text-[11px] font-medium text-slushStone">
+              <p className="text-[11px] text-originSubtle">
                 {isComparing ? "Side-by-Side A4 Resume Comparison" : "A4 PDF Document Viewer"}
               </p>
             </div>
@@ -158,10 +158,10 @@ export function PdfViewerModal({
               <button
                 type="button"
                 onClick={() => setIsComparing((prev) => !prev)}
-                className={`slush-pill inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold ${
+                className={`origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 ${
                   isComparing
-                    ? "bg-slushPurple text-white"
-                    : "bg-slushVioletTint text-slushPurple hover:bg-slushPurple hover:text-white"
+                    ? "bg-originCerulean text-white"
+                    : "border border-originMist bg-originCanvas text-originDeep hover:border-originDeep"
                 }`}
               >
                 <Columns2 className="h-3.5 w-3.5" />
@@ -174,7 +174,7 @@ export function PdfViewerModal({
                 <a
                   href={primary.resolvedUrl}
                   download={`${target.title.replace(/[^a-z0-9-_ ]/gi, "_")}.pdf`}
-                  className="slush-pill inline-flex items-center gap-1.5 rounded-full bg-slushBlue px-4 py-2 text-xs font-bold text-white hover:bg-slushBlueDeep"
+                  className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-4 py-1.5 text-white hover:bg-originCerulean"
                 >
                   <Download className="h-3.5 w-3.5" /> Download PDF
                 </a>
@@ -182,7 +182,7 @@ export function PdfViewerModal({
                   href={primary.resolvedUrl}
                   target="_blank"
                   rel="noreferrer"
-                  className="slush-pill inline-flex items-center gap-1.5 rounded-full border border-black/15 bg-white px-4 py-2 text-xs font-bold text-black hover:bg-slushBlueTint"
+                  className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-1.5 text-originInk hover:border-originDeep"
                 >
                   <ExternalLink className="h-3.5 w-3.5" /> New Tab
                 </a>
@@ -192,7 +192,7 @@ export function PdfViewerModal({
             <button
               type="button"
               onClick={onClose}
-              className="slush-pill inline-flex items-center gap-1 rounded-full bg-black px-4 py-2 text-xs font-bold text-white hover:bg-slushOrange"
+              className="origin-pill origin-btn-mono inline-flex items-center gap-1 rounded-full border border-originSlate/25 bg-white px-4 py-1.5 text-originInk hover:border-originDeep"
             >
               <X className="h-3.5 w-3.5" /> Close
             </button>
@@ -204,14 +204,14 @@ export function PdfViewerModal({
           <div className="grid flex-1 gap-4 overflow-hidden lg:grid-cols-2">
             <div className="flex h-full flex-col gap-2 overflow-hidden">
               <div className="flex items-center justify-between px-1">
-                <span className="rounded-full bg-slushBlueTint px-3 py-1 text-xs font-bold text-slushBlueDeep">
+                <span className="rounded-full bg-originMist/45 px-3 py-1 text-xs font-medium text-originDeep">
                   {target.title}
                 </span>
                 {primary.resolvedUrl && (
                   <a
                     href={primary.resolvedUrl}
                     download={`${target.title.replace(/[^a-z0-9-_ ]/gi, "_")}.pdf`}
-                    className="text-xs font-bold text-slushBlue hover:underline"
+                    className="text-xs font-medium text-originDeep hover:underline"
                   >
                     Download
                   </a>
@@ -232,7 +232,7 @@ export function PdfViewerModal({
                 <select
                   value={compareIdx}
                   onChange={(e) => setCompareIdx(Number(e.target.value))}
-                  className="max-w-[280px] rounded-full border border-black/15 bg-white px-3 py-1 text-xs font-bold outline-none"
+                  className="max-w-[280px] rounded-full border border-originSlate/25 bg-originCanvas px-3 py-1 text-xs font-medium text-originInk outline-none"
                 >
                   {otherOptions.map((opt, idx) => (
                     <option key={opt.id || opt.title} value={idx}>
@@ -244,7 +244,7 @@ export function PdfViewerModal({
                   <a
                     href={secondary.resolvedUrl}
                     download={`${secondTarget.title.replace(/[^a-z0-9-_ ]/gi, "_")}.pdf`}
-                    className="text-xs font-bold text-slushBlue hover:underline"
+                    className="text-xs font-medium text-originDeep hover:underline"
                   >
                     Download
                   </a>

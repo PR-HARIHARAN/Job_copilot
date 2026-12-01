@@ -53,21 +53,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   if (!checked && !PUBLIC_PATHS.includes(pathname) && pathname !== "/") {
     return (
-      <div className="flex min-h-screen items-center justify-center">
-        <div className="h-7 w-7 animate-spin rounded-full border-4 border-slushBlue border-t-transparent" />
+      <div className="flex min-h-screen items-center justify-center bg-originCanvas">
+        <div className="h-7 w-7 animate-spin rounded-full border-4 border-originCerulean border-t-transparent" />
       </div>
     );
   }
 
   if (isBarePage) {
-    return <main className="min-h-screen">{children}</main>;
+    return <main className="min-h-screen bg-originCanvas">{children}</main>;
   }
 
   return (
-    <div className="min-h-screen pb-12">
+    <div className="min-h-screen bg-originCanvas pb-14">
       <Sidebar onOpenCommand={() => setCommandOpen(true)} />
       <CommandBar open={commandOpen} setOpen={setCommandOpen} />
-      <main className="mx-auto max-w-[1440px] px-4 sm:px-6">{children}</main>
+      <main className="mx-auto max-w-[1200px] px-4 sm:px-6">{children}</main>
     </div>
   );
 }

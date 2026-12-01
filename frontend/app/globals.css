@@ -3,64 +3,77 @@
 @tailwind utilities;
 
 :root {
-  --color--orange-800: #fb4903;
-  --color--yellow-700: #ffd731;
-  --color--yellow-100: #ffefad;
-  --color--green-700: #55db9c;
-  --color--green-100: #99e9c4;
-  --color--blue-100: #dceeff;
-  --color--blue-700: #4da2ff;
-  --color--blue-primary: #0b83ef;
-  --color--blue-accent: #0454ac;
-  --color--violet-100: #f8f0ff;
-  --color--violet-700: #e9ccff;
-  --color--purple-800: #5c4ade;
-  --color--stone: #757066;
-  --color--dark: #000000;
-  --color--light: #ffffff;
-  --radius-container: 30px;
-  --smooth-ease: cubic-bezier(0.32, 0.72, 0, 1);
+  color-scheme: light;
+  --origin-cerulean: #0c649c;
+  --origin-deep: #045991;
+  --origin-sky: #84b4cc;
+  --origin-slate: #658ba5;
+  --origin-mist: #bcd1de;
+  --origin-canvas: #f6f9fc;
+  --origin-ink: #0b1926;
 }
 
 body {
-  background: #f4f8ff;
-  color: #000000;
-  font-weight: 500;
-  line-height: 1.25;
+  background: #f6f9fc;
+  color: #0b1926;
+  font-weight: 400;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
 
-.slush-card {
+.origin-sky-hero {
+  background:
+    radial-gradient(ellipse 80% 55% at 50% 0%, rgba(188, 209, 222, 0.35) 0%, transparent 65%),
+    radial-gradient(circle at 85% 30%, rgba(132, 180, 204, 0.45) 0%, transparent 50%),
+    linear-gradient(180deg, #045991 0%, #0c649c 56%, #84b4cc 100%);
+  border-radius: 24px;
+  box-shadow: 0 24px 60px -20px rgba(4, 89, 145, 0.35);
+}
+
+.origin-card {
   background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  border-radius: 30px;
-  box-shadow: 0 10px 30px rgba(4, 84, 172, 0.05);
+  border: 1px solid rgba(101, 139, 165, 0.22);
+  border-radius: 24px;
+  box-shadow: 0 10px 30px -14px rgba(4, 89, 145, 0.1);
 }
 
-.slush-hero {
-  background: radial-gradient(circle at 85% 20%, #6bc3f1 0%, #0b83ef 45%, #0454ac 100%);
-  border-radius: 30px;
-  box-shadow: 0 20px 50px rgba(11, 131, 239, 0.25);
+.origin-surface {
+  background: #f0f5f9;
+  border: 1px solid rgba(101, 139, 165, 0.2);
+  border-radius: 12px;
 }
 
-.slush-nav {
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  box-shadow: 0 12px 32px rgba(11, 131, 239, 0.1);
+.origin-nav {
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: saturate(160%) blur(18px);
+  -webkit-backdrop-filter: saturate(160%) blur(18px);
+  border: 1px solid rgba(101, 139, 165, 0.24);
+  box-shadow: 0 8px 28px -10px rgba(4, 89, 145, 0.12);
 }
 
-.slush-pill {
-  transition: transform 0.2s var(--smooth-ease), background-color 0.2s var(--smooth-ease);
+.origin-btn-mono {
+  font-family: var(--font-mono), monospace;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
-.slush-pill:hover {
+.origin-pill {
+  transition: transform 0.18s ease, background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.origin-pill:hover {
   transform: translateY(-1px);
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+select option {
+  background: #ffffff;
+  color: #0b1926;
 }
 
 @media print {
@@ -70,6 +83,7 @@ body {
   }
   body {
     background: #ffffff !important;
+    color: #000000 !important;
     margin: 0 !important;
     padding: 0 !important;
   }

@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { Sparkles, Mail, Chrome, Lock, ArrowRight } from "lucide-react";
+import { Mail, Chrome, Lock, ArrowRight } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 
 export default function LoginPage() {
@@ -79,27 +79,30 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="relative flex min-h-screen items-center justify-center overflow-hidden bg-gradient-to-br from-slushBlueTint via-white to-slushVioletTint p-4">
-      <div className="pointer-events-none absolute -left-24 -top-24 h-96 w-96 rounded-full bg-slushBlueSky/30 blur-3xl" />
-      <div className="pointer-events-none absolute -bottom-24 -right-24 h-96 w-96 rounded-full bg-slushBlue/20 blur-3xl" />
-
-      <div className="slush-card relative z-10 w-full max-w-md p-8">
+    <div
+      className="relative flex min-h-screen items-center justify-center p-4"
+      style={{
+        background:
+          "linear-gradient(180deg, #045991 0%, #0c649c 48%, #84b4cc 100%)",
+      }}
+    >
+      <div className="origin-card relative z-10 w-full max-w-md p-8 shadow-2xl">
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-slushBlue text-white shadow-md">
-            <Sparkles className="h-5 w-5" />
+          <div className="flex h-11 w-11 items-center justify-center rounded-full bg-originDeep font-serif text-lg font-medium text-white">
+            O
           </div>
           <div>
-            <h1 className="text-2xl font-bold tracking-tight text-black">
+            <h1 className="font-serif text-2xl font-normal tracking-tight text-originInk">
               Job Copilot
             </h1>
-            <p className="text-xs font-medium text-slushStone">
-              AI Daily Job Matcher & Application Copilot
+            <p className="text-xs text-originSubtle">
+              Proactive AI Career &amp; Application Studio
             </p>
           </div>
         </div>
 
         {/* Mode Tabs */}
-        <div className="mb-5 grid grid-cols-3 gap-1 rounded-full bg-slushBlueTint/50 p-1">
+        <div className="mb-5 grid grid-cols-3 gap-1 rounded-full border border-originMist bg-originCanvas p-1">
           <button
             type="button"
             onClick={() => {
@@ -107,8 +110,10 @@ export default function LoginPage() {
               setSent(false);
               setError(null);
             }}
-            className={`rounded-full py-2 text-xs font-bold transition ${
-              mode === "signin" ? "bg-black text-white" : "text-slushStone hover:text-black"
+            className={`rounded-full py-2 text-xs font-medium transition ${
+              mode === "signin"
+                ? "bg-originDeep text-white shadow-sm"
+                : "text-originSubtle hover:text-originInk"
             }`}
           >
             Sign In
@@ -120,8 +125,10 @@ export default function LoginPage() {
               setSent(false);
               setError(null);
             }}
-            className={`rounded-full py-2 text-xs font-bold transition ${
-              mode === "signup" ? "bg-black text-white" : "text-slushStone hover:text-black"
+            className={`rounded-full py-2 text-xs font-medium transition ${
+              mode === "signup"
+                ? "bg-originDeep text-white shadow-sm"
+                : "text-originSubtle hover:text-originInk"
             }`}
           >
             Sign Up
@@ -133,8 +140,10 @@ export default function LoginPage() {
               setSent(false);
               setError(null);
             }}
-            className={`rounded-full py-2 text-xs font-bold transition ${
-              mode === "magic" ? "bg-black text-white" : "text-slushStone hover:text-black"
+            className={`rounded-full py-2 text-xs font-medium transition ${
+              mode === "magic"
+                ? "bg-originDeep text-white shadow-sm"
+                : "text-originSubtle hover:text-originInk"
             }`}
           >
             Magic Link
@@ -142,11 +151,11 @@ export default function LoginPage() {
         </div>
 
         {sent ? (
-          <div className="rounded-[22px] bg-slushGreenTint/50 p-5 text-center text-sm">
-            <p className="font-bold text-black">Check your inbox</p>
-            <p className="mt-1 text-xs text-black/75">
+          <div className="rounded-2xl border border-teal-200 bg-teal-50 p-5 text-center text-sm">
+            <p className="font-semibold text-originSuccess">Check your inbox</p>
+            <p className="mt-1 text-xs text-originSubtle">
               We sent a confirmation link to{" "}
-              <span className="font-semibold">{email}</span>.
+              <span className="font-semibold text-originInk">{email}</span>.
             </p>
           </div>
         ) : mode === "magic" ? (
@@ -157,13 +166,13 @@ export default function LoginPage() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
-              className="w-full rounded-full border border-black/15 bg-slushBlueTint/30 px-5 py-3 text-sm font-medium outline-none focus:border-slushBlue"
+              className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-5 py-3 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
             />
-            {error && <p className="px-2 text-xs font-semibold text-slushOrange">{error}</p>}
+            {error && <p className="px-2 text-xs font-medium text-originDanger">{error}</p>}
             <button
               type="submit"
               disabled={loading}
-              className="slush-pill flex w-full items-center justify-center gap-2 rounded-full bg-black px-5 py-3 text-sm font-semibold text-white hover:bg-slushBlue disabled:opacity-50"
+              className="origin-pill origin-btn-mono flex w-full items-center justify-center gap-2 rounded-full bg-originDeep px-5 py-3 text-white hover:bg-originCerulean disabled:opacity-50"
             >
               <Mail className="h-4 w-4" />
               {loading ? "Sending..." : "Send Magic Link"}
@@ -177,10 +186,10 @@ export default function LoginPage() {
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="Email address"
-              className="w-full rounded-full border border-black/15 bg-slushBlueTint/30 px-5 py-3 text-sm font-medium outline-none focus:border-slushBlue"
+              className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-5 py-3 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
             />
             <div className="relative">
-              <Lock className="pointer-events-none absolute left-4 top-3.5 h-4 w-4 text-slushStone" />
+              <Lock className="pointer-events-none absolute left-4 top-3.5 h-4 w-4 text-originSlate" />
               <input
                 type="password"
                 required
@@ -188,14 +197,14 @@ export default function LoginPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Password (min 6 characters)"
-                className="w-full rounded-full border border-black/15 bg-slushBlueTint/30 py-3 pl-11 pr-5 text-sm font-medium outline-none focus:border-slushBlue"
+                className="w-full rounded-full border border-originSlate/30 bg-originCanvas py-3 pl-11 pr-5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
               />
             </div>
-            {error && <p className="px-2 text-xs font-semibold text-slushOrange">{error}</p>}
+            {error && <p className="px-2 text-xs font-medium text-originDanger">{error}</p>}
             <button
               type="submit"
               disabled={loading}
-              className="slush-pill flex w-full items-center justify-center gap-2 rounded-full bg-black px-5 py-3 text-sm font-semibold text-white hover:bg-slushBlue disabled:opacity-50"
+              className="origin-pill origin-btn-mono flex w-full items-center justify-center gap-2 rounded-full bg-originDeep px-5 py-3 text-white hover:bg-originCerulean disabled:opacity-50"
             >
               {loading
                 ? "Please wait..."
@@ -207,17 +216,17 @@ export default function LoginPage() {
           </form>
         )}
 
-        <div className="my-5 flex items-center gap-3 text-xs font-semibold text-slushStone">
-          <div className="h-px flex-1 bg-black/10" />
+        <div className="my-5 flex items-center gap-3 text-xs text-originSlate">
+          <div className="h-px flex-1 bg-originMist" />
           <span>or</span>
-          <div className="h-px flex-1 bg-black/10" />
+          <div className="h-px flex-1 bg-originMist" />
         </div>
 
         <button
           onClick={handleGoogleLogin}
-          className="slush-pill flex w-full items-center justify-center gap-2 rounded-full border border-black/15 bg-white px-5 py-3 text-sm font-semibold text-black hover:bg-slushBlueTint"
+          className="origin-pill flex w-full items-center justify-center gap-2 rounded-full border border-originSlate/30 bg-white px-5 py-3 text-sm font-medium text-originInk hover:border-originDeep"
         >
-          <Chrome className="h-4 w-4 text-slushBlue" />
+          <Chrome className="h-4 w-4 text-originCerulean" />
           Continue with Google
         </button>
       </div>

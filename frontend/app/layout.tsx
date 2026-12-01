@@ -1,17 +1,30 @@
 import type { Metadata } from "next";
-import { Plus_Jakarta_Sans } from "next/font/google";
+import { Cormorant_Garamond, Plus_Jakarta_Sans, Roboto_Mono } from "next/font/google";
 import "./globals.css";
 import { AppShell } from "@/components/layout/AppShell";
 
+const cormorant = Cormorant_Garamond({
+  subsets: ["latin"],
+  weight: ["300", "400", "500", "600"],
+  variable: "--font-serif",
+});
+
 const jakarta = Plus_Jakarta_Sans({
   subsets: ["latin"],
-  weight: ["400", "500", "600", "700", "800"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-sans",
+});
+
+const robotoMono = Roboto_Mono({
+  subsets: ["latin"],
+  weight: ["400", "500", "600"],
+  variable: "--font-mono",
 });
 
 export const metadata: Metadata = {
-  title: "Job Copilot — AI Daily Job Matcher",
+  title: "Job Copilot — Proactive AI Career Studio",
   description:
-    "Discover matching roles, verify companies, and draft tailored application answers with LangGraph.",
+    "Discover matching roles, verify companies, and tailor A4 resumes with LangGraph.",
 };
 
 export default function RootLayout({
@@ -20,8 +33,11 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={jakarta.className}>
-      <body className="min-h-screen antialiased">
+    <html
+      lang="en"
+      className={`${cormorant.variable} ${jakarta.variable} ${robotoMono.variable}`}
+    >
+      <body className="min-h-screen bg-originCanvas text-originInk font-sans antialiased">
         <AppShell>{children}</AppShell>
       </body>
     </html>
