@@ -2,9 +2,22 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowUpRight, Check, ExternalLink, Trash2, XCircle } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  ExternalLink,
+  Link2,
+  Loader2,
+  Plus,
+  Sparkles,
+  Trash2,
+  X,
+  XCircle,
+} from "lucide-react";
 import { supabase, type JobMatch } from "@/lib/supabase";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, streamManualJobSubmission, type PipelineEvent } from "@/lib/api";
 
 export default function ScrapedPage() {
   const [jobs, setJobs] = useState<JobMatch[]>([]);
@@ -13,13 +26,68 @@ export default function ScrapedPage() {
   const [minScore, setMinScore] = useState<number>(0);
   const [search, setSearch] = useState("");
 
-  useEffect(() => {
-    supabase
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [applicationUrl, setApplicationUrl] = useState("");
+  const [jdUrl, setJdUrl] = useState("");
+  const [pastedJdText, setPastedJdText] = useState("");
+  const [submittingManual, setSubmittingManual] = useState(false);
+  const [manualEvents, setManualEvents] = useState<PipelineEvent[]>([]);
+  const [manualJobId, setManualJobId] = useState<string | null>(null);
+
+  async function loadJobs() {
+    const { data } = await supabase
       .from("job_matches")
       .select("*")
-      .order("created_at", { ascending: false })
-      .then(({ data }) => setJobs((data as JobMatch[]) || []));
+      .order("created_at", { ascending: false });
+    setJobs((data as JobMatch[]) || []);
+  }
+
+  useEffect(() => {
+    loadJobs();
   }, []);
+
+  async function handleManualSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const appLink = applicationUrl.trim();
+    const jdLink = jdUrl.trim();
+    const jdBody = pastedJdText.trim();
+    if ((!appLink && !jdLink && !jdBody) || submittingManual) return;
+
+    setSubmittingManual(true);
+    setManualEvents([]);
+    setManualJobId(null);
+
+    try {
+      await streamManualJobSubmission(
+        {
+          application_url: appLink || undefined,
+          jd_url: jdLink || undefined,
+          jd_text: jdBody || undefined,
+        },
+        (evt) => {
+          setManualEvents((prev) => [...prev, evt]);
+          if (evt.job_id) {
+            setManualJobId(evt.job_id);
+          }
+          if (evt.job) {
+            const saved = evt.job;
+            setJobs((prev) => [saved, ...prev.filter((j) => j.id !== saved.id)]);
+          }
+        }
+      );
+      await loadJobs();
+      setApplicationUrl("");
+      setJdUrl("");
+      setPastedJdText("");
+    } catch (err) {
+      setManualEvents((prev) => [
+        ...prev,
+        { step: "error", status: "error", message: (err as Error).message },
+      ]);
+    } finally {
+      setSubmittingManual(false);
+    }
+  }
 
   async function updateJobStatus(jobId: string, status: JobMatch["status"]) {
     await apiFetch(`/api/jobs/${jobId}`, {
@@ -62,10 +130,125 @@ export default function ScrapedPage() {
             Verified roles across ATS boards, LinkedIn, X.com, and startups.
           </p>
         </div>
-        <span className="origin-btn-mono rounded-full border border-originMist bg-white px-4 py-1.5 text-originDeep">
-          {filtered.length} Role(s)
-        </span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="origin-btn-mono rounded-full border border-originMist bg-white px-4 py-1.5 text-originDeep">
+            {filtered.length} Role(s)
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowAddForm((prev) => !prev)}
+            className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-4 py-2 text-white hover:bg-originCerulean"
+          >
+            {showAddForm ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+            {showAddForm ? "Close" : "Add Opportunity Link"}
+          </button>
+        </div>
       </div>
+
+      {/* Found an Opportunity Yourself? */}
+      {showAddForm && (
+        <form onSubmit={handleManualSubmit} className="origin-card space-y-4 p-6">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h2 className="flex items-center gap-2 font-serif text-2xl font-normal text-originInk">
+                <Link2 className="h-5 w-5 text-originCerulean" />
+                Found an Opportunity Yourself?
+              </h2>
+              <p className="mt-0.5 text-xs text-originSubtle">
+                Paste the Application Form link, the Job Description link, or both. The agent extracts, verifies, scores against your Resume &amp; Knowledge Base, and drafts answers.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <label className="origin-btn-mono block text-originSlate">
+                Application Form Link (Optional)
+              </label>
+              <input
+                type="url"
+                value={applicationUrl}
+                onChange={(e) => setApplicationUrl(e.target.value)}
+                placeholder="https://boards.greenhouse.io/... or https://forms.gle/..."
+                className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2.5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="origin-btn-mono block text-originSlate">
+                Job Description Link (Optional)
+              </label>
+              <input
+                type="url"
+                value={jdUrl}
+                onChange={(e) => setJdUrl(e.target.value)}
+                placeholder="https://www.linkedin.com/jobs/... or careers page"
+                className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2.5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="origin-btn-mono block text-originSlate">
+              JD / Form Questions Text (Optional fallback if link blocks scrapers)
+            </label>
+            <textarea
+              rows={3}
+              value={pastedJdText}
+              onChange={(e) => setPastedJdText(e.target.value)}
+              placeholder="Paste the job description or custom form questions here if the link requires login..."
+              className="w-full rounded-2xl border border-originSlate/25 bg-originCanvas p-3.5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs text-originSlate">
+              Provide either link (or paste text if login-walled).
+            </span>
+            <button
+              type="submit"
+              disabled={submittingManual || (!applicationUrl.trim() && !jdUrl.trim() && !pastedJdText.trim())}
+              className="origin-pill origin-btn-mono inline-flex items-center gap-2 rounded-full bg-originDeep px-6 py-2.5 text-white hover:bg-originCerulean disabled:opacity-50"
+            >
+              {submittingManual ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+              {submittingManual ? "Extracting & Scoring..." : "Analyze & Match"}
+            </button>
+          </div>
+
+          {manualEvents.length > 0 && (
+            <div className="origin-surface space-y-2 p-4 font-mono text-xs">
+              {manualEvents.map((evt, idx) => (
+                <div key={idx} className="flex items-start gap-2">
+                  {evt.status === "error" || evt.status === "warning" || evt.status === "reject" ? (
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-originWarn" />
+                  ) : evt.status === "done" || evt.status === "keep" ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-originSuccess" />
+                  ) : (
+                    <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-originCerulean" />
+                  )}
+                  <span className="text-originSubtle">
+                    <strong className="uppercase text-originInk">[{evt.step}]</strong> {evt.message}
+                  </span>
+                </div>
+              ))}
+              {manualJobId && (
+                <div className="pt-2">
+                  <Link
+                    href={`/jobs/${manualJobId}`}
+                    className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originSuccess px-5 py-2 text-white"
+                  >
+                    Open Copilot Workspace <ArrowUpRight className="h-3.5 w-3.5" />
+                  </Link>
+                </div>
+              )}
+            </div>
+          )}
+        </form>
+      )}
 
       {/* Filters */}
       <div className="origin-card flex flex-wrap items-center gap-3 p-4">

@@ -91,23 +91,14 @@ export interface PipelineEvent {
   experience_matches?: boolean;
   jobs_found?: number;
   email_status?: string;
+  job_id?: string | null;
+  job?: import("./supabase").JobMatch | null;
 }
 
-export async function streamPipelineRun(
-  onEvent: (event: PipelineEvent) => void,
-  channels: string[] = ["tavily", "linkedin", "x"]
-): Promise<void> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`${BACKEND_URL}/api/jobs/run-pipeline/stream`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ channels }),
-  });
-  if (!res.ok || !res.body) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(errText || `Pipeline stream failed (${res.status})`);
+async function _readSseEvents<T>(res: Response, onEvent: (event: T) => void): Promise<void> {
+  if (!res.body) {
+    throw new Error(`Stream response missing body (${res.status})`);
   }
-
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -124,14 +115,47 @@ export async function streamPipelineRun(
       const jsonStr = line.slice(6).trim();
       if (!jsonStr) continue;
       try {
-        const parsed = JSON.parse(jsonStr) as PipelineEvent;
-        onEvent(parsed);
+        onEvent(JSON.parse(jsonStr) as T);
       } catch (e) {
         if (e instanceof SyntaxError) continue;
         throw e;
       }
     }
   }
+}
+
+export async function streamPipelineRun(
+  onEvent: (event: PipelineEvent) => void,
+  channels: string[] = ["tavily", "linkedin", "x"]
+): Promise<void> {
+  const headers = await getAuthHeaders();
+  const res = await fetch(`${BACKEND_URL}/api/jobs/run-pipeline/stream`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ channels }),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `Pipeline stream failed (${res.status})`);
+  }
+  await _readSseEvents<PipelineEvent>(res, onEvent);
+}
+
+export async function streamManualJobSubmission(
+  payload: { application_url?: string; jd_url?: string; jd_text?: string },
+  onEvent: (event: PipelineEvent) => void
+): Promise<void> {
+  const headers = await getAuthHeaders();
+  const res = await fetch(`${BACKEND_URL}/api/jobs/submit-manual/stream`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `Manual job analysis failed (${res.status})`);
+  }
+  await _readSseEvents<PipelineEvent>(res, onEvent);
 }
 
 export async function uploadResumeFile(
