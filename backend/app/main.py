@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from app.config import get_settings
 from app.db import get_current_user_id, get_supabase
-from app.graphs.daily_pipeline import daily_pipeline_graph
+from app.graphs.daily_pipeline import daily_pipeline_graph, manual_job_graph
 from app.graphs.job_chat import stream_job_chat
 from app.graphs.resume_tailor import generate_resume_suggestions, resume_tailor_graph
 from app.services.embeddings import embed_document
@@ -63,6 +63,12 @@ class JobUpdate(BaseModel):
 
 class AnswerUpdate(BaseModel):
     final_answer: str
+
+
+class ManualJobRequest(BaseModel):
+    application_url: str | None = None
+    jd_url: str | None = None
+    jd_text: str | None = None
 
 
 class ChatRequest(BaseModel):
@@ -207,6 +213,86 @@ async def stream_user_pipeline(
             })
         except Exception as exc:
             logger.error("Streaming pipeline error: %s", exc)
+            emit({"step": "error", "status": "error", "message": str(exc)})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    loop.run_in_executor(None, run_sync)
+
+    async def event_generator():
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            yield f"data: {json.dumps(item)}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@app.post("/api/jobs/submit-manual/stream")
+async def stream_manual_job_submission(
+    payload: ManualJobRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Extract user-provided Application Form and/or JD link, verify, score against Resume+KB, and save."""
+    app_url = (payload.application_url or "").strip()
+    jd_url = (payload.jd_url or "").strip()
+    jd_text = (payload.jd_text or "").strip()
+    if not app_url and not jd_url and not jd_text:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide an Application Form link, a Job Description link, or pasted JD text.",
+        )
+
+    supabase = get_supabase()
+    profile_resp = (
+        supabase.table("user_profiles")
+        .select("*")
+        .eq("user_id", user_id)
+        .single()
+        .execute()
+    )
+    if not profile_resp.data:
+        raise HTTPException(status_code=404, detail="User profile not found. Complete onboarding first.")
+
+    profile = profile_resp.data
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    def emit(event: dict) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, event)
+
+    def run_sync() -> None:
+        try:
+            res = manual_job_graph.invoke(
+                {
+                    "user_profile": profile,
+                    "manual_submission": True,
+                    "manual_application_url": app_url,
+                    "manual_jd_url": jd_url,
+                    "manual_jd_text": jd_text,
+                    "extracted_jobs": [],
+                    "filtered_jobs": [],
+                    "analyzed_jobs": [],
+                },
+                config={"configurable": {"emit": emit}},
+            )
+            analyzed = res.get("analyzed_jobs") or []
+            saved_job = analyzed[0] if analyzed else None
+            emit({
+                "step": "complete",
+                "status": "done" if saved_job else "warning",
+                "job_id": saved_job["id"] if saved_job else None,
+                "job": saved_job,
+                "message": (
+                    f"Ready! {saved_job.get('company', 'Company')} — {saved_job.get('title', 'Role')} "
+                    f"({saved_job.get('match_score', 0)}% match)."
+                    if saved_job
+                    else "Could not save or match this opportunity. Check the messages above."
+                ),
+            })
+        except Exception as exc:
+            logger.error("Manual job submission error: %s", exc)
             emit({"step": "error", "status": "error", "message": str(exc)})
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)

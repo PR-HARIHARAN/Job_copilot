@@ -57,13 +57,17 @@ def _emit(config: RunnableConfig | None, event: dict) -> None:
         cb(event)
 
 
-class PipelineState(TypedDict):
+class PipelineState(TypedDict, total=False):
     user_profile: dict
     channels: list[str]
     search_plan: dict
     search_queries: list[str]
     social_queries: list[str]
     search_urls: list[str]
+    manual_submission: bool
+    manual_application_url: str
+    manual_jd_url: str
+    manual_jd_text: str
     social_posts: list[dict]
     extracted_jobs: list[dict]
     filtered_jobs: list[dict]
@@ -523,7 +527,7 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
                     f"Year: {decision.posting_year} · Exp Match: {'Yes' if decision.experience_matches else 'No'}) — {decision.reason}"
                 ),
             })
-            if decision.keep:
+            if decision.keep or state.get("manual_submission"):
                 if inferred_title:
                     seen_roles.add(role_key)
                 job["location"] = decision.location
@@ -551,6 +555,8 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
     """Node 4: RAG + Groq 120b analysis & answer drafting with 12s rate-limit sleep."""
     jobs = state.get("filtered_jobs") or []
     if not jobs:
+        if state.get("analyzed_jobs"):
+            return {"analyzed_jobs": state["analyzed_jobs"]}
         _emit(config, {"step": "analyze", "status": "done", "message": "No verified jobs to analyze."})
         return {"analyzed_jobs": []}
 
@@ -750,6 +756,143 @@ def send_digest_email_node(state: PipelineState, config: RunnableConfig) -> dict
     return {"email_status": status}
 
 
+def _http_extract_text(url: str) -> str:
+    """Lightweight HTML-to-text fallback when Tavily extract returns nothing for a URL."""
+    try:
+        import httpx
+
+        resp = httpx.get(
+            url,
+            follow_redirects=True,
+            timeout=12.0,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        if resp.status_code >= 400 or not resp.text:
+            return ""
+        text = re.sub(r"<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", resp.text, flags=re.I | re.S)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        # Ignore tiny login/JS-disabled stubs
+        return text if len(text) >= 180 else ""
+    except Exception as exc:
+        logger.warning("HTTP fallback extract failed for %s: %s", url, exc)
+        return ""
+
+
+def extract_manual_job(state: PipelineState, config: RunnableConfig) -> dict:
+    """Extract user-submitted Application Form link, JD link, and/or pasted JD text."""
+    profile = state["user_profile"]
+    user_id = profile["user_id"]
+    app_url = (state.get("manual_application_url") or "").strip()
+    jd_url = (state.get("manual_jd_url") or "").strip()
+    pasted_text = (state.get("manual_jd_text") or "").strip()
+    primary_url = app_url or jd_url or f"manual://{user_id}/{int(time.time())}"
+
+    if not app_url and not jd_url and not pasted_text:
+        _emit(config, {"step": "extract", "status": "error", "message": "Provide an Application Form link, a Job Description link, or pasted JD text."})
+        return {"extracted_jobs": [], "analyzed_jobs": []}
+
+    supabase = get_supabase()
+    if app_url or jd_url:
+        existing = (
+            supabase.table("job_matches")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("url", primary_url)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            row = existing.data[0]
+            _emit(config, {
+                "step": "extract",
+                "status": "done",
+                "message": f"Already analyzed: {row.get('company', 'Company')} — {row.get('title', 'Role')} ({row.get('match_score', 0)}% match).",
+            })
+            return {"extracted_jobs": [], "analyzed_jobs": [row]}
+
+    urls_to_extract = []
+    for u in (jd_url, app_url):
+        if u and u not in urls_to_extract:
+            urls_to_extract.append(u)
+
+    extracted_map: dict[str, str] = {}
+    if urls_to_extract:
+        _emit(config, {
+            "step": "extract",
+            "status": "thinking",
+            "message": f"Extracting {len(urls_to_extract)} submitted link(s) via Tavily (advanced)...",
+        })
+
+        settings = get_settings()
+        if settings.TAVILY_API_KEY:
+            tavily = TavilyClient(api_key=settings.TAVILY_API_KEY)
+            try:
+                res = tavily.extract(urls=urls_to_extract, extract_depth="advanced")
+                for item in res.get("results", []):
+                    u = item.get("url", "").strip()
+                    raw = (item.get("raw_content") or item.get("content") or "").strip()
+                    if u and raw:
+                        extracted_map[u] = raw
+            except Exception as exc:
+                logger.error("Tavily manual extract failed: %s", exc)
+                _emit(config, {"step": "extract", "status": "warning", "message": f"Tavily extract warning: {exc}"})
+
+        # Fallback to direct HTTP text extraction for any URL Tavily couldn't read
+        for u in urls_to_extract:
+            if u not in extracted_map:
+                _emit(config, {
+                    "step": "extract",
+                    "status": "thinking",
+                    "message": f"Trying direct page fetch fallback for {u}...",
+                })
+                fallback_text = _http_extract_text(u)
+                if fallback_text:
+                    extracted_map[u] = fallback_text
+
+    jd_text = extracted_map.get(jd_url, "") if jd_url else ""
+    app_text = extracted_map.get(app_url, "") if app_url else ""
+
+    parts: list[str] = []
+    if jd_text:
+        parts.append(jd_text)
+    if app_text and jd_url != app_url:
+        parts.append(f"--- APPLICATION FORM ---\n{app_text}")
+    if pasted_text:
+        parts.append(f"--- PASTED DETAILS ---\n{pasted_text}")
+    combined_md = "\n\n".join(parts)
+
+    if not combined_md.strip():
+        _emit(config, {
+            "step": "extract",
+            "status": "error",
+            "message": "Could not extract readable text from the link(s) (login-walled or JS-blocked). Paste the JD/questions text in the optional box below and retry.",
+        })
+        return {"extracted_jobs": [], "analyzed_jobs": []}
+
+    _emit(config, {
+        "step": "extract",
+        "status": "done",
+        "message": f"Extracted {len(combined_md):,} chars. Verifying details...",
+    })
+    return {
+        "extracted_jobs": [
+            {
+                "url": primary_url,
+                "source_ats": _detect_ats(primary_url),
+                "jd_markdown": combined_md[:12000],
+            }
+        ],
+        "analyzed_jobs": [],
+    }
+
+
 def build_daily_pipeline_graph():
     """Compile and return the LangGraph daily job pipeline."""
     graph = StateGraph(PipelineState)
@@ -770,4 +913,19 @@ def build_daily_pipeline_graph():
     return graph.compile()
 
 
+def build_manual_job_graph():
+    """Compile and return the LangGraph manual opportunity analysis pipeline."""
+    graph = StateGraph(PipelineState)
+    graph.add_node("extract_manual_job", extract_manual_job)
+    graph.add_node("filter_jobs", filter_jobs)
+    graph.add_node("analyze_and_draft", analyze_and_draft)
+
+    graph.set_entry_point("extract_manual_job")
+    graph.add_edge("extract_manual_job", "filter_jobs")
+    graph.add_edge("filter_jobs", "analyze_and_draft")
+    graph.add_edge("analyze_and_draft", END)
+    return graph.compile()
+
+
 daily_pipeline_graph = build_daily_pipeline_graph()
+manual_job_graph = build_manual_job_graph()
