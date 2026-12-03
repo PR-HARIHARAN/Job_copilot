@@ -69,12 +69,12 @@ export default function DashboardPage() {
   return (
     <div className="space-y-8">
       {/* Cerulean Sky Hero + KPI Grid */}
-      <section className="origin-sky-hero grid items-center gap-8 p-7 text-white lg:grid-cols-12 lg:p-10">
-        <div className="space-y-5 lg:col-span-7">
+      <section className="origin-sky-hero grid items-center gap-6 p-5 text-white sm:gap-8 sm:p-7 lg:grid-cols-12 lg:p-10">
+        <div className="space-y-4 sm:space-y-5 lg:col-span-7">
           <span className="origin-btn-mono inline-flex items-center gap-1.5 rounded-full border border-white/30 bg-white/15 px-3.5 py-1 text-white backdrop-blur-md">
             <Sparkles className="h-3.5 w-3.5" /> Daily Opportunity Studio
           </span>
-          <h1 className="font-serif text-4xl font-light leading-[1.08] tracking-tight text-white sm:text-5xl">
+          <h1 className="font-serif text-3xl font-light leading-[1.08] tracking-tight text-white sm:text-5xl">
             High-signal roles, verified and tailored.
           </h1>
           <p className="max-w-xl text-sm leading-relaxed text-white/85 sm:text-base">

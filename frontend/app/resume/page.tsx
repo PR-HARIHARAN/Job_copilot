@@ -343,10 +343,10 @@ export default function ResumePage() {
           </p>
         </div>
 
-        <div className="flex rounded-full border border-originMist bg-white p-1 shadow-sm">
+        <div className="flex max-w-full overflow-x-auto rounded-full border border-originMist bg-white p-1 shadow-sm">
           <button
             onClick={() => setActiveTab("pdf")}
-            className={`rounded-full px-4 py-1.5 text-xs font-medium transition ${
+            className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-medium transition sm:px-4 ${
               activeTab === "pdf" ? "bg-originDeep text-white" : "text-originSubtle hover:text-originInk"
             }`}
           >
@@ -354,7 +354,7 @@ export default function ResumePage() {
           </button>
           <button
             onClick={() => setActiveTab("text")}
-            className={`rounded-full px-4 py-1.5 text-xs font-medium transition ${
+            className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-medium transition sm:px-4 ${
               activeTab === "text" ? "bg-originDeep text-white" : "text-originSubtle hover:text-originInk"
             }`}
           >
@@ -362,7 +362,7 @@ export default function ResumePage() {
           </button>
           <button
             onClick={() => setActiveTab("latex")}
-            className={`flex items-center gap-1.5 rounded-full px-4 py-1.5 text-xs font-medium transition ${
+            className={`flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition sm:px-4 ${
               activeTab === "latex" ? "bg-originCerulean text-white" : "text-originSubtle hover:text-originInk"
             }`}
           >
@@ -546,10 +546,10 @@ export default function ResumePage() {
               <iframe
                 src={storagePdfUrl}
                 title="Uploaded Resume PDF Viewer"
-                className="h-[740px] w-full rounded-xl border border-originMist bg-white"
+                className="h-[440px] w-full rounded-xl border border-originMist bg-white sm:h-[740px]"
               />
             ) : (
-              <div className="flex h-[740px] items-center justify-center rounded-xl border border-dashed border-originMist text-xs text-originSlate">
+              <div className="flex h-[320px] items-center justify-center rounded-xl border border-dashed border-originMist text-xs text-originSlate sm:h-[740px]">
                 Upload a PDF on the left to view it here.
               </div>
             )}
@@ -679,7 +679,7 @@ export default function ResumePage() {
                 value={latexCode}
                 onChange={(e) => setLatexCode(e.target.value)}
                 spellCheck={false}
-                className="min-h-[760px] w-full flex-1 resize-y rounded-xl border border-originSlate/25 bg-originCanvas p-4 font-mono text-xs leading-relaxed text-originInk outline-none focus:border-originDeep"
+                className="min-h-[420px] w-full flex-1 resize-y rounded-xl border border-originSlate/25 bg-originCanvas p-4 font-mono text-xs leading-relaxed text-originInk outline-none focus:border-originDeep sm:min-h-[760px]"
               />
             </div>
 
@@ -722,7 +722,7 @@ export default function ResumePage() {
                 <iframe
                   src={activeViewerPdf}
                   title="Compiled A4 PDF Viewer"
-                  className="h-[760px] w-full rounded-xl border border-originMist bg-white"
+                  className="h-[440px] w-full rounded-xl border border-originMist bg-white sm:h-[760px]"
                 />
               ) : (
                 <div ref={instantPreviewRef} className="max-h-[760px] overflow-y-auto">

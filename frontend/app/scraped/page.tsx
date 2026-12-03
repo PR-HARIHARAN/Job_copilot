@@ -251,17 +251,17 @@ export default function ScrapedPage() {
       )}
 
       {/* Filters */}
-      <div className="origin-card flex flex-wrap items-center gap-3 p-4">
+      <div className="origin-card flex flex-col gap-3 p-4 sm:flex-row sm:flex-wrap sm:items-center">
         <input
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder="Filter by company or title..."
-          className="min-w-[220px] flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+          className="w-full flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep sm:min-w-[220px]"
         />
         <select
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
-          className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none"
+          className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none sm:w-auto"
         >
           <option value="active">Active (Hide Rejected)</option>
           <option value="all">All Statuses</option>
@@ -271,7 +271,7 @@ export default function ScrapedPage() {
         <select
           value={atsFilter}
           onChange={(e) => setAtsFilter(e.target.value)}
-          className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none"
+          className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none sm:w-auto"
         >
           <option value="all">All Sources</option>
           <option value="greenhouse">Greenhouse</option>
@@ -282,7 +282,7 @@ export default function ScrapedPage() {
         <select
           value={minScore}
           onChange={(e) => setMinScore(Number(e.target.value))}
-          className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none"
+          className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none sm:w-auto"
         >
           <option value={0}>Any Match %</option>
           <option value={60}>60%+ Match</option>

@@ -32,13 +32,29 @@ export async function apiFetch<T = unknown>(
   return res.json() as Promise<T>;
 }
 
+export interface ChatToolEvent {
+  tool: string;
+  status: "running" | "done" | "error";
+  detail: string;
+}
+
+interface ChatStreamPacket {
+  type?: "tool" | "token" | "done" | "error";
+  tool?: string;
+  status?: "running" | "done" | "error";
+  detail?: string;
+  token?: string;
+  error?: string;
+}
+
 export async function streamJobChat(
   payload: {
     job_match_id: string;
     message: string;
     custom_question?: string;
   },
-  onToken: (token: string) => void
+  onToken: (token: string) => void,
+  onTool?: (toolEvent: ChatToolEvent) => void
 ): Promise<void> {
   const headers = await getAuthHeaders();
   const res = await fetch(`${BACKEND_URL}/api/chat`, {
@@ -46,39 +62,25 @@ export async function streamJobChat(
     headers,
     body: JSON.stringify(payload),
   });
-  if (!res.ok || !res.body) {
+  if (!res.ok) {
     throw new Error(`Chat request failed (${res.status})`);
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      if (!line.startsWith("data: ")) continue;
-      const jsonStr = line.slice(6).trim();
-      if (!jsonStr) continue;
-      try {
-        const parsed = JSON.parse(jsonStr);
-        if (parsed.token) {
-          onToken(parsed.token);
-        }
-        if (parsed.error) {
-          throw new Error(parsed.error);
-        }
-      } catch (e) {
-        if (e instanceof SyntaxError) continue;
-        throw e;
-      }
+  await _readSseEvents<ChatStreamPacket>(res, (parsed) => {
+    if (parsed.error) {
+      throw new Error(parsed.error);
     }
-  }
+    if (parsed.type === "tool" && parsed.tool && onTool) {
+      onTool({
+        tool: parsed.tool,
+        status: parsed.status || "running",
+        detail: parsed.detail || "",
+      });
+    }
+    if (parsed.token) {
+      onToken(parsed.token);
+    }
+  });
 }
 
 export interface PipelineEvent {

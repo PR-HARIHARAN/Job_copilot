@@ -23,6 +23,7 @@ import {
   fetchJobResumeSuggestions,
   streamJobChat,
   streamTailorResume,
+  type ChatToolEvent,
   type TailorEvent,
 } from "@/lib/api";
 import type {
@@ -32,14 +33,18 @@ import type {
   ResumeVersion,
 } from "@/lib/supabase";
 import { PdfViewerModal, type PdfViewerTarget } from "@/components/PdfViewerModal";
+import { MarkdownRenderer } from "@/components/MarkdownRenderer";
+
+type UiChatMessage = ChatMessage & { tools?: ChatToolEvent[] };
 
 export default function JobCopilotPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
   const [job, setJob] = useState<JobMatch | null>(null);
   const [answers, setAnswers] = useState<ApplicationAnswer[]>([]);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [mappedResume, setMappedResume] = useState<ResumeVersion | null>(null);
+  const [mobilePane, setMobilePane] = useState<"workspace" | "chat">("workspace");
 
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [skillsToAdd, setSkillsToAdd] = useState<string[]>([]);
@@ -100,7 +105,7 @@ export default function JobCopilotPage() {
       ? `[Custom Question] ${customQ}${promptText ? `\n${promptText}` : ""}`
       : promptText;
 
-    const tempUserMsg: ChatMessage = {
+    const tempUserMsg: UiChatMessage = {
       id: `u-${Date.now()}`,
       job_match_id: id,
       user_id: "",
@@ -109,18 +114,20 @@ export default function JobCopilotPage() {
       created_at: new Date().toISOString(),
     };
     const tempAssistantId = `a-${Date.now()}`;
-    const tempAssistantMsg: ChatMessage = {
+    const tempAssistantMsg: UiChatMessage = {
       id: tempAssistantId,
       job_match_id: id,
       user_id: "",
       role: "assistant",
       content: "",
+      tools: [],
       created_at: new Date().toISOString(),
     };
 
     setMessages((prev) => [...prev, tempUserMsg, tempAssistantMsg]);
     setInput("");
     if (customQ) setCustomQuestion("");
+    setMobilePane("chat");
     setStreaming(true);
 
     try {
@@ -137,6 +144,20 @@ export default function JobCopilotPage() {
                 ? { ...m, content: m.content + token }
                 : m
             )
+          );
+        },
+        (toolEvt) => {
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.id !== tempAssistantId) return m;
+              const existing = m.tools || [];
+              const idx = existing.findIndex((t) => t.tool === toolEvt.tool);
+              const nextTools =
+                idx >= 0
+                  ? existing.map((t, i) => (i === idx ? toolEvt : t))
+                  : [...existing, toolEvt];
+              return { ...m, tools: nextTools };
+            })
           );
         }
       );
@@ -213,10 +234,42 @@ export default function JobCopilotPage() {
   }
 
   return (
-    <div className="grid gap-6 lg:grid-cols-12">
-      {/* Left Pane: Workspace Controls */}
-      <div className="space-y-4 lg:col-span-6">
-        <div className="origin-card p-6">
+    <div className="space-y-4">
+      {/* Mobile View Switcher */}
+      <div className="grid grid-cols-2 gap-1.5 rounded-full border border-originMist bg-white p-1 shadow-sm lg:hidden">
+        <button
+          type="button"
+          onClick={() => setMobilePane("workspace")}
+          className={`rounded-full py-2 text-xs font-medium transition ${
+            mobilePane === "workspace"
+              ? "bg-originDeep text-white"
+              : "text-originSubtle"
+          }`}
+        >
+          Job &amp; A4 Builder
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane("chat")}
+          className={`flex items-center justify-center gap-1.5 rounded-full py-2 text-xs font-medium transition ${
+            mobilePane === "chat"
+              ? "bg-originDeep text-white"
+              : "text-originSubtle"
+          }`}
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          Copilot Chat
+        </button>
+      </div>
+
+      <div className="grid gap-6 lg:grid-cols-12">
+        {/* Left Pane: Workspace Controls */}
+        <div
+          className={`space-y-4 lg:col-span-6 ${
+            mobilePane === "workspace" ? "block" : "hidden lg:block"
+          }`}
+        >
+          <div className="origin-card p-4 sm:p-6">
           <div className="mb-3 flex items-center justify-between">
             <span className="origin-btn-mono rounded-full border border-originMist bg-originCanvas px-3 py-1 text-originSlate">
               {job.company} · {job.source_ats}
@@ -413,7 +466,7 @@ export default function JobCopilotPage() {
                 <iframe
                   src={mappedResume.pdf_url}
                   title="Job Tailored A4 Resume PDF"
-                  className="h-[540px] w-full rounded-xl border border-originMist bg-white"
+                  className="h-[380px] w-full rounded-xl border border-originMist bg-white sm:h-[540px]"
                 />
               ) : (
                 <button
@@ -497,21 +550,25 @@ export default function JobCopilotPage() {
       </div>
 
       {/* Right Pane: Cerulean-Header Streaming Chat */}
-      <div className="origin-card flex h-[calc(100vh-140px)] flex-col overflow-hidden lg:sticky lg:top-24 lg:col-span-6">
+      <div
+        className={`origin-card flex h-[calc(100dvh-210px)] min-h-[440px] flex-col overflow-hidden lg:sticky lg:top-24 lg:col-span-6 lg:h-[calc(100vh-140px)] ${
+          mobilePane === "chat" ? "flex" : "hidden lg:flex"
+        }`}
+      >
         <div
-          className="flex items-center gap-2 px-6 py-4 text-white"
+          className="flex items-center gap-2 px-4 py-3.5 text-white sm:px-6 sm:py-4"
           style={{
             background: "linear-gradient(90deg, #045991 0%, #0c649c 100%)",
           }}
         >
           <Sparkles className="h-4 w-4 text-originMist" />
           <span className="font-serif text-lg font-normal">LangGraph Job Copilot</span>
-          <span className="origin-btn-mono ml-auto rounded-full border border-white/25 bg-white/15 px-3 py-0.5 text-white">
+          <span className="origin-btn-mono ml-auto rounded-full border border-white/25 bg-white/15 px-3 py-0.5 text-[10px] text-white sm:text-xs">
             RAG · Global KB
           </span>
         </div>
 
-        <div className="flex-1 space-y-3 overflow-y-auto p-6">
+        <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
           {messages.length === 0 && (
             <div className="rounded-xl border border-originMist bg-originMist/25 p-4 text-xs font-medium text-originDeep">
               Ask me to refine any draft answer, tailor a cover note, or click a missing keyword pill on the left.
@@ -520,18 +577,54 @@ export default function JobCopilotPage() {
           {messages.map((msg) => (
             <div
               key={msg.id}
-              className={`flex ${
-                msg.role === "user" ? "justify-end" : "justify-start"
+              className={`flex flex-col ${
+                msg.role === "user" ? "items-end" : "items-start"
               }`}
             >
+              {msg.role === "assistant" && msg.tools && msg.tools.length > 0 && (
+                <div className="mb-1.5 flex max-w-[92%] flex-wrap gap-1.5">
+                  {msg.tools.map((t) => (
+                    <span
+                      key={t.tool}
+                      title={t.detail}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] ${
+                        t.status === "done"
+                          ? "border-teal-200 bg-teal-50 text-originSuccess"
+                          : "border-originMist bg-originCanvas text-originDeep"
+                      }`}
+                    >
+                      {t.status === "running" ? (
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-2.5 w-2.5" />
+                      )}
+                      <span>{t.tool}</span>
+                      {t.detail && (
+                        <span className="hidden opacity-75 sm:inline">· {t.detail}</span>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
+
               <div
-                className={`max-w-[85%] whitespace-pre-wrap rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                className={`max-w-[92%] rounded-2xl px-4 py-3 sm:max-w-[85%] ${
                   msg.role === "user"
                     ? "bg-originDeep text-white"
                     : "border border-originMist/60 bg-originCanvas text-originInk"
                 }`}
               >
-                {msg.content || (streaming ? "..." : "")}
+                {msg.content ? (
+                  <MarkdownRenderer
+                    content={msg.content}
+                    inverted={msg.role === "user"}
+                  />
+                ) : streaming ? (
+                  <span className="inline-flex items-center gap-1.5 text-xs text-originSlate">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-originCerulean" />
+                    Thinking...
+                  </span>
+                ) : null}
               </div>
             </div>
           ))}
@@ -543,22 +636,23 @@ export default function JobCopilotPage() {
             e.preventDefault();
             handleSend(input);
           }}
-          className="flex items-center gap-2 border-t border-originMist/60 p-4"
+          className="flex items-center gap-2 border-t border-originMist/60 p-3 sm:p-4"
         >
           <input
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Refine an answer or ask about this role..."
-            className="flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2.5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+            className="min-w-0 flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2.5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
           />
           <button
             type="submit"
             disabled={streaming || !input.trim()}
-            className="origin-pill flex h-10 w-10 items-center justify-center rounded-full bg-originDeep text-white hover:bg-originCerulean disabled:opacity-50"
+            className="origin-pill flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-originDeep text-white hover:bg-originCerulean disabled:opacity-50"
           >
             <Send className="h-4 w-4" />
           </button>
         </form>
+      </div>
       </div>
 
       <PdfViewerModal target={popupTarget} onClose={() => setPopupTarget(null)} />

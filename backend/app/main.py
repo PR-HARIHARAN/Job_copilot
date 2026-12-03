@@ -1074,17 +1074,17 @@ async def chat_with_job_copilot(
 
     async def event_generator():
         try:
-            async for token in stream_job_chat(
+            async for event in stream_job_chat(
                 user_id=user_id,
                 job_match_id=payload.job_match_id,
                 user_message=payload.message,
                 custom_question=payload.custom_question,
             ):
-                yield f"data: {json.dumps({'token': token})}\n\n"
-            yield f"data: {json.dumps({'done': True})}\n\n"
+                yield f"data: {json.dumps(event)}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'done': True})}\n\n"
         except Exception as exc:
             logger.error("Chat streaming error: %s", exc)
-            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 

@@ -60,14 +60,14 @@ export function LandingView() {
 
       <div className="mx-auto max-w-[1200px] space-y-12 px-4 sm:px-6">
         {/* Marquee Hero: Cerulean Sky + Centered Serif Stack + Emerging Mockup */}
-        <section className="origin-sky-hero overflow-hidden px-6 pt-14 text-center text-white sm:px-12 sm:pt-16">
-          <div className="mx-auto max-w-3xl space-y-6">
-            <span className="origin-btn-mono inline-flex items-center gap-2 rounded-full border border-white/30 bg-white/15 px-4 py-1.5 text-white backdrop-blur-md">
+        <section className="origin-sky-hero overflow-hidden px-5 pt-10 text-center text-white sm:px-12 sm:pt-16">
+          <div className="mx-auto max-w-3xl space-y-5 sm:space-y-6">
+            <span className="origin-btn-mono inline-flex items-center gap-2 rounded-full border border-white/30 bg-white/15 px-3.5 py-1.5 text-[11px] text-white backdrop-blur-md sm:px-4">
               <Sparkles className="h-3.5 w-3.5" />
               Proactive Career Copilot · $0/mo Stack
             </span>
 
-            <h1 className="font-serif text-5xl font-light leading-[1.08] tracking-tight text-white sm:text-7xl">
+            <h1 className="font-serif text-4xl font-light leading-[1.08] tracking-tight text-white sm:text-6xl md:text-7xl">
               Meet your proactive AI Career Copilot.
             </h1>
 

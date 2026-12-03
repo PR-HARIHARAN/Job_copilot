@@ -132,7 +132,7 @@ export function PdfViewerModal({
       onClick={onClose}
     >
       <div
-        className={`origin-card flex h-[88vh] w-full flex-col overflow-hidden p-4 shadow-2xl sm:p-5 ${
+        className={`origin-card flex h-[92dvh] w-full flex-col overflow-hidden p-3 shadow-2xl sm:h-[88vh] sm:p-5 ${
           isComparing ? "max-w-7xl" : "max-w-5xl"
         }`}
         onClick={(e) => e.stopPropagation()}
