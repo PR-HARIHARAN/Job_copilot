@@ -145,8 +145,17 @@ class JobAnalysisResult(BaseModel):
     match_score: int = Field(ge=0, le=100, description="0-100 fit score comparing JD to resume and KB.")
     missing_keywords: list[str] = Field(description="Important ATS keywords/skills in the JD missing from the resume.")
     summary: str = Field(description="Concise 2-3 sentence summary of the role and why the candidate's profile is a good fit.")
-    extracted_questions: list[str] = Field(description="Public custom application questions found in the posting, if any.")
-    draft_answers: list[str] = Field(description="Tailored draft answers corresponding 1-to-1 with extracted_questions.")
+    extracted_questions: list[str] = Field(
+        default_factory=list,
+        description=(
+            "ONLY explicit, open-ended custom application questions that actually appear in the posting/form text. "
+            "Leave EMPTY [] if none are explicitly present. NEVER invent questions and skip basic fields like Name/Email/Resume/LinkedIn."
+        ),
+    )
+    draft_answers: list[str] = Field(
+        default_factory=list,
+        description="Tailored draft answers corresponding 1-to-1 with extracted_questions. Empty [] when extracted_questions is empty.",
+    )
 
 
 def _detect_ats(url: str) -> str:
@@ -551,6 +560,60 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     return {"filtered_jobs": surviving[:5]}
 
 
+_TRIVIAL_FIELD_RE = re.compile(
+    r"\b(first\s*name|last\s*name|full\s*name|your\s*name|email\s*address|phone\s*number|mobile\s*number|"
+    r"linkedin\s*(url|profile|link)|github\s*(url|profile|link)|portfolio\s*(url|link)|website\s*url|"
+    r"resume|cv|attach|upload|gender|pronouns|veteran|disability|race|ethnicity|authorized\s*to\s*work|"
+    r"visa\s*sponsorship|require\s*sponsorship)\b",
+    re.I,
+)
+_Q_STOPWORDS = {
+    "what", "when", "where", "which", "whom", "whose", "why", "how", "with", "that",
+    "this", "from", "have", "your", "about", "there", "their", "would", "could",
+    "should", "please", "share", "tell", "describe", "explain", "give", "role",
+    "company", "position", "work", "worked", "working", "experience", "project",
+}
+
+
+def _filter_grounded_questions(
+    questions: list[str],
+    drafts: list[str],
+    jd_markdown: str,
+) -> list[tuple[str, str]]:
+    """Drop fabricated questions and trivial personal/contact form fields."""
+    jd_lower = (jd_markdown or "").lower()
+    if not jd_lower:
+        return []
+
+    kept: list[tuple[str, str]] = []
+    seen_q: set[str] = set()
+    for idx, raw_q in enumerate(questions or []):
+        q = (raw_q or "").strip()
+        if len(q) < 12:
+            continue
+        q_norm = re.sub(r"\s+", " ", q.lower())
+        if q_norm in seen_q:
+            continue
+        if _TRIVIAL_FIELD_RE.search(q):
+            continue
+
+        # Grounding check: meaningful words from the question must appear in the extracted JD/form text
+        tokens = [
+            w for w in re.findall(r"[a-z0-9]{4,}", q_norm)
+            if w not in _Q_STOPWORDS
+        ]
+        if tokens:
+            hits = sum(1 for t in tokens if t in jd_lower)
+            if hits / len(tokens) < 0.5:
+                logger.info("Dropped ungrounded/fabricated question: %s", q)
+                continue
+
+        seen_q.add(q_norm)
+        draft = (drafts[idx] if idx < len(drafts) else "") or ""
+        kept.append((q, draft.strip()))
+    return kept
+
+
 def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
     """Node 4: RAG + Groq 120b analysis & answer drafting with 12s rate-limit sleep."""
     jobs = state.get("filtered_jobs") or []
@@ -627,7 +690,12 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
             "### TASK\n"
             "Return ONLY a JSON object with keys: company (string), title (string), compensation (string), "
             "match_score (int 0-100), missing_keywords (array of strings), summary (string, 2-3 sentences in second-person 'Your experience...'), "
-            "extracted_questions (array of strings), draft_answers (array of strings, 1-to-1 with extracted_questions)."
+            "extracted_questions (array of strings), draft_answers (array of strings, 1-to-1 with extracted_questions).\n"
+            "STRICT RULES FOR QUESTIONS:\n"
+            "- ONLY extract open-ended custom application questions that are EXPLICITLY written in the posting/form text.\n"
+            "- NEVER invent, guess, or make up interview or application questions.\n"
+            "- Skip basic fields (Name, Email, Phone, LinkedIn/GitHub URL, Resume upload, Visa/Work Auth, Demographics).\n"
+            "- If no explicit custom questions appear in the text, return extracted_questions: [] and draft_answers: []."
         )
 
         try:
@@ -679,10 +747,12 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
             saved_job["posting_year"] = job.get("posting_year", "Recent")
             job_match_id = saved_job["id"]
 
-            questions = analysis.extracted_questions or []
-            drafts = analysis.draft_answers or []
-            for q_idx, question in enumerate(questions):
-                draft = drafts[q_idx] if q_idx < len(drafts) else ""
+            grounded_pairs = _filter_grounded_questions(
+                analysis.extracted_questions or [],
+                analysis.draft_answers or [],
+                job["jd_markdown"],
+            )
+            for question, draft in grounded_pairs:
                 supabase.table("application_answers").insert(
                     {
                         "job_match_id": job_match_id,
@@ -699,7 +769,7 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
                 "status": "done",
                 "message": (
                     f"Saved {analysis.company} — {analysis.title} "
-                    f"({analysis.match_score}% match, {len(questions)} draft answer(s))."
+                    f"({analysis.match_score}% match, {len(grounded_pairs)} draft answer(s))."
                 ),
             })
         except Exception as exc:

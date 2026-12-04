@@ -514,6 +514,11 @@ export default function JobCopilotPage() {
 
         {/* Pre-drafted Answers */}
         <div className="space-y-3">
+          {answers.length === 0 && (
+            <div className="origin-card p-5 text-xs text-originSlate">
+              No custom application questions were found in this posting. Paste any portal question above to draft an answer from your Global KB.
+            </div>
+          )}
           {answers.map((ans) => (
             <div key={ans.id} className="origin-card space-y-3 p-6">
               <div className="flex items-start justify-between gap-2">
