@@ -12,6 +12,8 @@ create table if not exists public.user_profiles (
   resume_text text not null default '',
   email_hour_utc int not null default 13,
   onboarding_completed boolean not null default false,
+  github_username text not null default '',
+  github_token text not null default '',
   updated_at timestamptz not null default now()
 );
 

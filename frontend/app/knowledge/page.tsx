@@ -1,9 +1,31 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Plus, Trash2, CheckCircle2, Clock, RefreshCw } from "lucide-react";
-import { apiFetch } from "@/lib/api";
-import type { KnowledgeBaseItem } from "@/lib/supabase";
+import {
+  Plus,
+  Trash2,
+  CheckCircle2,
+  Clock,
+  RefreshCw,
+  Github,
+  Loader2,
+  Sparkles,
+  AlertTriangle,
+  Unplug,
+  Lock,
+} from "lucide-react";
+import {
+  apiFetch,
+  completeGitHubOAuth,
+  connectGitHubAndListRepos,
+  disconnectGitHub,
+  getGitHubOAuthUrl,
+  getGitHubStatus,
+  streamGitHubImport,
+  type GitHubImportEvent,
+  type GitHubRepo,
+} from "@/lib/api";
+import { supabase, type KnowledgeBaseItem } from "@/lib/supabase";
 
 const CATEGORIES: KnowledgeBaseItem["category"][] = [
   "project",
@@ -19,14 +41,167 @@ export default function KnowledgePage() {
   const [content, setContent] = useState("");
   const [saving, setSaving] = useState(false);
 
+  // GitHub Project Connector state
+  const [ghUsername, setGhUsername] = useState("");
+  const [ghToken, setGhToken] = useState("");
+  const [ghConnected, setGhConnected] = useState(false);
+  const [ghOAuthConfigured, setGhOAuthConfigured] = useState(false);
+  const [ghLoadingRepos, setGhLoadingRepos] = useState(false);
+  const [ghError, setGhError] = useState<string | null>(null);
+  const [repos, setRepos] = useState<GitHubRepo[]>([]);
+  const [repoSearch, setRepoSearch] = useState("");
+  const [selectedRepos, setSelectedRepos] = useState<Record<string, boolean>>({});
+  const [repoNotes, setRepoNotes] = useState<Record<string, string>>({});
+  const [importingGh, setImportingGh] = useState(false);
+  const [ghEvents, setGhEvents] = useState<GitHubImportEvent[]>([]);
+
   async function loadItems() {
     const res = await apiFetch<{ items: KnowledgeBaseItem[] }>("/api/kb");
     setItems(res.items);
   }
 
+  async function initGitHub() {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const oauthCode = params.get("code");
+      if (oauthCode) {
+        setGhLoadingRepos(true);
+        try {
+          const redirectUri = `${window.location.origin}/knowledge`;
+          const res = await completeGitHubOAuth(oauthCode, redirectUri);
+          setGhUsername(res.github_username);
+          setGhConnected(true);
+          setRepos(res.repos);
+          window.history.replaceState({}, "", "/knowledge");
+          return;
+        } catch (err) {
+          setGhError((err as Error).message);
+        } finally {
+          setGhLoadingRepos(false);
+        }
+      }
+
+      const { data: sessionResp } = await supabase.auth.getSession();
+      const oauthToken = sessionResp.session?.provider_token;
+      const status = await getGitHubStatus();
+      setGhOAuthConfigured(Boolean(status.oauth_configured));
+
+      if (oauthToken) {
+        setGhToken(oauthToken);
+        const res = await connectGitHubAndListRepos({ github_token: oauthToken });
+        setGhUsername(res.github_username);
+        setGhConnected(true);
+        setRepos(res.repos);
+        return;
+      }
+
+      if (status.connected) {
+        setGhUsername(status.github_username);
+        setGhConnected(true);
+        setGhLoadingRepos(true);
+        try {
+          const res = await connectGitHubAndListRepos({});
+          setRepos(res.repos);
+        } finally {
+          setGhLoadingRepos(false);
+        }
+      }
+    } catch {
+      // ignore initial GitHub status errors
+    }
+  }
+
   useEffect(() => {
     loadItems();
+    initGitHub();
   }, []);
+
+  async function handleGitHubOAuth() {
+    setGhError(null);
+    setGhLoadingRepos(true);
+    const redirectUri = `${window.location.origin}/knowledge`;
+
+    if (ghOAuthConfigured) {
+      try {
+        const { url } = await getGitHubOAuthUrl(redirectUri);
+        window.location.href = url;
+        return;
+      } catch (err) {
+        setGhLoadingRepos(false);
+        setGhError((err as Error).message);
+        return;
+      }
+    }
+
+    const { error } = await supabase.auth.linkIdentity({
+      provider: "github",
+      options: {
+        scopes: "read:user repo",
+        redirectTo: redirectUri,
+      },
+    });
+    if (error) {
+      setGhLoadingRepos(false);
+      if (error.message.toLowerCase().includes("manual linking")) {
+        setGhError(
+          "Supabase Manual Linking is disabled. Either enable 'Manual Linking' in Supabase Dashboard -> Auth -> Settings, or add GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET to backend/.env for direct GitHub OAuth."
+        );
+      } else {
+        setGhError(error.message);
+      }
+    }
+  }
+
+  async function handleDisconnectGitHub() {
+    await disconnectGitHub();
+    setGhConnected(false);
+    setGhUsername("");
+    setGhToken("");
+    setRepos([]);
+    setSelectedRepos({});
+    setRepoNotes({});
+    setGhEvents([]);
+  }
+
+  async function handleImportSelectedRepos() {
+    const chosen = repos.filter((r) => selectedRepos[r.full_name]);
+    if (chosen.length === 0 || importingGh) return;
+
+    setImportingGh(true);
+    setGhEvents([]);
+    setGhError(null);
+
+    try {
+      await streamGitHubImport(
+        {
+          github_username: ghUsername.trim() || undefined,
+          github_token: ghToken.trim() || undefined,
+          repos: chosen.map((r) => ({
+            full_name: r.full_name,
+            name: r.name,
+            html_url: r.html_url,
+            description: r.description,
+            language: r.language,
+            topics: r.topics,
+            user_notes: (repoNotes[r.full_name] || "").trim(),
+          })),
+        },
+        (evt) => {
+          setGhEvents((prev) => [...prev, evt]);
+          if (evt.item) {
+            const newItem = evt.item;
+            setItems((prev) => [newItem, ...prev.filter((i) => i.id !== newItem.id)]);
+          }
+        }
+      );
+      setSelectedRepos({});
+      await loadItems();
+    } catch (err) {
+      setGhError((err as Error).message);
+    } finally {
+      setImportingGh(false);
+    }
+  }
 
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
@@ -55,11 +230,18 @@ export default function KnowledgePage() {
     await loadItems();
   }
 
+  const filteredRepos = repos.filter((r) =>
+    `${r.name} ${r.description} ${r.language}`
+      .toLowerCase()
+      .includes(repoSearch.toLowerCase())
+  );
+  const selectedCount = repos.filter((r) => selectedRepos[r.full_name]).length;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
+          <h1 className="font-serif text-3xl font-light tracking-tight text-originInk sm:text-4xl">
             Global Knowledge Base
           </h1>
           <p className="mt-1 text-sm text-originSubtle">
@@ -75,7 +257,201 @@ export default function KnowledgePage() {
         </button>
       </div>
 
-      <form onSubmit={handleCreate} className="origin-card space-y-4 p-6">
+      {/* GitHub Project Connector & Dedicated Agent */}
+      <section className="origin-card space-y-4 p-5 sm:p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 font-serif text-2xl font-normal text-originInk">
+              <Github className="h-5 w-5 text-originDeep" />
+              Import Projects from GitHub
+            </h2>
+            <p className="mt-0.5 text-xs text-originSubtle">
+              Connect your GitHub account, select repositories, and add your own description. Our dedicated GitHub KB agent reads each README + your description and embeds both into your Knowledge Base.
+            </p>
+          </div>
+
+          {ghConnected && (
+            <div className="flex items-center gap-2">
+              <span className="rounded-full bg-teal-50 px-3 py-1 font-mono text-[11px] font-medium text-originSuccess">
+                Connected: @{ghUsername || "github"}
+              </span>
+              <button
+                type="button"
+                onClick={handleDisconnectGitHub}
+                className="origin-pill inline-flex items-center gap-1 rounded-full border border-originSlate/25 px-3 py-1.5 text-xs font-medium text-originSubtle hover:border-originDanger hover:text-originDanger"
+              >
+                <Unplug className="h-3.5 w-3.5" /> Disconnect
+              </button>
+            </div>
+          )}
+        </div>
+
+        {!ghConnected ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-originMist bg-originCanvas p-4">
+            <p className="text-xs text-originSubtle">
+              Authorize GitHub OAuth to list your repositories (public &amp; private) and import README context.
+            </p>
+            <button
+              type="button"
+              onClick={handleGitHubOAuth}
+              disabled={ghLoadingRepos}
+              className="origin-pill origin-btn-mono inline-flex items-center gap-2 rounded-full bg-originDeep px-5 py-2.5 text-white hover:bg-originCerulean disabled:opacity-50"
+            >
+              {ghLoadingRepos ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Github className="h-3.5 w-3.5" />
+              )}
+              {ghLoadingRepos ? "Connecting..." : "Connect GitHub OAuth"}
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <input
+                value={repoSearch}
+                onChange={(e) => setRepoSearch(e.target.value)}
+                placeholder="Filter repositories by name, language, or topic..."
+                className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep sm:max-w-sm"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => connectGitHubAndListRepos({}).then((r) => setRepos(r.repos))}
+                  disabled={ghLoadingRepos}
+                  className="origin-pill rounded-full border border-originSlate/25 bg-white px-3.5 py-2 text-xs font-medium text-originSubtle hover:border-originDeep"
+                >
+                  Refresh Repos
+                </button>
+                <button
+                  type="button"
+                  onClick={handleImportSelectedRepos}
+                  disabled={selectedCount === 0 || importingGh}
+                  className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
+                >
+                  {importingGh ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  {importingGh
+                    ? "Running GitHub Agent..."
+                    : `Import ${selectedCount || ""} Selected`}
+                </button>
+              </div>
+            </div>
+
+            {ghLoadingRepos ? (
+              <div className="origin-surface p-6 text-center text-xs text-originSubtle">
+                Loading repositories from GitHub...
+              </div>
+            ) : (
+              <div className="max-h-96 space-y-2.5 overflow-y-auto pr-1">
+                {filteredRepos.map((repo) => {
+                  const checked = Boolean(selectedRepos[repo.full_name]);
+                  return (
+                    <div
+                      key={repo.id}
+                      className={`rounded-2xl border p-4 transition ${
+                        checked
+                          ? "border-originCerulean bg-originMist/20"
+                          : "border-originMist/70 bg-originCanvas"
+                      }`}
+                    >
+                      <label className="flex cursor-pointer items-start gap-3">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setSelectedRepos((prev) => ({
+                              ...prev,
+                              [repo.full_name]: e.target.checked,
+                            }))
+                          }
+                          className="mt-1 h-4 w-4 accent-[#045991]"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-originInk">
+                              {repo.name}
+                            </span>
+                            {repo.language && (
+                              <span className="rounded-full bg-white px-2.5 py-0.5 font-mono text-[10px] text-originDeep">
+                                {repo.language}
+                              </span>
+                            )}
+                            {repo.private && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] text-originWarn">
+                                <Lock className="h-2.5 w-2.5" /> Private
+                              </span>
+                            )}
+                          </div>
+                          {repo.description && (
+                            <p className="mt-1 text-xs text-originSubtle">
+                              {repo.description}
+                            </p>
+                          )}
+                        </div>
+                      </label>
+
+                      {checked && (
+                        <div className="mt-3 pl-7">
+                          <textarea
+                            rows={2}
+                            value={repoNotes[repo.full_name] || ""}
+                            onChange={(e) =>
+                              setRepoNotes((prev) => ({
+                                ...prev,
+                                [repo.full_name]: e.target.value,
+                              }))
+                            }
+                            placeholder="Add your own description, role, metrics, or why you built this (stored with README)..."
+                            className="w-full rounded-xl border border-originSlate/25 bg-white p-3 text-xs text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                {filteredRepos.length === 0 && (
+                  <p className="py-6 text-center text-xs text-originSlate">
+                    No repositories match your filter.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {ghError && (
+          <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-originDanger">
+            {ghError}
+          </div>
+        )}
+
+        {ghEvents.length > 0 && (
+          <div className="origin-surface space-y-1.5 p-3.5 font-mono text-xs">
+            {ghEvents.map((evt, idx) => (
+              <div key={idx} className="flex items-start gap-2">
+                {evt.status === "error" ? (
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-originDanger" />
+                ) : evt.status === "done" ? (
+                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-originSuccess" />
+                ) : (
+                  <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-originCerulean" />
+                )}
+                <span className="text-originSubtle">
+                  <strong className="uppercase text-originInk">[{evt.step}]</strong>{" "}
+                  {evt.message}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Manual Knowledge Base Entry */}
+      <form onSubmit={handleCreate} className="origin-card space-y-4 p-5 sm:p-6">
         <div className="grid gap-3 sm:grid-cols-4">
           <input
             value={title}
@@ -120,7 +496,7 @@ export default function KnowledgePage() {
 
       <div className="grid gap-5 md:grid-cols-2">
         {items.map((item) => (
-          <div key={item.id} className="origin-card space-y-3 p-6">
+          <div key={item.id} className="origin-card space-y-3 p-5 sm:p-6">
             <div className="flex items-center justify-between">
               <span className="origin-btn-mono rounded-full bg-originMist/45 px-3 py-1 text-originDeep">
                 {item.category}
@@ -146,7 +522,9 @@ export default function KnowledgePage() {
             <h3 className="font-serif text-xl font-normal tracking-tight text-originInk">
               {item.title}
             </h3>
-            <p className="text-xs leading-relaxed text-originSubtle">{item.content}</p>
+            <p className="whitespace-pre-wrap text-xs leading-relaxed text-originSubtle">
+              {item.content}
+            </p>
           </div>
         ))}
       </div>

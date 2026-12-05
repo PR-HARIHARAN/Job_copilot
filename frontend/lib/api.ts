@@ -300,28 +300,104 @@ export async function streamTailorResume(
     throw new Error(errText || `Tailor stream failed (${res.status})`);
   }
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+  await _readSseEvents<TailorEvent>(res, onEvent);
+}
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n\n");
-    buffer = lines.pop() || "";
+export interface GitHubRepo {
+  id: number;
+  name: string;
+  full_name: string;
+  html_url: string;
+  description: string;
+  language: string;
+  topics: string[];
+  stargazers_count: number;
+  private: boolean;
+  updated_at: string;
+}
 
-    for (const line of lines) {
-      if (!line.startsWith("data: ")) continue;
-      const jsonStr = line.slice(6).trim();
-      if (!jsonStr) continue;
-      try {
-        const parsed = JSON.parse(jsonStr) as TailorEvent;
-        onEvent(parsed);
-      } catch (e) {
-        if (e instanceof SyntaxError) continue;
-        throw e;
-      }
-    }
+export interface GitHubImportEvent {
+  step: "fetch_readme" | "synthesize" | "store_kb" | "complete" | "error";
+  status: string;
+  message: string;
+  repo?: string;
+  item?: import("./supabase").KnowledgeBaseItem;
+  saved_items?: import("./supabase").KnowledgeBaseItem[];
+}
+
+export async function getGitHubStatus(): Promise<{
+  connected: boolean;
+  github_username: string;
+  has_token: boolean;
+  oauth_configured?: boolean;
+}> {
+  return apiFetch("/api/github/status");
+}
+
+export async function getGitHubOAuthUrl(
+  redirectUri: string
+): Promise<{ url: string }> {
+  return apiFetch(
+    `/api/github/oauth/url?redirect_uri=${encodeURIComponent(redirectUri)}`
+  );
+}
+
+export async function completeGitHubOAuth(
+  code: string,
+  redirectUri: string
+): Promise<{
+  connected: boolean;
+  github_username: string;
+  has_token: boolean;
+  repos: GitHubRepo[];
+}> {
+  return apiFetch("/api/github/oauth/callback", {
+    method: "POST",
+    body: JSON.stringify({ code, redirect_uri: redirectUri }),
+  });
+}
+
+export async function connectGitHubAndListRepos(payload: {
+  github_username?: string;
+  github_token?: string;
+}): Promise<{
+  connected: boolean;
+  github_username: string;
+  has_token: boolean;
+  repos: GitHubRepo[];
+}> {
+  return apiFetch("/api/github/connect", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function disconnectGitHub(): Promise<void> {
+  await apiFetch("/api/github/disconnect", { method: "POST" });
+}
+
+export async function streamGitHubImport(
+  payload: {
+    github_username?: string;
+    github_token?: string;
+    repos: Array<
+      Pick<
+        GitHubRepo,
+        "full_name" | "name" | "html_url" | "description" | "language" | "topics"
+      > & { user_notes: string }
+    >;
+  },
+  onEvent: (event: GitHubImportEvent) => void
+): Promise<void> {
+  const headers = await getAuthHeaders();
+  const res = await fetch(`${BACKEND_URL}/api/github/import/stream`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `GitHub import failed (${res.status})`);
   }
+  await _readSseEvents<GitHubImportEvent>(res, onEvent);
 }

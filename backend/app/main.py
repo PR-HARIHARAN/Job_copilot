@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from app.config import get_settings
 from app.db import get_current_user_id, get_supabase
 from app.graphs.daily_pipeline import daily_pipeline_graph, manual_job_graph
+from app.graphs.github_kb_agent import github_kb_graph, list_github_repos
 from app.graphs.job_chat import stream_job_chat
 from app.graphs.resume_tailor import generate_resume_suggestions, resume_tailor_graph
 from app.services.embeddings import embed_document
@@ -69,6 +70,32 @@ class ManualJobRequest(BaseModel):
     application_url: str | None = None
     jd_url: str | None = None
     jd_text: str | None = None
+
+
+class GitHubConnectRequest(BaseModel):
+    github_username: str | None = None
+    github_token: str | None = None
+
+
+class GitHubSelectedRepo(BaseModel):
+    full_name: str
+    name: str
+    html_url: str = ""
+    description: str = ""
+    language: str = ""
+    topics: list[str] = []
+    user_notes: str = ""
+
+
+class GitHubImportRequest(BaseModel):
+    github_username: str | None = None
+    github_token: str | None = None
+    repos: list[GitHubSelectedRepo]
+
+
+class GitHubOAuthCallbackRequest(BaseModel):
+    code: str
+    redirect_uri: str | None = None
 
 
 class ChatRequest(BaseModel):
@@ -1062,6 +1089,232 @@ def sync_kb_embeddings(user_id: str = Depends(get_current_user_id)):
             except Exception as exc:
                 logger.warning("Failed to sync embedding for %s: %s", row["id"], exc)
     return {"synced": synced}
+
+
+# --- GitHub Project -> Knowledge Base Agent ---
+def _get_saved_github_creds(user_id: str) -> tuple[str, str]:
+    supabase = get_supabase()
+    try:
+        resp = (
+            supabase.table("user_profiles")
+            .select("github_username, github_token")
+            .eq("user_id", user_id)
+            .single()
+            .execute()
+        )
+        data = resp.data or {}
+        return (data.get("github_username") or ""), (data.get("github_token") or "")
+    except Exception:
+        return "", ""
+
+
+@app.get("/api/github/status")
+def get_github_status(user_id: str = Depends(get_current_user_id)):
+    cfg = get_settings()
+    username, token = _get_saved_github_creds(user_id)
+    return {
+        "connected": bool(username or token),
+        "github_username": username,
+        "has_token": bool(token),
+        "oauth_configured": bool(cfg.GITHUB_CLIENT_ID and cfg.GITHUB_CLIENT_SECRET),
+    }
+
+
+@app.get("/api/github/oauth/url")
+def get_github_oauth_url(
+    redirect_uri: str | None = None,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Build direct GitHub OAuth authorization URL (independent of Supabase manual linking)."""
+    from urllib.parse import urlencode
+
+    cfg = get_settings()
+    if not cfg.GITHUB_CLIENT_ID or not cfg.GITHUB_CLIENT_SECRET:
+        raise HTTPException(
+            status_code=400,
+            detail="GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not configured in backend/.env.",
+        )
+
+    target_redirect = (redirect_uri or f"{cfg.FRONTEND_URL.rstrip('/')}/knowledge").strip()
+    params = urlencode(
+        {
+            "client_id": cfg.GITHUB_CLIENT_ID,
+            "redirect_uri": target_redirect,
+            "scope": "read:user repo",
+            "state": user_id,
+        }
+    )
+    return {"url": f"https://github.com/login/oauth/authorize?{params}"}
+
+
+@app.post("/api/github/oauth/callback")
+def github_oauth_callback(
+    payload: GitHubOAuthCallbackRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Exchange GitHub OAuth code for access token, save to user_profiles, and return repos."""
+    import httpx
+
+    cfg = get_settings()
+    if not cfg.GITHUB_CLIENT_ID or not cfg.GITHUB_CLIENT_SECRET:
+        raise HTTPException(
+            status_code=400,
+            detail="GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not configured in backend/.env.",
+        )
+
+    token_payload = {
+        "client_id": cfg.GITHUB_CLIENT_ID,
+        "client_secret": cfg.GITHUB_CLIENT_SECRET,
+        "code": payload.code.strip(),
+    }
+    if payload.redirect_uri:
+        token_payload["redirect_uri"] = payload.redirect_uri.strip()
+
+    with httpx.Client(timeout=15.0) as client:
+        tok_resp = client.post(
+            "https://github.com/login/oauth/access_token",
+            headers={"Accept": "application/json"},
+            data=token_payload,
+        )
+        tok_data = tok_resp.json()
+
+    access_token = tok_data.get("access_token", "")
+    if not access_token:
+        err_msg = tok_data.get("error_description") or tok_data.get("error") or "Failed to exchange GitHub OAuth code."
+        raise HTTPException(status_code=400, detail=err_msg)
+
+    try:
+        resolved_username, repos = list_github_repos(token=access_token)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    supabase = get_supabase()
+    try:
+        supabase.table("user_profiles").update(
+            {
+                "github_username": resolved_username,
+                "github_token": access_token,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("user_id", user_id).execute()
+    except Exception as exc:
+        logger.warning("Could not persist GitHub OAuth creds to user_profiles: %s", exc)
+
+    return {
+        "connected": True,
+        "github_username": resolved_username,
+        "has_token": True,
+        "repos": repos,
+    }
+
+
+@app.post("/api/github/connect")
+def connect_github_and_list_repos(
+    payload: GitHubConnectRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Connect GitHub via username and/or OAuth/PAT token, persist, and return repositories."""
+    saved_user, saved_token = _get_saved_github_creds(user_id)
+    username = (payload.github_username or "").strip() or saved_user
+    token = (payload.github_token or "").strip() or saved_token
+
+    try:
+        resolved_username, repos = list_github_repos(username=username, token=token)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    supabase = get_supabase()
+    try:
+        supabase.table("user_profiles").update(
+            {
+                "github_username": resolved_username,
+                "github_token": token,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("user_id", user_id).execute()
+    except Exception as exc:
+        logger.warning("Could not persist GitHub creds to user_profiles (run schema migration?): %s", exc)
+
+    return {
+        "connected": True,
+        "github_username": resolved_username,
+        "has_token": bool(token),
+        "repos": repos,
+    }
+
+
+@app.post("/api/github/disconnect")
+def disconnect_github(user_id: str = Depends(get_current_user_id)):
+    supabase = get_supabase()
+    try:
+        supabase.table("user_profiles").update(
+            {
+                "github_username": "",
+                "github_token": "",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("user_id", user_id).execute()
+    except Exception:
+        pass
+    return {"connected": False}
+
+
+@app.post("/api/github/import/stream")
+async def stream_github_project_import(
+    payload: GitHubImportRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Run the dedicated GitHub KB LangGraph agent on selected repos + user descriptions."""
+    if not payload.repos:
+        raise HTTPException(status_code=400, detail="Select at least one repository to import.")
+
+    saved_user, saved_token = _get_saved_github_creds(user_id)
+    username = (payload.github_username or "").strip() or saved_user
+    token = (payload.github_token or "").strip() or saved_token
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    def emit(event: dict) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, event)
+
+    def run_sync() -> None:
+        try:
+            res = github_kb_graph.invoke(
+                {
+                    "user_id": user_id,
+                    "github_username": username,
+                    "github_token": token,
+                    "selected_repos": [r.model_dump() for r in payload.repos],
+                    "fetched_projects": [],
+                    "synthesized_items": [],
+                    "saved_items": [],
+                },
+                config={"configurable": {"emit": emit}},
+            )
+            saved_items = res.get("saved_items") or []
+            emit({
+                "step": "complete",
+                "status": "done",
+                "saved_items": saved_items,
+                "message": f"Imported {len(saved_items)} GitHub project(s) into your Knowledge Base!",
+            })
+        except Exception as exc:
+            logger.error("GitHub KB import error: %s", exc)
+            emit({"step": "error", "status": "error", "message": str(exc)})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    loop.run_in_executor(None, run_sync)
+
+    async def event_generator():
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            yield f"data: {json.dumps(item)}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 # --- Streaming LangGraph Job Chat ---

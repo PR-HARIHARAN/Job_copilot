@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +18,15 @@ class Settings(BaseSettings):
     FROM_EMAIL: str = "Opportunity Alert <onboarding@resend.dev>"
     FRONTEND_URL: str = "http://localhost:3000"
     CRON_SECRET: str = ""
+    GITHUB_CLIENT_ID: str = ""
+    GITHUB_CLIENT_SECRET: str = ""
+    GITHUB_CLIENT_PASSWORD: str = ""
+
+    @model_validator(mode="after")
+    def _normalize_github_secret(self) -> "Settings":
+        if not self.GITHUB_CLIENT_SECRET and self.GITHUB_CLIENT_PASSWORD:
+            self.GITHUB_CLIENT_SECRET = self.GITHUB_CLIENT_PASSWORD
+        return self
 
     model_config = SettingsConfigDict(
         env_file=".env",
