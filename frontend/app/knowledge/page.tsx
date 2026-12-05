@@ -45,7 +45,6 @@ export default function KnowledgePage() {
   const [ghUsername, setGhUsername] = useState("");
   const [ghToken, setGhToken] = useState("");
   const [ghConnected, setGhConnected] = useState(false);
-  const [ghOAuthConfigured, setGhOAuthConfigured] = useState(false);
   const [ghLoadingRepos, setGhLoadingRepos] = useState(false);
   const [ghError, setGhError] = useState<string | null>(null);
   const [repos, setRepos] = useState<GitHubRepo[]>([]);
@@ -84,7 +83,6 @@ export default function KnowledgePage() {
       const { data: sessionResp } = await supabase.auth.getSession();
       const oauthToken = sessionResp.session?.provider_token;
       const status = await getGitHubStatus();
-      setGhOAuthConfigured(Boolean(status.oauth_configured));
 
       if (oauthToken) {
         setGhToken(oauthToken);
@@ -121,14 +119,15 @@ export default function KnowledgePage() {
     setGhLoadingRepos(true);
     const redirectUri = `${window.location.origin}/knowledge`;
 
-    if (ghOAuthConfigured) {
-      try {
-        const { url } = await getGitHubOAuthUrl(redirectUri);
-        window.location.href = url;
-        return;
-      } catch (err) {
+    try {
+      const { url } = await getGitHubOAuthUrl(redirectUri);
+      window.location.href = url;
+      return;
+    } catch (err) {
+      const msg = (err as Error).message || "";
+      if (!msg.toLowerCase().includes("not configured")) {
         setGhLoadingRepos(false);
-        setGhError((err as Error).message);
+        setGhError(msg);
         return;
       }
     }
@@ -144,7 +143,7 @@ export default function KnowledgePage() {
       setGhLoadingRepos(false);
       if (error.message.toLowerCase().includes("manual linking")) {
         setGhError(
-          "Supabase Manual Linking is disabled. Either enable 'Manual Linking' in Supabase Dashboard -> Auth -> Settings, or add GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET to backend/.env for direct GitHub OAuth."
+          "Supabase Manual Linking is disabled. Either enable 'Manual Linking' in Supabase Dashboard -> Auth -> Settings, or add GITHUB_CLIENT_ID & GITHUB_CLIENT_SECRET to your backend environment."
         );
       } else {
         setGhError(error.message);
