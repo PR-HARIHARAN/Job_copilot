@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Type, TypeVar, TypedDict
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
@@ -292,76 +293,95 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
 
     discovered_urls: list[str] = []
     seen = set(existing_urls)
+    social_posts: list[dict] = []
 
-    # 1) Tavily Web Search (basic depth = 1 credit/query, pre-filters generic listing pages)
-    if "tavily" in channels:
-        if settings.TAVILY_API_KEY:
-            tavily = TavilyClient(api_key=settings.TAVILY_API_KEY)
-            for query in queries[:4]:
+    def _run_tavily() -> list[str]:
+        urls: list[str] = []
+        if not settings.TAVILY_API_KEY:
+            _emit(config, {"step": "discover", "status": "warning", "message": "TAVILY_API_KEY not configured."})
+            return urls
+        tavily = TavilyClient(api_key=settings.TAVILY_API_KEY)
+        for query in queries[:4]:
+            _emit(config, {
+                "step": "discover",
+                "status": "thinking",
+                "message": f"Tavily search (basic): {query}",
+            })
+            try:
+                res = tavily.search(query=query, max_results=4, search_depth="basic", days=14)
+                for item in res.get("results", []):
+                    u = item.get("url", "").strip()
+                    if u and not _is_generic_listing_url(u):
+                        urls.append(u)
+            except Exception as exc:
+                logger.error("Tavily search failed for query %s: %s", query, exc)
                 _emit(config, {
                     "step": "discover",
-                    "status": "thinking",
-                    "message": f"Tavily search (basic): {query}",
+                    "status": "warning",
+                    "message": f"Tavily search error: {exc}",
                 })
-                try:
-                    res = tavily.search(query=query, max_results=4, search_depth="basic", days=14)
-                    for item in res.get("results", []):
-                        url = item.get("url", "").strip()
-                        if url and url not in seen and not _is_generic_listing_url(url):
-                            seen.add(url)
-                            discovered_urls.append(url)
-                except Exception as exc:
-                    logger.error("Tavily search failed for query %s: %s", query, exc)
-                    _emit(config, {
-                        "step": "discover",
-                        "status": "warning",
-                        "message": f"Tavily search error: {exc}",
-                    })
-        else:
-            _emit(config, {"step": "discover", "status": "warning", "message": "TAVILY_API_KEY not configured."})
+        return urls
 
-    # 2) Apify LinkedIn Post Search + X.com Search (cookie-less, capped for low credits)
-    social_posts: list[dict] = []
-    if settings.APIFY_API_TOKEN and social_queries:
-        li_posts: list[dict] = []
-        x_posts: list[dict] = []
+    def _run_linkedin() -> list[dict]:
+        _emit(config, {
+            "step": "discover",
+            "status": "thinking",
+            "message": f"Running Apify LinkedIn Post Search ({settings.APIFY_LINKEDIN_ACTOR}) with queries: {social_queries}...",
+        })
+        posts = search_linkedin_posts(social_queries, max_posts=5)
+        _emit(config, {
+            "step": "discover",
+            "status": "done",
+            "message": f"Apify LinkedIn found {len(posts)} hiring/referral post(s).",
+        })
+        return posts
 
-        if "linkedin" in channels:
-            _emit(config, {
-                "step": "discover",
-                "status": "thinking",
-                "message": f"Running Apify LinkedIn Post Search ({settings.APIFY_LINKEDIN_ACTOR}) with queries: {social_queries}...",
-            })
-            li_posts = search_linkedin_posts(social_queries, max_posts=5)
-            _emit(config, {
-                "step": "discover",
-                "status": "done",
-                "message": f"Apify LinkedIn found {len(li_posts)} hiring/referral post(s).",
-            })
+    def _run_x() -> list[dict]:
+        _emit(config, {
+            "step": "discover",
+            "status": "thinking",
+            "message": f"Running Apify X.com Search ({settings.APIFY_X_ACTOR}) with queries: {social_queries}...",
+        })
+        posts = search_x_posts(social_queries, max_items=5)
+        _emit(config, {
+            "step": "discover",
+            "status": "done",
+            "message": f"Apify X.com found {len(posts)} hiring post(s).",
+        })
+        return posts
 
-        if "x" in channels:
-            _emit(config, {
-                "step": "discover",
-                "status": "thinking",
-                "message": f"Running Apify X.com Search ({settings.APIFY_X_ACTOR}) with queries: {social_queries}...",
-            })
-            x_posts = search_x_posts(social_queries, max_items=5)
-            _emit(config, {
-                "step": "discover",
-                "status": "done",
-                "message": f"Apify X.com found {len(x_posts)} hiring post(s).",
-            })
+    tavily_urls: list[str] = []
+    li_posts: list[dict] = []
+    x_posts: list[dict] = []
 
-        for post in li_posts + x_posts:
-            apply_urls = [u for u in (post.get("apply_urls") or []) if not _is_generic_listing_url(u)]
-            target_url = next((u for u in apply_urls if u not in seen), None) or post["post_url"]
-            if target_url in seen or _is_generic_listing_url(target_url):
-                continue
-            seen.add(target_url)
-            post["target_url"] = target_url
-            social_posts.append(post)
-            if apply_urls and target_url == apply_urls[0]:
-                discovered_urls.append(target_url)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_tavily = pool.submit(_run_tavily) if "tavily" in channels else None
+        can_apify = bool(settings.APIFY_API_TOKEN and social_queries)
+        f_li = pool.submit(_run_linkedin) if (can_apify and "linkedin" in channels) else None
+        f_x = pool.submit(_run_x) if (can_apify and "x" in channels) else None
+
+        if f_tavily:
+            tavily_urls = f_tavily.result()
+        if f_li:
+            li_posts = f_li.result()
+        if f_x:
+            x_posts = f_x.result()
+
+    for url in tavily_urls:
+        if url not in seen:
+            seen.add(url)
+            discovered_urls.append(url)
+
+    for post in li_posts + x_posts:
+        apply_urls = [u for u in (post.get("apply_urls") or []) if not _is_generic_listing_url(u)]
+        target_url = next((u for u in apply_urls if u not in seen), None) or post["post_url"]
+        if target_url in seen or _is_generic_listing_url(target_url):
+            continue
+        seen.add(target_url)
+        post["target_url"] = target_url
+        social_posts.append(post)
+        if apply_urls and target_url == apply_urls[0]:
+            discovered_urls.append(target_url)
 
     selected = discovered_urls[:6]
     _emit(config, {
@@ -648,16 +668,9 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
     }
 
     analyzed: list[dict] = []
+    groq_120b_calls = 0
 
     for idx, job in enumerate(jobs):
-        if idx > 0:
-            _emit(config, {
-                "step": "analyze",
-                "status": "thinking",
-                "message": "Pausing 12s to respect Groq free-tier TPM rate limit...",
-            })
-            time.sleep(12)
-
         _emit(config, {
             "step": "analyze",
             "status": "thinking",
@@ -684,9 +697,10 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
         except Exception as exc:
             logger.warning("KB retrieval failed for %s: %s", job["url"], exc)
 
+        # Clamp inputs so total prompt stays safely under Groq's 8,000 TPM limit
         system_prompt = (
-            f"### CANDIDATE MASTER RESUME\n{resume_text}\n\n"
-            f"### CANDIDATE GLOBAL KNOWLEDGE BASE\n{kb_context}\n\n"
+            f"### CANDIDATE MASTER RESUME\n{resume_text[:4500]}\n\n"
+            f"### CANDIDATE GLOBAL KNOWLEDGE BASE\n{kb_context[:2000]}\n\n"
             "### TASK\n"
             "Return ONLY a JSON object with keys: company (string), title (string), compensation (string), "
             "match_score (int 0-100), missing_keywords (array of strings), summary (string, 2-3 sentences in second-person 'Your experience...'), "
@@ -698,13 +712,22 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
             "- If no explicit custom questions appear in the text, return extracted_questions: [] and draft_answers: []."
         )
 
+        if groq_120b_calls > 0:
+            _emit(config, {
+                "step": "analyze",
+                "status": "thinking",
+                "message": "Pausing 12s to respect Groq free-tier TPM rate limit...",
+            })
+            time.sleep(12)
+
         try:
+            groq_120b_calls += 1
             analysis: JobAnalysisResult = _invoke_json_model(
                 llm,
                 JobAnalysisResult,
                 [
                     SystemMessage(content=system_prompt),
-                    HumanMessage(content=f"URL: {job['url']}\n\nJob Description:\n{job['jd_markdown'][:7000]}"),
+                    HumanMessage(content=f"URL: {job['url']}\n\nJob Description:\n{job['jd_markdown'][:5000]}"),
                 ],
             )
         except Exception as exc:

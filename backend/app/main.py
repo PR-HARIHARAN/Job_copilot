@@ -104,6 +104,36 @@ class ChatRequest(BaseModel):
     custom_question: str | None = None
 
 
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache",
+    "X-Accel-Buffering": "no",
+    "Connection": "keep-alive",
+}
+
+
+def _sse_response(queue: asyncio.Queue[dict | None]) -> StreamingResponse:
+    """Wrap an asyncio.Queue in an SSE StreamingResponse with 12s keep-alive heartbeats."""
+    async def event_generator():
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=12.0)
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item)}\n\n"
+        except asyncio.CancelledError:
+            raise
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
+
+
 # --- Health ---
 @app.get("/health")
 def health_check():
@@ -246,14 +276,7 @@ async def stream_user_pipeline(
 
     loop.run_in_executor(None, run_sync)
 
-    async def event_generator():
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            yield f"data: {json.dumps(item)}\n\n"
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return _sse_response(queue)
 
 
 @app.post("/api/jobs/submit-manual/stream")
@@ -326,14 +349,7 @@ async def stream_manual_job_submission(
 
     loop.run_in_executor(None, run_sync)
 
-    async def event_generator():
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            yield f"data: {json.dumps(item)}\n\n"
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return _sse_response(queue)
 
 
 # --- Resume Upload & Text Extraction ---
@@ -861,14 +877,7 @@ async def stream_tailor_resume_for_job(
 
     loop.run_in_executor(None, run_sync)
 
-    async def event_generator():
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            yield f"data: {json.dumps(item)}\n\n"
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return _sse_response(queue)
 
 
 @app.patch("/api/jobs/{job_id}")
@@ -1307,14 +1316,7 @@ async def stream_github_project_import(
 
     loop.run_in_executor(None, run_sync)
 
-    async def event_generator():
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            yield f"data: {json.dumps(item)}\n\n"
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return _sse_response(queue)
 
 
 # --- Streaming LangGraph Job Chat ---
@@ -1335,11 +1337,17 @@ async def chat_with_job_copilot(
             ):
                 yield f"data: {json.dumps(event)}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'done': True})}\n\n"
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             logger.error("Chat streaming error: %s", exc)
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
 
 
 # --- Resume Upload & Text Extraction ---
