@@ -14,7 +14,7 @@
 
 ---
 
-## What Does This Project Really Do? (Plain-English Guide)
+## What Does This Project Really Do?
 
 Applying for jobs or internships usually means spending hours every day doing repetitive work:
 - Searching Greenhouse, Lever, Ashby, LinkedIn posts, and X.com for new openings.
