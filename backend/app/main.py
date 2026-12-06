@@ -4,8 +4,9 @@ import json
 import logging
 import re
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Response, UploadFile, status
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
@@ -104,6 +105,9 @@ class ChatRequest(BaseModel):
     custom_question: str | None = None
 
 
+_LANGGRAPH_EXECUTOR = ThreadPoolExecutor(max_workers=6)
+_CRON_EXECUTOR = ThreadPoolExecutor(max_workers=2)
+
 _SSE_HEADERS = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",
@@ -135,7 +139,7 @@ def _sse_response(queue: asyncio.Queue[dict | None]) -> StreamingResponse:
 
 
 # --- Health ---
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     return {"status": "ok"}
 
@@ -168,9 +172,25 @@ def _run_pipeline_for_profile(profile: dict, channels: list[str] | None = None) 
     }
 
 
-@app.post("/api/cron/daily-digest")
-def run_daily_digest_cron(authorization: str | None = Header(default=None)):
-    """Triggered daily by GitHub Actions with CRON_SECRET (always runs all channels)."""
+def _run_cron_batch(profiles: list[dict]) -> None:
+    """Execute daily pipeline for onboarded users with bounded concurrency (max 2)."""
+    def _run_one(profile: dict) -> None:
+        try:
+            _run_pipeline_for_profile(profile, channels=["tavily", "linkedin", "x"])
+        except Exception as exc:
+            logger.error("Pipeline failed for user %s: %s", profile.get("user_id"), exc)
+
+    futures = [_CRON_EXECUTOR.submit(_run_one, p) for p in profiles]
+    for fut in futures:
+        fut.result()
+
+
+@app.post("/api/cron/daily-digest", status_code=status.HTTP_202_ACCEPTED)
+def run_daily_digest_cron(
+    background_tasks: BackgroundTasks,
+    authorization: str | None = Header(default=None),
+):
+    """Triggered daily by GitHub Actions with CRON_SECRET; queues batch in background (202 Accepted)."""
     cfg = get_settings()
     expected = f"Bearer {cfg.CRON_SECRET}" if cfg.CRON_SECRET else ""
     if not cfg.CRON_SECRET or authorization != expected:
@@ -184,15 +204,10 @@ def run_daily_digest_cron(authorization: str | None = Header(default=None)):
         .execute()
     )
     profiles = profiles_resp.data or []
-    results = []
-    for profile in profiles:
-        try:
-            results.append(_run_pipeline_for_profile(profile, channels=["tavily", "linkedin", "x"]))
-        except Exception as exc:
-            logger.error("Pipeline failed for user %s: %s", profile.get("user_id"), exc)
-            results.append({"user_id": profile.get("user_id"), "error": str(exc)})
+    if profiles:
+        background_tasks.add_task(_run_cron_batch, profiles)
 
-    return {"processed": len(results), "results": results}
+    return {"status": "accepted", "queued": len(profiles)}
 
 
 @app.post("/api/jobs/run-pipeline")
@@ -274,7 +289,7 @@ async def stream_user_pipeline(
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    loop.run_in_executor(None, run_sync)
+    loop.run_in_executor(_LANGGRAPH_EXECUTOR, run_sync)
 
     return _sse_response(queue)
 
@@ -347,7 +362,7 @@ async def stream_manual_job_submission(
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    loop.run_in_executor(None, run_sync)
+    loop.run_in_executor(_LANGGRAPH_EXECUTOR, run_sync)
 
     return _sse_response(queue)
 
@@ -875,7 +890,7 @@ async def stream_tailor_resume_for_job(
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    loop.run_in_executor(None, run_sync)
+    loop.run_in_executor(_LANGGRAPH_EXECUTOR, run_sync)
 
     return _sse_response(queue)
 
@@ -1314,7 +1329,7 @@ async def stream_github_project_import(
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    loop.run_in_executor(None, run_sync)
+    loop.run_in_executor(_LANGGRAPH_EXECUTOR, run_sync)
 
     return _sse_response(queue)
 

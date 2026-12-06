@@ -1,4 +1,5 @@
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, TypedDict
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -114,56 +115,61 @@ def fetch_readmes(state: GitHubKBState, config: RunnableConfig) -> dict:
         "message": f"Fetching READMEs for {len(repos)} selected repository(ies)...",
     })
 
+    def _fetch_one(client: httpx.Client, repo: dict) -> dict | None:
+        full_name = (repo.get("full_name") or "").strip()
+        if not full_name:
+            return None
+
+        _emit(config, {
+            "step": "fetch_readme",
+            "status": "thinking",
+            "repo": full_name,
+            "message": f"Reading README & metadata for {full_name}...",
+        })
+
+        readme_text = ""
+        try:
+            r_resp = client.get(
+                f"https://api.github.com/repos/{full_name}/readme",
+                headers=raw_headers,
+            )
+            if r_resp.status_code == 200:
+                readme_text = r_resp.text.strip()
+        except Exception as exc:
+            logger.warning("Failed to fetch README for %s: %s", full_name, exc)
+
+        languages: list[str] = []
+        try:
+            l_resp = client.get(
+                f"https://api.github.com/repos/{full_name}/languages",
+                headers=headers,
+            )
+            if l_resp.status_code == 200 and isinstance(l_resp.json(), dict):
+                languages = list(l_resp.json().keys())[:6]
+        except Exception:
+            pass
+
+        _emit(config, {
+            "step": "fetch_readme",
+            "status": "done",
+            "repo": full_name,
+            "message": (
+                f"Loaded {full_name} ({len(readme_text):,} chars README"
+                f"{', ' + ', '.join(languages) if languages else ''})."
+            ),
+        })
+        return {
+            **repo,
+            "readme_text": readme_text[:8000],
+            "languages": languages,
+        }
+
     fetched: list[dict] = []
     with httpx.Client(timeout=15.0, follow_redirects=True) as client:
-        for repo in repos:
-            full_name = (repo.get("full_name") or "").strip()
-            if not full_name:
-                continue
-
-            _emit(config, {
-                "step": "fetch_readme",
-                "status": "thinking",
-                "repo": full_name,
-                "message": f"Reading README & metadata for {full_name}...",
-            })
-
-            readme_text = ""
-            try:
-                r_resp = client.get(
-                    f"https://api.github.com/repos/{full_name}/readme",
-                    headers=raw_headers,
-                )
-                if r_resp.status_code == 200:
-                    readme_text = r_resp.text.strip()
-            except Exception as exc:
-                logger.warning("Failed to fetch README for %s: %s", full_name, exc)
-
-            languages: list[str] = []
-            try:
-                l_resp = client.get(
-                    f"https://api.github.com/repos/{full_name}/languages",
-                    headers=headers,
-                )
-                if l_resp.status_code == 200 and isinstance(l_resp.json(), dict):
-                    languages = list(l_resp.json().keys())[:6]
-            except Exception:
-                pass
-
-            fetched.append({
-                **repo,
-                "readme_text": readme_text[:8000],
-                "languages": languages,
-            })
-            _emit(config, {
-                "step": "fetch_readme",
-                "status": "done",
-                "repo": full_name,
-                "message": (
-                    f"Loaded {full_name} ({len(readme_text):,} chars README"
-                    f"{', ' + ', '.join(languages) if languages else ''})."
-                ),
-            })
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for item in pool.map(lambda r: _fetch_one(client, r), repos):
+                if item:
+                    fetched.append(item)
 
     return {"fetched_projects": fetched}
 

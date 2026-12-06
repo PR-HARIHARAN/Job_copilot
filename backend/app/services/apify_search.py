@@ -1,6 +1,7 @@
 import logging
 import os
 import re
+from functools import lru_cache
 from langchain_apify import ApifyWrapper
 from langchain_core.documents import Document
 from app.config import get_settings
@@ -36,6 +37,7 @@ def extract_apply_urls(text: str) -> list[str]:
     return urls
 
 
+@lru_cache(maxsize=1)
 def _get_apify_wrapper() -> ApifyWrapper | None:
     settings = get_settings()
     if not settings.APIFY_API_TOKEN:
