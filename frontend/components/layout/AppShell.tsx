@@ -6,7 +6,7 @@ import { supabase } from "@/lib/supabase";
 import { Sidebar } from "./Sidebar";
 import { CommandBar } from "./CommandBar";
 
-const PUBLIC_PATHS = ["/login", "/landing"];
+const PUBLIC_PATHS = ["/login", "/landing", "/auth/callback", "/auth/reset-password"];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();

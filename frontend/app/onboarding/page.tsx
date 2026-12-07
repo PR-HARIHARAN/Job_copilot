@@ -26,7 +26,7 @@ export default function OnboardingPage() {
         .from("user_profiles")
         .select("onboarding_completed")
         .eq("user_id", data.user.id)
-        .single();
+        .maybeSingle();
       if (profile?.onboarding_completed) {
         router.replace("/");
       }
