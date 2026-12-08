@@ -2,6 +2,8 @@
 
 import Link from "next/link";
 import { ArrowRight, CheckCircle2, FileText, Radar, Sparkles } from "lucide-react";
+import { Glass } from "glisse";
+import { WaveBars } from "@/components/ui/wave-bars";
 
 const PLATFORM_LOGOS = [
   "Greenhouse",
@@ -16,9 +18,12 @@ const PLATFORM_LOGOS = [
 export function LandingView() {
   return (
     <div className="min-h-screen bg-originCanvas pb-20 text-originInk">
-      {/* Sticky Origin Nav */}
+      {/* Sticky Origin Liquid Glass Nav */}
       <header className="sticky top-3 z-30 mx-auto mb-6 max-w-[1200px] px-4 sm:px-6">
-        <div className="origin-nav flex items-center justify-between rounded-full px-5 py-2.5">
+        <Glass
+          style={{ borderRadius: 9999 }}
+          className="flex items-center justify-between px-5 py-2"
+        >
           <Link href="/landing" className="flex items-center gap-2.5 pl-1">
             <span className="flex h-7 w-7 items-center justify-center rounded-full bg-originDeep font-serif text-xs font-medium text-white">
               O
@@ -55,17 +60,34 @@ export function LandingView() {
           >
             Get Started <ArrowRight className="h-3.5 w-3.5" />
           </Link>
-        </div>
+        </Glass>
       </header>
 
       <div className="mx-auto max-w-[1200px] space-y-12 px-4 sm:px-6">
         {/* Marquee Hero: Cerulean Sky + Centered Serif Stack + Emerging Mockup */}
-        <section className="origin-sky-hero overflow-hidden px-5 pt-10 text-center text-white sm:px-12 sm:pt-16">
+        <section
+          data-glisse-backdrop=""
+          className="origin-sky-hero origin-enter overflow-hidden px-5 pt-10 text-center text-white sm:px-12 sm:pt-16"
+        >
           <div className="mx-auto max-w-3xl space-y-5 sm:space-y-6">
-            <span className="origin-btn-mono inline-flex items-center gap-2 rounded-full border border-white/30 bg-white/15 px-3.5 py-1.5 text-[11px] text-white backdrop-blur-md sm:px-4">
-              <Sparkles className="h-3.5 w-3.5" />
+            <Glass
+              variant="clear"
+              style={{ borderRadius: 9999 }}
+              className="origin-btn-mono inline-flex items-center gap-2.5 px-4 py-1.5 text-[11px] text-white"
+            >
+              <WaveBars
+                animation="think"
+                bars={5}
+                barWidth={3}
+                gap={2}
+                minHeight={5}
+                maxHeight={14}
+                size={22}
+                color="#ffffff"
+                label="AI Agents Active"
+              />
               Proactive Career Copilot · $0/mo Stack
-            </span>
+            </Glass>
 
             <h1 className="font-serif text-4xl font-light leading-[1.08] tracking-tight text-white sm:text-6xl md:text-7xl">
               Meet your proactive AI Career Copilot.

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Columns2, Download, ExternalLink, FileText, Loader2, X } from "lucide-react";
+import { Button, Glass } from "glisse";
 import { compileLatexToPdf } from "@/lib/api";
 
 export interface PdfViewerTarget {
@@ -131,8 +132,9 @@ export function PdfViewerModal({
       className="fixed inset-0 z-50 flex items-center justify-center bg-originInk/45 p-4 backdrop-blur-md"
       onClick={onClose}
     >
-      <div
-        className={`origin-card flex h-[92dvh] w-full flex-col overflow-hidden p-3 shadow-2xl sm:h-[88vh] sm:p-5 ${
+      <Glass
+        style={{ borderRadius: 24 }}
+        className={`flex h-[92dvh] w-full flex-col overflow-hidden p-3 shadow-2xl sm:h-[88vh] sm:p-5 ${
           isComparing ? "max-w-7xl" : "max-w-5xl"
         }`}
         onClick={(e) => e.stopPropagation()}
@@ -189,13 +191,13 @@ export function PdfViewerModal({
               </>
             )}
 
-            <button
-              type="button"
+            <Button
+              size="sm"
+              icon={<X />}
               onClick={onClose}
-              className="origin-pill origin-btn-mono inline-flex items-center gap-1 rounded-full border border-originSlate/25 bg-white px-4 py-1.5 text-originInk hover:border-originDeep"
             >
-              <X className="h-3.5 w-3.5" /> Close
-            </button>
+              Close
+            </Button>
           </div>
         </div>
 
@@ -270,7 +272,7 @@ export function PdfViewerModal({
             />
           </div>
         )}
-      </div>
+      </Glass>
     </div>
   );
 }

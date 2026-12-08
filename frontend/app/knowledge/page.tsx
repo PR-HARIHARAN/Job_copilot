@@ -26,6 +26,7 @@ import {
   type GitHubRepo,
 } from "@/lib/api";
 import { supabase, type KnowledgeBaseItem } from "@/lib/supabase";
+import { WaveBars } from "@/components/ui/wave-bars";
 
 const CATEGORIES: KnowledgeBaseItem["category"][] = [
   "project",
@@ -430,6 +431,24 @@ export default function KnowledgePage() {
 
         {ghEvents.length > 0 && (
           <div className="origin-surface space-y-1.5 p-3.5 font-mono text-xs">
+            {importingGh && (
+              <div className="flex items-center gap-2 pb-1 text-originDeep">
+                <WaveBars
+                  animation="process"
+                  bars={7}
+                  barWidth={3}
+                  gap={2}
+                  minHeight={5}
+                  maxHeight={16}
+                  size={24}
+                  color="#045991"
+                  label="Importing GitHub Repositories"
+                />
+                <span className="text-[11px] font-medium">
+                  GitHub KB Agent running...
+                </span>
+              </div>
+            )}
             {ghEvents.map((evt, idx) => (
               <div key={idx} className="flex items-start gap-2">
                 {evt.status === "error" ? (

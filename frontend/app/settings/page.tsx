@@ -2,8 +2,21 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Play, Save, Sparkles, CheckCircle2, XCircle, Loader2, ShieldCheck, Plus, X, MapPin, Briefcase } from "lucide-react";
+import { Switch } from "glisse";
+import { WaveBars, type WaveBarsAnimation } from "@/components/ui/wave-bars";
 import { supabase, type DigestLog } from "@/lib/supabase";
 import { streamPipelineRun, type PipelineEvent } from "@/lib/api";
+
+function mapPipelineStepToWave(events: PipelineEvent[]): WaveBarsAnimation {
+  const step = events[events.length - 1]?.step;
+  if (step === "plan") return "plan";
+  if (step === "discover") return "search";
+  if (step === "extract") return "read";
+  if (step === "filter") return "reason";
+  if (step === "analyze") return "write";
+  if (step === "email") return "ping";
+  return "process";
+}
 
 export default function SettingsPage() {
   const [roles, setRoles] = useState<string[]>([]);
@@ -162,7 +175,7 @@ export default function SettingsPage() {
         <div className="text-xs font-medium text-originInk">
           Manual Scrape Channels <span className="text-originSlate">(Daily Cron always runs all 3)</span>
         </div>
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-4">
           {[
             { id: "tavily", label: "ATS & Portals (Tavily)" },
             { id: "linkedin", label: "LinkedIn Posts (Apify)" },
@@ -170,22 +183,25 @@ export default function SettingsPage() {
           ].map((ch) => {
             const active = channels.includes(ch.id);
             return (
-              <button
+              <label
                 key={ch.id}
-                type="button"
-                onClick={() =>
-                  setChannels((prev) =>
-                    active ? prev.filter((c) => c !== ch.id) : [...prev, ch.id]
-                  )
-                }
-                className={`origin-pill rounded-full px-4 py-1.5 text-xs font-medium ${
-                  active
-                    ? "bg-originDeep text-white font-semibold"
-                    : "border border-originSlate/25 bg-originCanvas text-originSubtle hover:text-originInk"
-                }`}
+                className="flex cursor-pointer items-center gap-2.5 rounded-full border border-originMist bg-originCanvas px-3.5 py-1.5 text-xs font-medium text-originInk"
               >
-                {active ? `✓ ${ch.label}` : ch.label}
-              </button>
+                <Switch
+                  aria-label={ch.label}
+                  checked={active}
+                  onCheckedChange={(checked) =>
+                    setChannels((prev) =>
+                      checked
+                        ? prev.includes(ch.id)
+                          ? prev
+                          : [...prev, ch.id]
+                        : prev.filter((c) => c !== ch.id)
+                    )
+                  }
+                />
+                <span>{ch.label}</span>
+              </label>
             );
           })}
         </div>
@@ -194,9 +210,19 @@ export default function SettingsPage() {
       {(running || streamEvents.length > 0) && (
         <div className="origin-card space-y-3 p-6">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2.5">
               {running ? (
-                <Loader2 className="h-4 w-4 animate-spin text-originCerulean" />
+                <WaveBars
+                  animation={mapPipelineStepToWave(streamEvents)}
+                  bars={7}
+                  barWidth={3}
+                  gap={2}
+                  minHeight={5}
+                  maxHeight={16}
+                  size={24}
+                  color="#045991"
+                  label="Pipeline Running"
+                />
               ) : (
                 <Sparkles className="h-4 w-4 text-originSuccess" />
               )}

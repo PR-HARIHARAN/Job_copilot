@@ -13,6 +13,7 @@ import {
   User,
   RotateCcw,
 } from "lucide-react";
+import { SegmentedControl } from "glisse";
 import { supabase } from "@/lib/supabase";
 
 type AuthMode = "signin" | "signup" | "magic" | "forgot";
@@ -193,41 +194,18 @@ export default function LoginPage() {
           </div>
         </div>
 
-        {/* Mode Tabs */}
-        <div className="mb-5 grid grid-cols-3 gap-1 rounded-full border border-originMist bg-originCanvas p-1">
-          <button
-            type="button"
-            onClick={() => switchMode("signin")}
-            className={`rounded-full py-2 text-xs font-medium transition ${
-              mode === "signin" || mode === "forgot"
-                ? "bg-originDeep text-white shadow-sm"
-                : "text-originSubtle hover:text-originInk"
-            }`}
-          >
-            Sign In
-          </button>
-          <button
-            type="button"
-            onClick={() => switchMode("signup")}
-            className={`rounded-full py-2 text-xs font-medium transition ${
-              mode === "signup"
-                ? "bg-originDeep text-white shadow-sm"
-                : "text-originSubtle hover:text-originInk"
-            }`}
-          >
-            Register
-          </button>
-          <button
-            type="button"
-            onClick={() => switchMode("magic")}
-            className={`rounded-full py-2 text-xs font-medium transition ${
-              mode === "magic"
-                ? "bg-originDeep text-white shadow-sm"
-                : "text-originSubtle hover:text-originInk"
-            }`}
-          >
-            Magic Link
-          </button>
+        {/* Mode Tabs (Glisse Spring SegmentedControl) */}
+        <div className="mb-5 flex justify-center">
+          <SegmentedControl
+            aria-label="Authentication mode"
+            value={mode === "forgot" ? "signin" : mode}
+            onValueChange={(val) => switchMode(val as AuthMode)}
+            items={[
+              { value: "signin", label: "Sign In" },
+              { value: "signup", label: "Register" },
+              { value: "magic", label: "Magic Link" },
+            ]}
+          />
         </div>
 
         {sentMessage ? (

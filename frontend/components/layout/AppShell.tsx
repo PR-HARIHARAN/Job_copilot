@@ -60,14 +60,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }
 
   if (isBarePage) {
-    return <main className="min-h-screen bg-originCanvas">{children}</main>;
+    return (
+      <div className="relative min-h-screen">
+        <div data-glisse-backdrop="" aria-hidden="true" className="origin-ambient-backdrop" />
+        <main className="relative z-10 min-h-screen">{children}</main>
+      </div>
+    );
   }
 
   return (
-    <div className="min-h-screen bg-originCanvas pb-14">
-      <Sidebar onOpenCommand={() => setCommandOpen(true)} />
-      <CommandBar open={commandOpen} setOpen={setCommandOpen} />
-      <main className="mx-auto max-w-[1200px] px-4 sm:px-6">{children}</main>
+    <div className="relative min-h-screen pb-24 lg:pb-14">
+      <div data-glisse-backdrop="" aria-hidden="true" className="origin-ambient-backdrop" />
+      <div className="relative z-10">
+        <Sidebar onOpenCommand={() => setCommandOpen(true)} />
+        <CommandBar open={commandOpen} setOpen={setCommandOpen} />
+        <main className="origin-enter mx-auto max-w-[1200px] px-4 sm:px-6">
+          {children}
+        </main>
+      </div>
     </div>
   );
 }

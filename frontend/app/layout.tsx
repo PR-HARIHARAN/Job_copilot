@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Cormorant_Garamond, Plus_Jakarta_Sans, Roboto_Mono } from "next/font/google";
+import "glisse/styles.css";
 import "./globals.css";
 import { AppShell } from "@/components/layout/AppShell";
 
@@ -35,6 +36,7 @@ export default function RootLayout({
   return (
     <html
       lang="en"
+      data-theme="light"
       className={`${cormorant.variable} ${jakarta.variable} ${robotoMono.variable}`}
     >
       <body className="min-h-screen bg-originCanvas text-originInk font-sans antialiased">

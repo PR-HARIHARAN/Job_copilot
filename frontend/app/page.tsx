@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowRight, ArrowUpRight, Briefcase, CheckCircle2, Radar, Sparkles, Play } from "lucide-react";
+import { Button, Glass } from "glisse";
 import { supabase, type JobMatch } from "@/lib/supabase";
 import { LandingView } from "@/components/LandingView";
 
@@ -69,7 +70,10 @@ export default function DashboardPage() {
   return (
     <div className="space-y-8">
       {/* Cerulean Sky Hero + KPI Grid */}
-      <section className="origin-sky-hero grid items-center gap-6 p-5 text-white sm:gap-8 sm:p-7 lg:grid-cols-12 lg:p-10">
+      <section
+        data-glisse-backdrop=""
+        className="origin-sky-hero grid items-center gap-6 p-5 text-white sm:gap-8 sm:p-7 lg:grid-cols-12 lg:p-10"
+      >
         <div className="space-y-4 sm:space-y-5 lg:col-span-7">
           <span className="origin-btn-mono inline-flex items-center gap-1.5 rounded-full border border-white/30 bg-white/15 px-3.5 py-1 text-white backdrop-blur-md">
             <Sparkles className="h-3.5 w-3.5" /> Daily Opportunity Studio
@@ -96,40 +100,40 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        {/* Right: 2x2 Frosted Editorial KPI Grid */}
+        {/* Right: 2x2 Glisse Liquid Glass KPI Grid */}
         <div className="grid grid-cols-2 gap-3.5 lg:col-span-5">
-          <div className="rounded-2xl border border-white/30 bg-white/95 p-4 text-originInk shadow-sm">
-            <div className="origin-btn-mono flex items-center gap-1.5 text-originSlate">
-              <Radar className="h-3.5 w-3.5 text-originCerulean" /> Scraped Today
+          <Glass variant="clear" style={{ borderRadius: 18 }} className="p-4 text-white">
+            <div className="origin-btn-mono flex items-center gap-1.5 text-white/80">
+              <Radar className="h-3.5 w-3.5" /> Scraped Today
             </div>
-            <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-originInk">
+            <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-white">
               {scrapedToday}
             </div>
-          </div>
-          <div className="rounded-2xl border border-white/30 bg-white/95 p-4 text-originInk shadow-sm">
-            <div className="origin-btn-mono flex items-center gap-1.5 text-originSlate">
-              <Briefcase className="h-3.5 w-3.5 text-originWarn" /> Applied
+          </Glass>
+          <Glass variant="clear" style={{ borderRadius: 18 }} className="p-4 text-white">
+            <div className="origin-btn-mono flex items-center gap-1.5 text-white/80">
+              <Briefcase className="h-3.5 w-3.5" /> Applied
             </div>
-            <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-originInk">
+            <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-white">
               {totalApplied}
             </div>
-          </div>
-          <div className="rounded-2xl border border-white/30 bg-white/95 p-4 text-originInk shadow-sm">
-            <div className="origin-btn-mono flex items-center gap-1.5 text-originSlate">
-              <CheckCircle2 className="h-3.5 w-3.5 text-originSuccess" /> Shortlisted
+          </Glass>
+          <Glass variant="clear" style={{ borderRadius: 18 }} className="p-4 text-white">
+            <div className="origin-btn-mono flex items-center gap-1.5 text-white/80">
+              <CheckCircle2 className="h-3.5 w-3.5" /> Shortlisted
             </div>
-            <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-originInk">
+            <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-white">
               {shortlisted}
             </div>
-          </div>
-          <div className="rounded-2xl border border-white/40 bg-originDeep/90 p-4 text-white shadow-sm">
-            <div className="origin-btn-mono flex items-center gap-1.5 text-originMist">
+          </Glass>
+          <Glass variant="clear" style={{ borderRadius: 18 }} className="p-4 text-white">
+            <div className="origin-btn-mono flex items-center gap-1.5 text-white/80">
               <Sparkles className="h-3.5 w-3.5" /> Avg Match
             </div>
             <div className="tabular-nums mt-1.5 font-serif text-4xl font-normal text-white">
               {avgScore}%
             </div>
-          </div>
+          </Glass>
         </div>
       </section>
 
@@ -230,11 +234,10 @@ export default function DashboardPage() {
                   <span className="text-xs font-medium text-originSlate">
                     {job.compensation || "Not listed"}
                   </span>
-                  <Link
-                    href={`/jobs/${job.id}`}
-                    className="origin-pill origin-btn-mono inline-flex items-center gap-1 rounded-full bg-originDeep px-4 py-1.5 text-white hover:bg-originCerulean"
-                  >
-                    Open Copilot <ArrowUpRight className="h-3.5 w-3.5" />
+                  <Link href={`/jobs/${job.id}`}>
+                    <Button size="sm" variant="filled" icon={<ArrowUpRight />}>
+                      Open Copilot
+                    </Button>
                   </Link>
                 </div>
               </div>

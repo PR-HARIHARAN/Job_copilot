@@ -27,6 +27,7 @@ import {
 } from "@/lib/api";
 import { LatexPreview } from "@/components/LatexPreview";
 import { PdfViewerModal, type PdfViewerTarget } from "@/components/PdfViewerModal";
+import { Button, SegmentedControl } from "glisse";
 
 const STARTER_LATEX = `\\documentclass[a4paper,10pt]{article}
 \\usepackage[T1]{fontenc}
@@ -343,31 +344,18 @@ export default function ResumePage() {
           </p>
         </div>
 
-        <div className="flex max-w-full overflow-x-auto rounded-full border border-originMist bg-white p-1 shadow-sm">
-          <button
-            onClick={() => setActiveTab("pdf")}
-            className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-medium transition sm:px-4 ${
-              activeTab === "pdf" ? "bg-originDeep text-white" : "text-originSubtle hover:text-originInk"
-            }`}
-          >
-            1. Upload &amp; View PDF
-          </button>
-          <button
-            onClick={() => setActiveTab("text")}
-            className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-medium transition sm:px-4 ${
-              activeTab === "text" ? "bg-originDeep text-white" : "text-originSubtle hover:text-originInk"
-            }`}
-          >
-            2. Paste Text
-          </button>
-          <button
-            onClick={() => setActiveTab("latex")}
-            className={`flex shrink-0 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition sm:px-4 ${
-              activeTab === "latex" ? "bg-originCerulean text-white" : "text-originSubtle hover:text-originInk"
-            }`}
-          >
-            <Code2 className="h-3.5 w-3.5" /> 3. Overleaf LaTeX Studio
-          </button>
+        <div className="shrink-0">
+          <SegmentedControl
+            size="lg"
+            aria-label="Resume Studio mode"
+            value={activeTab}
+            onValueChange={(val) => setActiveTab(val as "pdf" | "text" | "latex")}
+            items={[
+              { value: "pdf", label: "Upload PDF" },
+              { value: "text", label: "Paste Text" },
+              { value: "latex", label: "LaTeX Studio" },
+            ]}
+          />
         </div>
       </div>
 
@@ -428,19 +416,22 @@ export default function ResumePage() {
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-2">
                   {!r.is_active && (
-                    <button
+                    <Button
+                      size="sm"
+                      variant="filled"
+                      icon={<Check />}
                       onClick={() => handleActivate(r.id)}
                       disabled={busy}
-                      className="inline-flex items-center gap-1 rounded-full bg-originDeep px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-originCerulean"
                     >
-                      <Check className="h-3 w-3" /> Use for Agent
-                    </button>
+                      Use for Agent
+                    </Button>
                   )}
                   {(r.pdf_url || r.latex_content) && (
-                    <button
-                      type="button"
+                    <Button
+                      size="sm"
+                      icon={<Eye />}
                       onClick={() =>
                         setPopupTarget({
                           id: r.id,
@@ -449,28 +440,24 @@ export default function ResumePage() {
                           latexContent: r.latex_content,
                         })
                       }
-                      className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1.5 text-[11px] font-medium text-originDeep hover:bg-originDeep hover:text-white"
                     >
-                      <Eye className="h-3 w-3" /> View PDF
-                    </button>
+                      View PDF
+                    </Button>
                   )}
                   {r.pdf_url && (
-                    <a
-                      href={r.pdf_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 rounded-full border border-originSlate/25 bg-white px-3 py-1.5 text-[11px] font-medium text-originSubtle hover:text-originInk"
-                    >
-                      <Download className="h-3 w-3" />
+                    <a href={r.pdf_url} target="_blank" rel="noreferrer" aria-label="Download PDF">
+                      <Button size="sm" icon={<Download />} aria-label="Download PDF" />
                     </a>
                   )}
-                  <button
-                    onClick={() => handleDelete(r.id)}
-                    className="ml-auto rounded-full p-1.5 text-originSlate hover:bg-red-50 hover:text-originDanger"
-                    title="Delete resume version"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="ml-auto">
+                    <Button
+                      size="sm"
+                      destructive
+                      icon={<Trash2 />}
+                      onClick={() => handleDelete(r.id)}
+                      aria-label="Delete resume version"
+                    />
+                  </div>
                 </div>
               </div>
             ))}
@@ -686,26 +673,16 @@ export default function ResumePage() {
             {/* Right: Compiled PDF Viewer OR Instant Preview */}
             <div className="origin-card flex flex-col p-5 lg:col-span-6">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex rounded-full border border-originMist bg-originCanvas p-1">
-                  <button
-                    type="button"
-                    onClick={() => setPreviewMode("pdf")}
-                    className={`rounded-full px-3 py-1 text-[11px] font-medium ${
-                      previewMode === "pdf" ? "bg-originDeep text-white" : "text-originSubtle"
-                    }`}
-                  >
-                    Compiled PDF Viewer
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewMode("instant")}
-                    className={`rounded-full px-3 py-1 text-[11px] font-medium ${
-                      previewMode === "instant" ? "bg-originDeep text-white" : "text-originSubtle"
-                    }`}
-                  >
-                    Instant HTML Preview
-                  </button>
-                </div>
+                <SegmentedControl
+                  size="sm"
+                  aria-label="Preview mode"
+                  value={previewMode}
+                  onValueChange={(val) => setPreviewMode(val as "pdf" | "instant")}
+                  items={[
+                    { value: "pdf", label: "Compiled PDF" },
+                    { value: "instant", label: "HTML Preview" },
+                  ]}
+                />
 
                 {activeViewerPdf && (
                   <a

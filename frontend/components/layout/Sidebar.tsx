@@ -2,16 +2,26 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { LogOut, Search, Command } from "lucide-react";
+import {
+  LogOut,
+  Search,
+  LayoutDashboard,
+  Radar,
+  Kanban,
+  BookOpen,
+  FileText,
+  Settings,
+} from "lucide-react";
+import { Glass, TabBar, Toolbar } from "glisse";
 import { supabase } from "@/lib/supabase";
 
 const NAV_ITEMS = [
-  { href: "/", label: "Overview" },
-  { href: "/scraped", label: "Discover" },
-  { href: "/applications", label: "Tracker" },
-  { href: "/knowledge", label: "Knowledge" },
-  { href: "/resume", label: "Resume Studio" },
-  { href: "/settings", label: "Settings" },
+  { href: "/", label: "Overview", mobileLabel: "Home", icon: <LayoutDashboard className="h-4 w-4" /> },
+  { href: "/scraped", label: "Discover", mobileLabel: "Discover", icon: <Radar className="h-4 w-4" /> },
+  { href: "/applications", label: "Tracker", mobileLabel: "Tracker", icon: <Kanban className="h-4 w-4" /> },
+  { href: "/knowledge", label: "Knowledge", mobileLabel: "KB", icon: <BookOpen className="h-4 w-4" /> },
+  { href: "/resume", label: "Resume", mobileLabel: "Resume", icon: <FileText className="h-4 w-4" /> },
+  { href: "/settings", label: "Settings", mobileLabel: "Settings", icon: <Settings className="h-4 w-4" /> },
 ];
 
 export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
@@ -23,85 +33,83 @@ export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
     router.push("/login");
   }
 
+  const activeHref =
+    NAV_ITEMS.find((item) =>
+      item.href === "/" ? pathname === "/" : pathname.startsWith(item.href)
+    )?.href || "/";
+
+  const toolbarActions = [
+    ...(onOpenCommand
+      ? [
+          {
+            label: "Search ⌘K",
+            icon: <Search />,
+            onSelect: onOpenCommand,
+          },
+        ]
+      : []),
+    {
+      label: "Sign Out",
+      icon: <LogOut />,
+      onSelect: handleSignOut,
+    },
+  ];
+
   return (
-    <header className="sticky top-3 z-30 mx-auto mb-6 max-w-[1200px] px-4 sm:px-6">
-      <div className="origin-nav flex flex-wrap items-center justify-between gap-3 rounded-full px-5 py-2.5">
-        <Link href="/" className="flex items-center gap-2.5 pl-1">
-          <span className="flex h-7 w-7 items-center justify-center rounded-full bg-originDeep text-xs font-serif font-medium text-white">
-            O
-          </span>
-          <span className="font-serif text-xl font-normal tracking-tight text-originInk">
-            Job Copilot
-          </span>
-        </Link>
-
-        <nav className="hidden items-center gap-1 lg:flex">
-          {NAV_ITEMS.map((item) => {
-            const active =
-              item.href === "/"
-                ? pathname === "/"
-                : pathname.startsWith(item.href);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                className={`origin-pill rounded-full px-3.5 py-1.5 text-[13px] font-medium ${
-                  active
-                    ? "bg-originDeep text-white shadow-sm"
-                    : "text-originSubtle hover:bg-originMist/35 hover:text-originInk"
-                }`}
-              >
-                {item.label}
-              </Link>
-            );
-          })}
-        </nav>
-
-        <div className="flex items-center gap-2">
-          {onOpenCommand && (
-            <button
-              onClick={onOpenCommand}
-              className="origin-pill flex items-center gap-2 rounded-full border border-originSlate/25 bg-white px-3.5 py-1.5 text-xs font-medium text-originSubtle hover:border-originCerulean hover:text-originDeep"
+    <>
+      <header className="no-print sticky top-3 z-30 mx-auto mb-6 max-w-[1200px] px-4 sm:px-6">
+        <div className="flex items-center justify-between gap-3">
+          {/* Brand Pill (non-interactive Glass) */}
+          <Link href="/" className="shrink-0">
+            <Glass
+              interactive
+              style={{ borderRadius: 9999 }}
+              className="flex items-center gap-2.5 px-4 py-2"
             >
-              <Search className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Search</span>
-              <kbd className="inline-flex items-center gap-0.5 rounded-full bg-originMist/40 px-1.5 py-0.5 font-mono text-[10px] font-medium text-originDeep">
-                <Command className="h-2.5 w-2.5" />K
-              </kbd>
-            </button>
-          )}
-          <button
-            onClick={handleSignOut}
-            className="origin-pill origin-btn-mono flex items-center gap-1.5 rounded-full border border-originSlate/25 bg-transparent px-3.5 py-1.5 text-originSubtle hover:border-originDeep hover:text-originDeep"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Sign Out</span>
-          </button>
+              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-originDeep font-serif text-xs font-medium text-white">
+                O
+              </span>
+              <span className="font-serif text-lg font-normal tracking-tight text-originInk">
+                Job Copilot
+              </span>
+            </Glass>
+          </Link>
+
+          {/* Desktop Liquid Glass TabBar (springing & hovering lens) */}
+          <div className="hidden lg:block">
+            <TabBar
+              link={Link}
+              value={activeHref}
+              onValueChange={(val) => router.push(val)}
+              items={NAV_ITEMS.map((item) => ({
+                value: item.href,
+                label: item.label,
+                href: item.href,
+              }))}
+            />
+          </div>
+
+          {/* Right Liquid Glass Toolbar */}
+          <div className="shrink-0">
+            <Toolbar aria-label="Workspace actions" items={[toolbarActions]} />
+          </div>
         </div>
-      </div>
+      </header>
 
-      {/* Mobile nav */}
-      <nav className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-1 lg:hidden">
-        {NAV_ITEMS.map((item) => {
-          const active =
-            item.href === "/"
-              ? pathname === "/"
-              : pathname.startsWith(item.href);
-          return (
-            <Link
-              key={item.href}
-              href={item.href}
-              className={`shrink-0 rounded-full px-3.5 py-1.5 text-xs font-medium ${
-                active
-                  ? "bg-originDeep text-white"
-                  : "border border-originSlate/25 bg-white text-originSubtle"
-              }`}
-            >
-              {item.label}
-            </Link>
-          );
-        })}
-      </nav>
-    </header>
+      {/* Mobile Liquid Glass Spring TabBar */}
+      <div className="no-print fixed inset-x-3 bottom-3 z-40 flex justify-center lg:hidden">
+        <TabBar
+          link={Link}
+          value={activeHref}
+          onValueChange={(val) => router.push(val)}
+          items={NAV_ITEMS.map((item) => ({
+            value: item.href,
+            label: item.mobileLabel,
+            icon: item.icon,
+            href: item.href,
+          }))}
+        />
+      </div>
+    </>
   );
 }

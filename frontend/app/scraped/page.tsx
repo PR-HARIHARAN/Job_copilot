@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import { supabase, type JobMatch } from "@/lib/supabase";
 import { apiFetch, streamManualJobSubmission, type PipelineEvent } from "@/lib/api";
+import { WaveBars } from "@/components/ui/wave-bars";
+import { Button } from "glisse";
 
 export default function ScrapedPage() {
   const [jobs, setJobs] = useState<JobMatch[]>([]);
@@ -221,6 +223,24 @@ export default function ScrapedPage() {
 
           {manualEvents.length > 0 && (
             <div className="origin-surface space-y-2 p-4 font-mono text-xs">
+              {submittingManual && (
+                <div className="flex items-center gap-2 pb-1 text-originDeep">
+                  <WaveBars
+                    animation="search"
+                    bars={7}
+                    barWidth={3}
+                    gap={2}
+                    minHeight={5}
+                    maxHeight={16}
+                    size={24}
+                    color="#045991"
+                    label="Extracting & Matching Opportunity"
+                  />
+                  <span className="text-[11px] font-medium">
+                    Extracting &amp; verifying link...
+                  </span>
+                </div>
+              )}
               {manualEvents.map((evt, idx) => (
                 <div key={idx} className="flex items-start gap-2">
                   {evt.status === "error" || evt.status === "warning" || evt.status === "reject" ? (
@@ -341,44 +361,37 @@ export default function ScrapedPage() {
             </div>
 
             <div className="flex shrink-0 flex-wrap items-center gap-2">
-              <a
-                href={job.url}
-                target="_blank"
-                rel="noreferrer"
-                className="origin-pill rounded-full border border-originSlate/25 p-2.5 text-originSubtle hover:border-originDeep hover:text-originDeep"
-                title="Open original posting"
-              >
-                <ExternalLink className="h-4 w-4" />
+              <a href={job.url} target="_blank" rel="noreferrer" aria-label="Open original posting">
+                <Button size="sm" icon={<ExternalLink />} aria-label="Open original posting" />
               </a>
-              <button
+              <Button
+                size="sm"
+                icon={<Check />}
                 onClick={() => updateJobStatus(job.id, "applied")}
                 disabled={job.status === "applied"}
-                className="origin-pill flex items-center gap-1.5 rounded-full border border-originSlate/25 px-4 py-2 text-xs font-medium text-originInk hover:border-originSuccess hover:bg-teal-50 disabled:opacity-45"
               >
-                <Check className="h-3.5 w-3.5 text-originSuccess" />
                 {job.status === "applied" ? "Applied" : "Mark Applied"}
-              </button>
-              <button
+              </Button>
+              <Button
+                size="sm"
+                tint="#b45309"
+                icon={<XCircle />}
                 onClick={() => updateJobStatus(job.id, "rejected")}
                 disabled={job.status === "rejected"}
-                className="origin-pill flex items-center gap-1.5 rounded-full border border-originSlate/25 px-3.5 py-2 text-xs font-medium text-originSubtle hover:border-originWarn hover:text-originWarn disabled:opacity-45"
-                title="Reject company/role"
               >
-                <XCircle className="h-3.5 w-3.5 text-originWarn" />
                 Reject
-              </button>
-              <button
+              </Button>
+              <Button
+                size="sm"
+                destructive
+                icon={<Trash2 />}
                 onClick={() => deleteJob(job.id)}
-                className="origin-pill rounded-full border border-originSlate/25 p-2.5 text-originSlate hover:border-originDanger hover:text-originDanger"
-                title="Delete permanently"
-              >
-                <Trash2 className="h-4 w-4" />
-              </button>
-              <Link
-                href={`/jobs/${job.id}`}
-                className="origin-pill origin-btn-mono flex items-center gap-1 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean"
-              >
-                Open Copilot <ArrowUpRight className="h-3.5 w-3.5" />
+                aria-label="Delete permanently"
+              />
+              <Link href={`/jobs/${job.id}`}>
+                <Button size="sm" variant="filled" icon={<ArrowUpRight />}>
+                  Open Copilot
+                </Button>
               </Link>
             </div>
           </div>

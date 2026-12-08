@@ -34,8 +34,29 @@ import type {
 } from "@/lib/supabase";
 import { PdfViewerModal, type PdfViewerTarget } from "@/components/PdfViewerModal";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
+import { SegmentedControl } from "glisse";
+import { WaveBars, type WaveBarsAnimation } from "@/components/ui/wave-bars";
 
 type UiChatMessage = ChatMessage & { tools?: ChatToolEvent[] };
+
+function mapChatToolToWave(tools?: ChatToolEvent[]): WaveBarsAnimation {
+  const running = tools?.find((t) => t.status === "running")?.tool;
+  if (running === "search_knowledge_base") return "search";
+  if (running === "summarize_context") return "reason";
+  if (running === "groq_generate") return "write";
+  if (running?.startsWith("load_")) return "read";
+  return "think";
+}
+
+function mapTailorStepToWave(events: TailorEvent[]): WaveBarsAnimation {
+  const step = events[events.length - 1]?.step;
+  if (step === "retrieve") return "read";
+  if (step === "edit") return "edit";
+  if (step === "verify_groundedness") return "reason";
+  if (step === "compile_a4") return "process";
+  if (step === "store") return "upload";
+  return "think";
+}
 
 export default function JobCopilotPage() {
   const { id } = useParams<{ id: string }>();
@@ -235,31 +256,18 @@ export default function JobCopilotPage() {
 
   return (
     <div className="space-y-4">
-      {/* Mobile View Switcher */}
-      <div className="grid grid-cols-2 gap-1.5 rounded-full border border-originMist bg-white p-1 shadow-sm lg:hidden">
-        <button
-          type="button"
-          onClick={() => setMobilePane("workspace")}
-          className={`rounded-full py-2 text-xs font-medium transition ${
-            mobilePane === "workspace"
-              ? "bg-originDeep text-white"
-              : "text-originSubtle"
-          }`}
-        >
-          Job &amp; A4 Builder
-        </button>
-        <button
-          type="button"
-          onClick={() => setMobilePane("chat")}
-          className={`flex items-center justify-center gap-1.5 rounded-full py-2 text-xs font-medium transition ${
-            mobilePane === "chat"
-              ? "bg-originDeep text-white"
-              : "text-originSubtle"
-          }`}
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          Copilot Chat
-        </button>
+      {/* Mobile View Switcher (Glisse Spring SegmentedControl) */}
+      <div className="flex justify-center lg:hidden">
+        <SegmentedControl
+          size="md"
+          aria-label="Workspace view"
+          value={mobilePane}
+          onValueChange={(val) => setMobilePane(val as "workspace" | "chat")}
+          items={[
+            { value: "workspace", label: "Workspace" },
+            { value: "chat", label: "Copilot Chat" },
+          ]}
+        />
       </div>
 
       <div className="grid gap-6 lg:grid-cols-12">
@@ -427,7 +435,25 @@ export default function JobCopilotPage() {
           ) : null}
 
           {tailorEvents.length > 0 && (
-            <div className="origin-surface space-y-1.5 p-3.5 font-mono text-xs">
+            <div className="origin-surface space-y-2 p-3.5 font-mono text-xs">
+              {tailoring && (
+                <div className="flex items-center gap-2 pb-1 text-originDeep">
+                  <WaveBars
+                    animation={mapTailorStepToWave(tailorEvents)}
+                    bars={7}
+                    barWidth={3}
+                    gap={2}
+                    minHeight={5}
+                    maxHeight={16}
+                    size={24}
+                    color="#045991"
+                    label="Tailoring A4 Resume"
+                  />
+                  <span className="text-[11px] font-medium">
+                    Agent running ({tailorEvents[tailorEvents.length - 1]?.step})...
+                  </span>
+                </div>
+              )}
               {tailorEvents.map((evt, idx) => (
                 <div key={idx} className="flex items-start gap-2">
                   {evt.status === "error" || evt.status === "warning" ? (
@@ -561,12 +587,26 @@ export default function JobCopilotPage() {
         }`}
       >
         <div
-          className="flex items-center gap-2 px-4 py-3.5 text-white sm:px-6 sm:py-4"
+          className="flex items-center gap-2.5 px-4 py-3.5 text-white sm:px-6 sm:py-4"
           style={{
             background: "linear-gradient(90deg, #045991 0%, #0c649c 100%)",
           }}
         >
-          <Sparkles className="h-4 w-4 text-originMist" />
+          {streaming ? (
+            <WaveBars
+              animation={mapChatToolToWave(messages[messages.length - 1]?.tools)}
+              bars={5}
+              barWidth={3}
+              gap={2}
+              minHeight={5}
+              maxHeight={15}
+              size={22}
+              color="#ffffff"
+              label="Copilot Thinking"
+            />
+          ) : (
+            <Sparkles className="h-4 w-4 text-originMist" />
+          )}
           <span className="font-serif text-lg font-normal">LangGraph Job Copilot</span>
           <span className="origin-btn-mono ml-auto rounded-full border border-white/25 bg-white/15 px-3 py-0.5 text-[10px] text-white sm:text-xs">
             RAG · Global KB
@@ -625,9 +665,19 @@ export default function JobCopilotPage() {
                     inverted={msg.role === "user"}
                   />
                 ) : streaming ? (
-                  <span className="inline-flex items-center gap-1.5 text-xs text-originSlate">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-originCerulean" />
-                    Thinking...
+                  <span className="inline-flex items-center gap-2 text-xs text-originSlate">
+                    <WaveBars
+                      animation={mapChatToolToWave(msg.tools)}
+                      bars={7}
+                      barWidth={3}
+                      gap={2}
+                      minHeight={5}
+                      maxHeight={15}
+                      size={24}
+                      color="#045991"
+                      label="Thinking"
+                    />
+                    <span>Thinking...</span>
                   </span>
                 ) : null}
               </div>
