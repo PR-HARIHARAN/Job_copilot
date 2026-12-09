@@ -401,3 +401,56 @@ export async function streamGitHubImport(
   }
   await _readSseEvents<GitHubImportEvent>(res, onEvent);
 }
+
+export interface KeyFieldStatus {
+  configured: boolean;
+  server_fallback: boolean;
+  masked: string;
+}
+
+export interface UserKeysStatus {
+  permanent_digest_hour_utc: number;
+  email_provider: "smtp" | "resend";
+  smtp_email: string;
+  from_email: string;
+  keys: {
+    groq_api_key: KeyFieldStatus;
+    tavily_api_key: KeyFieldStatus;
+    voyage_api_key: KeyFieldStatus;
+    apify_api_token: KeyFieldStatus;
+    smtp_app_password: KeyFieldStatus;
+    resend_api_key: KeyFieldStatus;
+  };
+  updated_at: string | null;
+}
+
+export interface UserKeysUpdatePayload {
+  groq_api_key?: string;
+  tavily_api_key?: string;
+  voyage_api_key?: string;
+  apify_api_token?: string;
+  email_provider?: "smtp" | "resend";
+  smtp_email?: string;
+  smtp_app_password?: string;
+  resend_api_key?: string;
+  from_email?: string;
+}
+
+export async function getUserKeys(): Promise<UserKeysStatus> {
+  return apiFetch("/api/keys");
+}
+
+export async function saveUserKeys(
+  payload: UserKeysUpdatePayload
+): Promise<UserKeysStatus> {
+  return apiFetch("/api/keys", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function clearUserKey(keyName: string): Promise<UserKeysStatus> {
+  return apiFetch(`/api/keys/${encodeURIComponent(keyName)}`, {
+    method: "DELETE",
+  });
+}

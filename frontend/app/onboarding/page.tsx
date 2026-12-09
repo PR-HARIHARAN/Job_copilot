@@ -2,9 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Check, ArrowRight } from "lucide-react";
+import { Check, ArrowRight, KeyRound } from "lucide-react";
 import { supabase } from "@/lib/supabase";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, saveUserKeys } from "@/lib/api";
 
 export default function OnboardingPage() {
   const router = useRouter();
@@ -17,6 +17,10 @@ export default function OnboardingPage() {
   const [story1Content, setStory1Content] = useState("");
   const [story2Title, setStory2Title] = useState("");
   const [story2Content, setStory2Content] = useState("");
+  const [groqKey, setGroqKey] = useState("");
+  const [tavilyKey, setTavilyKey] = useState("");
+  const [voyageKey, setVoyageKey] = useState("");
+  const [apifyToken, setApifyToken] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -55,6 +59,15 @@ export default function OnboardingPage() {
         onboarding_completed: true,
         updated_at: new Date().toISOString(),
       });
+
+      if (groqKey.trim() || tavilyKey.trim() || voyageKey.trim() || apifyToken.trim()) {
+        await saveUserKeys({
+          groq_api_key: groqKey.trim() || undefined,
+          tavily_api_key: tavilyKey.trim() || undefined,
+          voyage_api_key: voyageKey.trim() || undefined,
+          apify_api_token: apifyToken.trim() || undefined,
+        }).catch(() => {});
+      }
 
       if (story1Title.trim() && story1Content.trim()) {
         await apiFetch("/api/kb", {
@@ -102,11 +115,11 @@ export default function OnboardingPage() {
               <h1 className="font-serif text-2xl font-normal tracking-tight text-originInk">
                 Welcome to Job Copilot
               </h1>
-              <p className="origin-btn-mono text-originSlate">Step {step} of 3</p>
+              <p className="origin-btn-mono text-originSlate">Step {step} of 4</p>
             </div>
           </div>
           <div className="flex gap-2">
-            {[1, 2, 3].map((s) => (
+            {[1, 2, 3, 4].map((s) => (
               <div
                 key={s}
                 className={`h-2 w-10 rounded-full transition ${
@@ -241,6 +254,62 @@ export default function OnboardingPage() {
             <div className="flex justify-between pt-2">
               <button
                 onClick={() => setStep(2)}
+                className="rounded-full px-5 py-2.5 text-sm font-medium text-originSubtle hover:bg-originCanvas hover:text-originInk"
+              >
+                Back
+              </button>
+              <button
+                onClick={() => setStep(4)}
+                className="origin-pill origin-btn-mono flex items-center gap-2 rounded-full bg-originDeep px-6 py-2.5 text-white hover:bg-originCerulean"
+              >
+                Next <ArrowRight className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {step === 4 && (
+          <div className="space-y-4">
+            <h2 className="flex items-center gap-2 font-serif text-2xl font-normal text-originInk">
+              <KeyRound className="h-5 w-5 text-originCerulean" />
+              Connect Your Free API Keys
+            </h2>
+            <p className="text-xs text-originSubtle">
+              Stored encrypted in your personal vault. You can also update these anytime in Settings.
+            </p>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <input
+                type="password"
+                value={groqKey}
+                onChange={(e) => setGroqKey(e.target.value)}
+                placeholder="Groq API Key (gsk_...)"
+                className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-4 py-2.5 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                type="password"
+                value={tavilyKey}
+                onChange={(e) => setTavilyKey(e.target.value)}
+                placeholder="Tavily API Key (tvly-...)"
+                className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-4 py-2.5 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                type="password"
+                value={voyageKey}
+                onChange={(e) => setVoyageKey(e.target.value)}
+                placeholder="Voyage AI Key (pa-...)"
+                className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-4 py-2.5 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                type="password"
+                value={apifyToken}
+                onChange={(e) => setApifyToken(e.target.value)}
+                placeholder="Apify Token (optional)"
+                className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-4 py-2.5 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+            </div>
+            <div className="flex justify-between pt-2">
+              <button
+                onClick={() => setStep(3)}
                 className="rounded-full px-5 py-2.5 text-sm font-medium text-originSubtle hover:bg-originCanvas hover:text-originInk"
               >
                 Back

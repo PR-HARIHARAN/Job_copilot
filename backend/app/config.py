@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     FROM_EMAIL: str = "Opportunity Alert <onboarding@resend.dev>"
     FRONTEND_URL: str = "http://localhost:3000"
     CRON_SECRET: str = ""
+    PERMANENT_DIGEST_HOUR_UTC: int = 13
+    API_KEY_ENCRYPTION_SECRET: str = ""
     GITHUB_CLIENT_ID: str = ""
     GITHUB_CLIENT_SECRET: str = ""
     GITHUB_CLIENT_PASSWORD: str = ""

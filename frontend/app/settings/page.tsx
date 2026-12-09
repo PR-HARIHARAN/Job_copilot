@@ -1,11 +1,18 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Play, Save, Sparkles, CheckCircle2, XCircle, Loader2, ShieldCheck, Plus, X, MapPin, Briefcase } from "lucide-react";
-import { Switch } from "glisse";
+import { Play, Save, Sparkles, CheckCircle2, XCircle, Loader2, ShieldCheck, Plus, X, MapPin, Briefcase, KeyRound, Mail, Clock, Trash2 } from "lucide-react";
+import { Button, SegmentedControl, Switch } from "glisse";
 import { WaveBars, type WaveBarsAnimation } from "@/components/ui/wave-bars";
 import { supabase, type DigestLog } from "@/lib/supabase";
-import { streamPipelineRun, type PipelineEvent } from "@/lib/api";
+import {
+  clearUserKey,
+  getUserKeys,
+  saveUserKeys,
+  streamPipelineRun,
+  type PipelineEvent,
+  type UserKeysStatus,
+} from "@/lib/api";
 
 function mapPipelineStepToWave(events: PipelineEvent[]): WaveBarsAnimation {
   const step = events[events.length - 1]?.step;
@@ -25,10 +32,24 @@ export default function SettingsPage() {
   const [locationDraft, setLocationDraft] = useState("");
   const [yearsExp, setYearsExp] = useState(0);
   const [minComp, setMinComp] = useState("");
-  const [emailHourUtc, setEmailHourUtc] = useState(13);
   const [logs, setLogs] = useState<DigestLog[]>([]);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  // BYOK Encrypted User API Keys
+  const [keyStatus, setKeyStatus] = useState<UserKeysStatus | null>(null);
+  const [groqKey, setGroqKey] = useState("");
+  const [tavilyKey, setTavilyKey] = useState("");
+  const [voyageKey, setVoyageKey] = useState("");
+  const [apifyToken, setApifyToken] = useState("");
+  const [emailProvider, setEmailProvider] = useState<"smtp" | "resend">("smtp");
+  const [smtpEmail, setSmtpEmail] = useState("");
+  const [smtpAppPassword, setSmtpAppPassword] = useState("");
+  const [resendKey, setResendKey] = useState("");
+  const [fromEmail, setFromEmail] = useState("");
+  const [savingKeys, setSavingKeys] = useState(false);
+  const [savedKeysNotice, setSavedKeysNotice] = useState<string | null>(null);
+  const [keysError, setKeysError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [channels, setChannels] = useState<string[]>(["tavily", "linkedin", "x"]);
   const [streamEvents, setStreamEvents] = useState<PipelineEvent[]>([]);
@@ -49,7 +70,16 @@ export default function SettingsPage() {
       setLocations(profile.preferred_locations || []);
       setYearsExp(profile.years_experience || 0);
       setMinComp(profile.min_compensation || "");
-      setEmailHourUtc(profile.email_hour_utc ?? 13);
+    }
+
+    try {
+      const ks = await getUserKeys();
+      setKeyStatus(ks);
+      setEmailProvider(ks.email_provider || "smtp");
+      setSmtpEmail(ks.smtp_email || "");
+      setFromEmail(ks.from_email || "");
+    } catch {
+      // ignore if user_api_keys migration hasn't run yet
     }
 
     const { data: logRows } = await supabase
@@ -58,6 +88,49 @@ export default function SettingsPage() {
       .order("sent_at", { ascending: false })
       .limit(15);
     setLogs((logRows as DigestLog[]) || []);
+  }
+
+  async function handleSaveKeys(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingKeys(true);
+    setKeysError(null);
+    setSavedKeysNotice(null);
+    try {
+      const updated = await saveUserKeys({
+        groq_api_key: groqKey || undefined,
+        tavily_api_key: tavilyKey || undefined,
+        voyage_api_key: voyageKey || undefined,
+        apify_api_token: apifyToken || undefined,
+        email_provider: emailProvider,
+        smtp_email: smtpEmail,
+        smtp_app_password: smtpAppPassword || undefined,
+        resend_api_key: resendKey || undefined,
+        from_email: fromEmail,
+      });
+      setKeyStatus(updated);
+      setGroqKey("");
+      setTavilyKey("");
+      setVoyageKey("");
+      setApifyToken("");
+      setSmtpAppPassword("");
+      setResendKey("");
+      setSavedKeysNotice("API keys encrypted and saved to your vault!");
+      setTimeout(() => setSavedKeysNotice(null), 3500);
+    } catch (err) {
+      setKeysError((err as Error).message);
+    } finally {
+      setSavingKeys(false);
+    }
+  }
+
+  async function handleClearKey(keyName: string) {
+    setKeysError(null);
+    try {
+      const updated = await clearUserKey(keyName);
+      setKeyStatus(updated);
+    } catch (err) {
+      setKeysError((err as Error).message);
+    }
   }
 
   useEffect(() => {
@@ -114,7 +187,7 @@ export default function SettingsPage() {
         preferred_locations: finalLocs,
         years_experience: Number(yearsExp) || 0,
         min_compensation: minComp,
-        email_hour_utc: Number(emailHourUtc) || 13,
+        email_hour_utc: keyStatus?.permanent_digest_hour_utc ?? 13,
         onboarding_completed: true,
         updated_at: new Date().toISOString(),
       });
@@ -407,16 +480,16 @@ export default function SettingsPage() {
           </div>
           <div>
             <label className="mb-1.5 block text-xs font-medium text-originSubtle">
-              Daily Email Hour (UTC, 0–23)
+              Permanent Daily Digest Schedule
             </label>
-            <input
-              type="number"
-              min={0}
-              max={23}
-              value={emailHourUtc}
-              onChange={(e) => setEmailHourUtc(Number(e.target.value))}
-              className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none focus:border-originDeep"
-            />
+            <div className="flex items-center gap-2 rounded-full border border-originMist bg-originCanvas px-4 py-2 text-xs font-medium text-originDeep">
+              <Clock className="h-3.5 w-3.5 text-originCerulean" />
+              <span>
+                Every day at{" "}
+                {String(keyStatus?.permanent_digest_hour_utc ?? 13).padStart(2, "0")}:00 UTC
+                {" "}(6:30 PM IST)
+              </span>
+            </div>
           </div>
         </div>
         <div className="flex justify-end">
@@ -430,6 +503,261 @@ export default function SettingsPage() {
           </button>
         </div>
       </div>
+
+      {/* Encrypted BYOK API Keys & Email Delivery */}
+      <form onSubmit={handleSaveKeys} className="origin-card space-y-5 p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="flex items-center gap-2 font-serif text-2xl font-normal text-originInk">
+              <KeyRound className="h-5 w-5 text-originCerulean" />
+              Your API Keys &amp; Email Delivery (BYOK)
+            </h2>
+            <p className="mt-1 text-xs text-originSubtle">
+              Encrypted with Fernet before storage in Supabase. Leave a field blank to keep its existing saved key.
+            </p>
+          </div>
+          {keyStatus?.updated_at && (
+            <span className="origin-btn-mono rounded-full bg-teal-50 px-3 py-1 text-originSuccess">
+              Vault Active
+            </span>
+          )}
+        </div>
+
+        <div className="grid gap-4 sm:grid-cols-2">
+          {[
+            {
+              field: "groq_api_key" as const,
+              label: "Groq API Key (Required — LLM)",
+              value: groqKey,
+              setValue: setGroqKey,
+              placeholder: "gsk_...",
+              link: "https://console.groq.com/keys",
+            },
+            {
+              field: "tavily_api_key" as const,
+              label: "Tavily API Key (Required — Search & Extract)",
+              value: tavilyKey,
+              setValue: setTavilyKey,
+              placeholder: "tvly-...",
+              link: "https://app.tavily.com/home",
+            },
+            {
+              field: "voyage_api_key" as const,
+              label: "Voyage AI Key (Required — KB Embeddings)",
+              value: voyageKey,
+              setValue: setVoyageKey,
+              placeholder: "pa-...",
+              link: "https://dash.voyageai.com/api-keys",
+            },
+            {
+              field: "apify_api_token" as const,
+              label: "Apify Token (Optional — LinkedIn & X.com)",
+              value: apifyToken,
+              setValue: setApifyToken,
+              placeholder: "apify_api_...",
+              link: "https://console.apify.com/settings/integrations",
+            },
+          ].map((cfg) => {
+            const st = keyStatus?.keys[cfg.field];
+            return (
+              <div key={cfg.field} className="origin-surface space-y-2 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-originInk">
+                    {cfg.label}
+                  </label>
+                  <a
+                    href={cfg.link}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] font-medium text-originCerulean hover:underline"
+                  >
+                    Get free key &rarr;
+                  </a>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={cfg.value}
+                    onChange={(e) => cfg.setValue(e.target.value)}
+                    placeholder={
+                      st?.configured
+                        ? `Saved (${st.masked}) — paste to replace`
+                        : cfg.placeholder
+                    }
+                    className="min-w-0 flex-1 rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+                  />
+                  {st?.configured && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      destructive
+                      icon={<Trash2 />}
+                      onClick={() => handleClearKey(cfg.field)}
+                      aria-label={`Clear ${cfg.label}`}
+                    />
+                  )}
+                </div>
+                <div className="text-[11px]">
+                  {st?.configured ? (
+                    <span className="font-medium text-originSuccess">
+                      Saved in your vault ({st.masked})
+                    </span>
+                  ) : st?.server_fallback ? (
+                    <span className="text-originSlate">
+                      Using shared server default until you add yours
+                    </span>
+                  ) : (
+                    <span className="text-originWarn">Not configured yet</span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Personal Email Delivery Settings */}
+        <div className="origin-surface space-y-4 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="flex items-center gap-1.5 text-sm font-semibold text-originInk">
+                <Mail className="h-4 w-4 text-originCerulean" />
+                Daily Digest Email Sender
+              </h3>
+              <p className="text-xs text-originSubtle">
+                Use Gmail SMTP (free 500/day, no domain needed) or your own verified Resend key.
+              </p>
+            </div>
+            <SegmentedControl
+              size="sm"
+              aria-label="Email delivery provider"
+              value={emailProvider}
+              onValueChange={(val) => setEmailProvider(val as "smtp" | "resend")}
+              items={[
+                { value: "smtp", label: "Gmail SMTP" },
+                { value: "resend", label: "Resend API" },
+              ]}
+            />
+          </div>
+
+          {emailProvider === "smtp" ? (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-originSubtle">
+                  Sender Gmail Address
+                </label>
+                <input
+                  type="email"
+                  value={smtpEmail}
+                  onChange={(e) => setSmtpEmail(e.target.value)}
+                  placeholder="your-alerts@gmail.com"
+                  className="w-full rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="text-xs font-medium text-originSubtle">
+                    Gmail 16-char App Password
+                  </label>
+                  <a
+                    href="https://myaccount.google.com/apppasswords"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] font-medium text-originCerulean hover:underline"
+                  >
+                    Create App Password &rarr;
+                  </a>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={smtpAppPassword}
+                    onChange={(e) => setSmtpAppPassword(e.target.value)}
+                    placeholder={
+                      keyStatus?.keys.smtp_app_password.configured
+                        ? `Saved (${keyStatus.keys.smtp_app_password.masked})`
+                        : "xxxx xxxx xxxx xxxx"
+                    }
+                    className="min-w-0 flex-1 rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+                  />
+                  {keyStatus?.keys.smtp_app_password.configured && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      destructive
+                      icon={<Trash2 />}
+                      onClick={() => handleClearKey("smtp_app_password")}
+                      aria-label="Clear SMTP password"
+                    />
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-originSubtle">
+                  Resend API Key
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={resendKey}
+                    onChange={(e) => setResendKey(e.target.value)}
+                    placeholder={
+                      keyStatus?.keys.resend_api_key.configured
+                        ? `Saved (${keyStatus.keys.resend_api_key.masked})`
+                        : "re_..."
+                    }
+                    className="min-w-0 flex-1 rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+                  />
+                  {keyStatus?.keys.resend_api_key.configured && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      destructive
+                      icon={<Trash2 />}
+                      onClick={() => handleClearKey("resend_api_key")}
+                      aria-label="Clear Resend key"
+                    />
+                  )}
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-originSubtle">
+                  Verified From Email
+                </label>
+                <input
+                  value={fromEmail}
+                  onChange={(e) => setFromEmail(e.target.value)}
+                  placeholder="Job Copilot <alerts@yourdomain.com>"
+                  className="w-full rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {keysError && (
+          <p className="text-xs font-medium text-originDanger">{keysError}</p>
+        )}
+        {savedKeysNotice && (
+          <p className="text-xs font-medium text-originSuccess">{savedKeysNotice}</p>
+        )}
+
+        <div className="flex justify-end">
+          <Button
+            type="submit"
+            variant="filled"
+            loading={savingKeys}
+            icon={<Save />}
+          >
+            Save API Keys
+          </Button>
+        </div>
+      </form>
 
       <div className="origin-card p-6">
         <h2 className="mb-4 font-serif text-2xl font-normal text-originInk">

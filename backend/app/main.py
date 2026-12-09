@@ -18,6 +18,7 @@ from app.graphs.github_kb_agent import github_kb_graph, list_github_repos
 from app.graphs.job_chat import stream_job_chat
 from app.graphs.resume_tailor import generate_resume_suggestions, resume_tailor_graph
 from app.services.embeddings import embed_document
+from app.services.user_keys import clear_user_key, get_user_keys_status, upsert_user_keys
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -97,6 +98,18 @@ class GitHubImportRequest(BaseModel):
 class GitHubOAuthCallbackRequest(BaseModel):
     code: str
     redirect_uri: str | None = None
+
+
+class UserKeysUpdateRequest(BaseModel):
+    groq_api_key: str | None = None
+    tavily_api_key: str | None = None
+    voyage_api_key: str | None = None
+    apify_api_token: str | None = None
+    email_provider: str | None = None
+    smtp_email: str | None = None
+    smtp_app_password: str | None = None
+    resend_api_key: str | None = None
+    from_email: str | None = None
 
 
 class ChatRequest(BaseModel):
@@ -1743,3 +1756,29 @@ async def compile_latex_to_pdf(
         raise HTTPException(status_code=422, detail=f"LaTeX compilation failed:\n{detail}")
 
     return Response(content=resp.content, media_type="application/pdf")
+
+
+# --- Encrypted Per-User BYOK API Keys ---
+@app.get("/api/keys")
+def read_user_api_keys(user_id: str = Depends(get_current_user_id)):
+    """Return masked status of user's stored BYOK API keys and permanent digest schedule."""
+    return get_user_keys_status(user_id)
+
+
+@app.put("/api/keys")
+def save_user_api_keys(
+    payload: UserKeysUpdateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Encrypt and store user's BYOK API keys in Supabase user_api_keys."""
+    return upsert_user_keys(user_id, payload.model_dump())
+
+
+@app.delete("/api/keys/{key_name}")
+def remove_user_api_key(key_name: str, user_id: str = Depends(get_current_user_id)):
+    """Clear a specific stored API key for the current user."""
+    try:
+        return clear_user_key(user_id, key_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
