@@ -37,14 +37,12 @@ def extract_apply_urls(text: str) -> list[str]:
     return urls
 
 
-@lru_cache(maxsize=1)
-def _get_apify_wrapper() -> ApifyWrapper | None:
-    settings = get_settings()
-    if not settings.APIFY_API_TOKEN:
+@lru_cache(maxsize=32)
+def _get_apify_wrapper(token: str) -> ApifyWrapper | None:
+    clean = (token or "").strip()
+    if not clean:
         return None
-    os.environ["APIFY_API_TOKEN"] = settings.APIFY_API_TOKEN
-    os.environ["APIFY_TOKEN"] = settings.APIFY_API_TOKEN
-    return ApifyWrapper()
+    return ApifyWrapper(apify_token=clean)
 
 
 SPAM_MARKERS = ("#jobalert", "#jobsearch", "#freshersjobs", "telegram.me", "t.me/")
@@ -55,10 +53,14 @@ def _is_aggregator_spam(text: str) -> bool:
     return any(m in lower for m in SPAM_MARKERS)
 
 
-def search_linkedin_posts(queries: list[str], max_posts: int = 5) -> list[dict]:
+def search_linkedin_posts(
+    queries: list[str],
+    max_posts: int = 5,
+    api_token: str | None = None,
+) -> list[dict]:
     """Run cookie-less harvestapi/linkedin-post-search via langchain-apify ApifyWrapper (low-credit)."""
     settings = get_settings()
-    apify = _get_apify_wrapper()
+    apify = _get_apify_wrapper((api_token or "").strip() or settings.APIFY_API_TOKEN)
     if not apify or not queries:
         return []
 
@@ -150,10 +152,14 @@ def search_linkedin_posts(queries: list[str], max_posts: int = 5) -> list[dict]:
     return results
 
 
-def search_x_posts(queries: list[str], max_items: int = 5) -> list[dict]:
+def search_x_posts(
+    queries: list[str],
+    max_items: int = 5,
+    api_token: str | None = None,
+) -> list[dict]:
     """Run low-cost cookie-less Apify X.com search actor via langchain-apify ApifyWrapper."""
     settings = get_settings()
-    apify = _get_apify_wrapper()
+    apify = _get_apify_wrapper((api_token or "").strip() or settings.APIFY_API_TOKEN)
     if not apify or not queries:
         return []
 

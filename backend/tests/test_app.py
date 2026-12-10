@@ -1,7 +1,15 @@
+from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 from app.main import _extract_text_from_bytes, _strip_latex_to_text, app
 from app.graphs.daily_pipeline import _detect_ats
-from app.services.emailer import build_digest_html
+from app.services.emailer import build_digest_html, send_daily_digest_email
+from app.services.user_keys import UserRuntimeKeys, decrypt_secret, encrypt_secret, mask_secret
+from app.services.vector_store import (
+    delete_kb_vectors,
+    list_kb_vectors,
+    query_kb_vectors,
+    upsert_kb_vector,
+)
 
 client = TestClient(app)
 
@@ -42,9 +50,103 @@ def test_build_digest_html():
     assert "Senior AI Engineer" in html
     assert "ACME AI" in html
     assert "88% MATCH" in html
-    assert "HIGH-PRIORITY DIGEST" in html
-    assert "Open Copilot &amp; Draft Answers" in html
+    assert "PROACTIVE DIGEST" in html
+    assert "OPEN COPILOT &amp; TAILOR" in html
     assert "https://app.example.com/jobs/job-1" in html
+
+
+def test_user_key_encryption_and_masking():
+    raw = "gsk_super_secret_key_12345"
+    enc = encrypt_secret(raw)
+    assert enc and enc != raw
+    assert decrypt_secret(enc) == raw
+    assert mask_secret(raw) == "gsk_••••2345"
+
+
+def test_upstash_vector_rest_operations():
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status.return_value = None
+    mock_resp.json.return_value = {
+        "result": {
+            "nextCursor": "0",
+            "vectors": [
+                {
+                    "id": "kb-1",
+                    "metadata": {
+                        "title": "RAG Agent",
+                        "category": "project",
+                        "content": "Built with LangGraph",
+                        "created_at": "2026-01-01T00:00:00Z",
+                    },
+                }
+            ],
+        }
+    }
+
+    with patch("app.services.vector_store.httpx.post", return_value=mock_resp) as post_mock:
+        upsert_kb_vector(
+            "https://test-vector.upstash.io/",
+            "tok_123",
+            "user-1",
+            "kb-1",
+            [0.1] * 512,
+            {"title": "RAG Agent", "category": "project", "content": "Built with LangGraph"},
+        )
+        assert post_mock.call_args.args[0] == "https://test-vector.upstash.io/upsert/user-1"
+
+        listed = list_kb_vectors("https://test-vector.upstash.io", "tok_123", "user-1")
+        assert len(listed) == 1
+        assert listed[0]["title"] == "RAG Agent"
+
+    query_resp = MagicMock()
+    query_resp.raise_for_status.return_value = None
+    query_resp.json.return_value = {
+        "result": [
+            {
+                "id": "kb-1",
+                "score": 0.92,
+                "metadata": {"title": "RAG Agent", "category": "project", "content": "Built with LangGraph"},
+            }
+        ]
+    }
+    with patch("app.services.vector_store.httpx.post", return_value=query_resp):
+        matches = query_kb_vectors("https://test-vector.upstash.io", "tok_123", "user-1", [0.1] * 512, top_k=3)
+        assert matches[0]["similarity"] == 0.92
+
+    del_resp = MagicMock()
+    del_resp.raise_for_status.return_value = None
+    with patch("app.services.vector_store.httpx.request", return_value=del_resp) as del_mock:
+        delete_kb_vectors("https://test-vector.upstash.io", "tok_123", "user-1", ["kb-1"])
+        assert del_mock.call_args.args[0] == "DELETE"
+        assert del_mock.call_args.args[1] == "https://test-vector.upstash.io/delete/user-1"
+
+
+def test_emailer_gmail_smtp_routing():
+    smtp_instance = MagicMock()
+    smtp_cm = MagicMock()
+    smtp_cm.__enter__.return_value = smtp_instance
+    keys = UserRuntimeKeys(
+        email_provider="smtp",
+        smtp_email="sender@gmail.com",
+        smtp_app_password="abcd efgh ijkl mnop",
+    )
+    with patch("smtplib.SMTP", return_value=smtp_cm) as smtp_cls:
+        status = send_daily_digest_email(
+            to_email="user@example.com",
+            jobs=[{"id": "1", "title": "AI Intern", "company": "Acme", "match_score": 90}],
+            frontend_url="https://app.example.com",
+            keys=keys,
+        )
+    assert status == "sent_smtp"
+    smtp_cls.assert_called_once_with("smtp.gmail.com", 587, timeout=25)
+    smtp_instance.starttls.assert_called_once()
+    smtp_instance.login.assert_called_once_with("sender@gmail.com", "abcd efgh ijkl mnop")
+    smtp_instance.send_message.assert_called_once()
+
+
+def test_keys_route_requires_auth():
+    res = client.get("/api/keys")
+    assert res.status_code == 401
 
 
 def test_extract_text_from_tex_and_txt():

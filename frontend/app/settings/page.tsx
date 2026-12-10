@@ -42,6 +42,8 @@ export default function SettingsPage() {
   const [tavilyKey, setTavilyKey] = useState("");
   const [voyageKey, setVoyageKey] = useState("");
   const [apifyToken, setApifyToken] = useState("");
+  const [upstashUrl, setUpstashUrl] = useState("");
+  const [upstashToken, setUpstashToken] = useState("");
   const [emailProvider, setEmailProvider] = useState<"smtp" | "resend">("smtp");
   const [smtpEmail, setSmtpEmail] = useState("");
   const [smtpAppPassword, setSmtpAppPassword] = useState("");
@@ -75,6 +77,7 @@ export default function SettingsPage() {
     try {
       const ks = await getUserKeys();
       setKeyStatus(ks);
+      setUpstashUrl(ks.upstash_vector_rest_url || "");
       setEmailProvider(ks.email_provider || "smtp");
       setSmtpEmail(ks.smtp_email || "");
       setFromEmail(ks.from_email || "");
@@ -101,6 +104,8 @@ export default function SettingsPage() {
         tavily_api_key: tavilyKey || undefined,
         voyage_api_key: voyageKey || undefined,
         apify_api_token: apifyToken || undefined,
+        upstash_vector_rest_url: upstashUrl,
+        upstash_vector_rest_token: upstashToken || undefined,
         email_provider: emailProvider,
         smtp_email: smtpEmail,
         smtp_app_password: smtpAppPassword || undefined,
@@ -108,10 +113,12 @@ export default function SettingsPage() {
         from_email: fromEmail,
       });
       setKeyStatus(updated);
+      setUpstashUrl(updated.upstash_vector_rest_url || "");
       setGroqKey("");
       setTavilyKey("");
       setVoyageKey("");
       setApifyToken("");
+      setUpstashToken("");
       setSmtpAppPassword("");
       setResendKey("");
       setSavedKeysNotice("API keys encrypted and saved to your vault!");
@@ -614,6 +621,84 @@ export default function SettingsPage() {
               </div>
             );
           })}
+        </div>
+
+        {/* Upstash Vector BYOK Storage */}
+        <div className="origin-surface space-y-3 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-originInk">
+                Upstash Vector Database (Required — Knowledge Base Storage)
+              </h3>
+              <p className="text-xs text-originSubtle">
+                Create a free index with <strong>512 dimensions</strong> and <strong>Cosine</strong> metric. Your Knowledge Base vectors &amp; metadata live in your own Upstash index.
+              </p>
+            </div>
+            <a
+              href="https://console.upstash.com/vector"
+              target="_blank"
+              rel="noreferrer"
+              className="text-[11px] font-medium text-originCerulean hover:underline"
+            >
+              Create free 512-dim index &rarr;
+            </a>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-originSubtle">
+                UPSTASH_VECTOR_REST_URL
+              </label>
+              <input
+                type="url"
+                value={upstashUrl}
+                onChange={(e) => setUpstashUrl(e.target.value)}
+                placeholder="https://xxxxx-us1-vector.upstash.io"
+                className="w-full rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-originSubtle">
+                UPSTASH_VECTOR_REST_TOKEN
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={upstashToken}
+                  onChange={(e) => setUpstashToken(e.target.value)}
+                  placeholder={
+                    keyStatus?.keys.upstash_vector_rest_token?.configured
+                      ? `Saved (${keyStatus.keys.upstash_vector_rest_token.masked}) — paste to replace`
+                      : "ABcDEF..."
+                  }
+                  className="min-w-0 flex-1 rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+                />
+                {keyStatus?.keys.upstash_vector_rest_token?.configured && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    destructive
+                    icon={<Trash2 />}
+                    onClick={() => handleClearKey("upstash_vector_rest_token")}
+                    aria-label="Clear Upstash Vector Token"
+                  />
+                )}
+              </div>
+              <div className="mt-1 text-[11px]">
+                {keyStatus?.keys.upstash_vector_rest_token?.configured ? (
+                  <span className="font-medium text-originSuccess">
+                    Saved in your vault ({keyStatus.keys.upstash_vector_rest_token.masked})
+                  </span>
+                ) : keyStatus?.keys.upstash_vector_rest_token?.server_fallback ? (
+                  <span className="text-originSlate">
+                    Using shared server default until you add yours
+                  </span>
+                ) : (
+                  <span className="text-originWarn">Not configured yet</span>
+                )}
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* Personal Email Delivery Settings */}

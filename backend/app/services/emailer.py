@@ -185,25 +185,77 @@ def build_digest_html(jobs: list[dict], frontend_url: str) -> str:
     """
 
 
-def send_daily_digest_email(to_email: str, jobs: list[dict], frontend_url: str) -> str:
-    """Send the Origin-styled HTML digest via Resend and return a status string."""
-    settings = get_settings()
-    if not settings.RESEND_API_KEY:
-        return "skipped_no_api_key"
+def _send_via_gmail_smtp(
+    smtp_email: str,
+    smtp_app_password: str,
+    to_email: str,
+    subject: str,
+    html_body: str,
+) -> str:
+    """Send HTML email directly from the user's personal Gmail via STARTTLS."""
+    import smtplib
+    from email.message import EmailMessage
+
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = f"Job Copilot <{smtp_email}>"
+    msg["To"] = to_email
+    msg.set_content("View this job digest in an HTML-capable email client.")
+    msg.add_alternative(html_body, subtype="html")
+
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=25) as server:
+        server.starttls()
+        server.login(smtp_email, smtp_app_password)
+        server.send_message(msg)
+    return "sent_smtp"
+
+
+def send_daily_digest_email(
+    to_email: str,
+    jobs: list[dict],
+    frontend_url: str,
+    keys: "UserRuntimeKeys | None" = None,
+) -> str:
+    """Send the Origin-styled HTML digest via the user's Gmail SMTP or Resend key."""
     if not to_email:
         return "skipped_no_recipient"
     if not jobs:
         return "skipped_no_jobs"
 
-    resend.api_key = settings.RESEND_API_KEY
+    settings = get_settings()
     html_body = build_digest_html(jobs, frontend_url)
     role_word = "Role" if len(jobs) == 1 else "Roles"
+    subject = f"{len(jobs)} High-Priority {role_word} Matched Today"
+
+    if keys and keys.email_provider == "smtp" and keys.smtp_email and keys.smtp_app_password:
+        return _send_via_gmail_smtp(
+            smtp_email=keys.smtp_email,
+            smtp_app_password=keys.smtp_app_password,
+            to_email=to_email,
+            subject=subject,
+            html_body=html_body,
+        )
+
+    resend_key = (keys.resend_api_key if keys else "") or settings.RESEND_API_KEY
+    from_email = (keys.from_email if keys else "") or settings.FROM_EMAIL
+    if not resend_key:
+        if keys and keys.smtp_email and keys.smtp_app_password:
+            return _send_via_gmail_smtp(
+                smtp_email=keys.smtp_email,
+                smtp_app_password=keys.smtp_app_password,
+                to_email=to_email,
+                subject=subject,
+                html_body=html_body,
+            )
+        return "skipped_no_email_credentials"
+
+    resend.api_key = resend_key
     resend.Emails.send(
         {
-            "from": settings.FROM_EMAIL,
+            "from": from_email,
             "to": [to_email],
-            "subject": f"{len(jobs)} High-Priority {role_word} Matched Today",
+            "subject": subject,
             "html": html_body,
         }
     )
-    return "sent"
+    return "sent_resend"

@@ -6,9 +6,10 @@ from langchain_core.runnables import RunnableConfig
 from langchain_groq import ChatGroq
 from langgraph.graph import END, StateGraph
 
-from app.config import get_settings
 from app.db import get_supabase
 from app.services.embeddings import embed_query
+from app.services.user_keys import get_effective_keys
+from app.services.vector_store import is_vector_configured, query_kb_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +52,8 @@ def _emit_tool(
 def retrieve_context(state: ChatState, config: RunnableConfig) -> dict:
     """Node 1: Load job match, primary resume, draft answers, chat history, and top 3 KB matches."""
     supabase = get_supabase()
-    settings = get_settings()
     user_id = state["user_id"]
+    keys = get_effective_keys(user_id)
     job_match_id = state["job_match_id"]
 
     _emit_tool(config, "load_job_context", "running", "Loading job description & ATS gaps...")
@@ -136,21 +137,23 @@ def retrieve_context(state: ChatState, config: RunnableConfig) -> dict:
         f"{len(answers)} draft answer(s) · {len(chat_history)} prior turn(s)",
     )
 
-    _emit_tool(config, "search_knowledge_base", "running", "Querying Voyage AI pgvector KB...")
+    _emit_tool(config, "search_knowledge_base", "running", "Querying Upstash Vector KB...")
     kb_chunks: list[dict] = []
     query_text = state.get("custom_question") or state["user_message"]
     try:
-        if settings.VOYAGE_API_KEY and query_text:
-            q_emb = embed_query(query_text)
-            kb_resp = supabase.rpc(
-                "match_kb_chunks",
-                {
-                    "query_embedding": q_emb,
-                    "match_user_id": user_id,
-                    "match_count": 3,
-                },
-            ).execute()
-            kb_chunks = kb_resp.data or []
+        if (
+            keys.voyage_api_key
+            and query_text
+            and is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token)
+        ):
+            q_emb = embed_query(query_text, api_key=keys.voyage_api_key)
+            kb_chunks = query_kb_vectors(
+                url=keys.upstash_vector_rest_url,
+                token=keys.upstash_vector_rest_token,
+                user_id=user_id,
+                query_vector=q_emb,
+                top_k=3,
+            )
     except Exception as exc:
         logger.warning("KB semantic search failed in job_chat: %s", exc)
     _emit_tool(
@@ -172,7 +175,7 @@ def retrieve_context(state: ChatState, config: RunnableConfig) -> dict:
 
 def summarize_context(state: ChatState, config: RunnableConfig) -> dict:
     """Node 2: Summarize older chat turns and oversized JD/resume context so 120b never hits 8k TPM."""
-    settings = get_settings()
+    keys = get_effective_keys(state["user_id"])
     job_match = dict(state.get("job_match") or {})
     resume_text = state.get("resume_text") or ""
     kb_chunks = state.get("kb_chunks") or []
@@ -209,11 +212,11 @@ def summarize_context(state: ChatState, config: RunnableConfig) -> dict:
 
     summarizer = (
         ChatGroq(
-            api_key=settings.GROQ_API_KEY,
+            api_key=keys.groq_api_key,
             model="openai/gpt-oss-20b",
             temperature=0.1,
         )
-        if settings.GROQ_API_KEY
+        if keys.groq_api_key
         else None
     )
 
@@ -411,7 +414,9 @@ async def stream_job_chat(
     custom_question: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Run LangGraph context retrieval & summarization, stream Groq 120b tokens, and persist turns."""
-    settings = get_settings()
+    keys = get_effective_keys(user_id)
+    if not keys.groq_api_key:
+        raise RuntimeError("Groq API key is required. Add your GROQ_API_KEY in Settings.")
     supabase = get_supabase()
     loop = asyncio.get_running_loop()
     tool_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
@@ -472,7 +477,7 @@ async def stream_job_chat(
     }
 
     llm = ChatGroq(
-        api_key=settings.GROQ_API_KEY,
+        api_key=keys.groq_api_key,
         model="openai/gpt-oss-120b",
         temperature=0.3,
         streaming=True,

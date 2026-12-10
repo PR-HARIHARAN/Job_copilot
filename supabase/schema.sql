@@ -208,6 +208,8 @@ create table if not exists public.user_api_keys (
   tavily_api_key_enc text not null default '',
   voyage_api_key_enc text not null default '',
   apify_api_token_enc text not null default '',
+  upstash_vector_rest_url text not null default '',
+  upstash_vector_rest_token_enc text not null default '',
   email_provider text not null default 'smtp' check (email_provider in ('smtp', 'resend')),
   smtp_email text not null default '',
   smtp_app_password_enc text not null default '',

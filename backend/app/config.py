@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     APIFY_LINKEDIN_ACTOR: str = "harvestapi/linkedin-post-search"
     APIFY_X_ACTOR: str = "kaitoeasyapi/twitter-x-data-tweet-scraper-pay-per-result-cheapest"
     VOYAGE_API_KEY: str = ""
+    UPSTASH_VECTOR_REST_URL: str = ""
+    UPSTASH_VECTOR_REST_TOKEN: str = ""
     RESEND_API_KEY: str = ""
     FROM_EMAIL: str = "Opportunity Alert <onboarding@resend.dev>"
     FRONTEND_URL: str = "http://localhost:3000"

@@ -1,5 +1,7 @@
 import logging
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from typing import Any, Callable, TypedDict
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -8,9 +10,9 @@ from langchain_groq import ChatGroq
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, Field
 
-from app.config import get_settings
-from app.db import get_supabase
 from app.services.embeddings import embed_document
+from app.services.user_keys import get_effective_keys
+from app.services.vector_store import is_vector_configured, upsert_kb_vector
 
 logger = logging.getLogger(__name__)
 
@@ -177,15 +179,15 @@ def fetch_readmes(state: GitHubKBState, config: RunnableConfig) -> dict:
 def synthesize_project_context(state: GitHubKBState, config: RunnableConfig) -> dict:
     """Node 2: Combine README + user-provided description into a structured KB project entry."""
     projects = state.get("fetched_projects") or []
-    settings = get_settings()
+    keys = get_effective_keys(state["user_id"])
 
     llm = (
         ChatGroq(
-            api_key=settings.GROQ_API_KEY,
+            api_key=keys.groq_api_key,
             model="openai/gpt-oss-20b",
             temperature=0.1,
         )
-        if settings.GROQ_API_KEY
+        if keys.groq_api_key
         else None
     )
 
@@ -270,11 +272,15 @@ def synthesize_project_context(state: GitHubKBState, config: RunnableConfig) -> 
 
 
 def embed_and_store_kb(state: GitHubKBState, config: RunnableConfig) -> dict:
-    """Node 3: Embed each synthesized project via Voyage AI and store in knowledge_base_items."""
+    """Node 3: Embed each synthesized project via Voyage AI and store in the user's Upstash Vector index."""
     items = state.get("synthesized_items") or []
     user_id = state["user_id"]
-    settings = get_settings()
-    supabase = get_supabase()
+    keys = get_effective_keys(user_id)
+
+    if not is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
+        raise RuntimeError("Upstash Vector credentials required. Configure them in Settings first.")
+    if not keys.voyage_api_key:
+        raise RuntimeError("Voyage AI key required to embed GitHub projects. Configure it in Settings first.")
 
     saved: list[dict] = []
     for item in items:
@@ -284,44 +290,40 @@ def embed_and_store_kb(state: GitHubKBState, config: RunnableConfig) -> dict:
         _emit(config, {
             "step": "store_kb",
             "status": "thinking",
-            "message": f"Embedding '{title}' via Voyage AI & saving to Knowledge Base...",
+            "message": f"Embedding '{title}' via Voyage AI & saving to Upstash Vector...",
         })
 
-        embedding = None
-        if settings.VOYAGE_API_KEY:
-            try:
-                embedding = embed_document(f"{title}\n{content}")
-            except Exception as exc:
-                logger.warning("Voyage embedding failed for %s: %s", title, exc)
-
-        resp = (
-            supabase.table("knowledge_base_items")
-            .insert({
-                "user_id": user_id,
+        embedding = embed_document(f"{title}\n{content}", api_key=keys.voyage_api_key)
+        item_id = str(uuid.uuid4())
+        created_at = datetime.now(timezone.utc).isoformat()
+        upsert_kb_vector(
+            url=keys.upstash_vector_rest_url,
+            token=keys.upstash_vector_rest_token,
+            user_id=user_id,
+            item_id=item_id,
+            vector=embedding,
+            metadata={
                 "title": title,
                 "category": "project",
                 "content": content,
-                "embedding": embedding,
-            })
-            .execute()
+                "created_at": created_at,
+            },
         )
-        if resp.data:
-            row = resp.data[0]
-            saved_row = {
-                "id": row["id"],
-                "title": row["title"],
-                "category": row["category"],
-                "content": row["content"],
-                "created_at": row["created_at"],
-                "embedded": row.get("embedding") is not None,
-            }
-            saved.append(saved_row)
-            _emit(config, {
-                "step": "store_kb",
-                "status": "done",
-                "item": saved_row,
-                "message": f"Saved '{title}' to Knowledge Base ({'embedded' if saved_row['embedded'] else 'pending embedding'}).",
-            })
+        saved_row = {
+            "id": item_id,
+            "title": title,
+            "category": "project",
+            "content": content,
+            "created_at": created_at,
+            "embedded": True,
+        }
+        saved.append(saved_row)
+        _emit(config, {
+            "step": "store_kb",
+            "status": "done",
+            "item": saved_row,
+            "message": f"Saved '{title}' to Upstash Vector Knowledge Base.",
+        })
 
     return {"saved_items": saved}
 

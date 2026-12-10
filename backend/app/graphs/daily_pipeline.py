@@ -16,6 +16,8 @@ from app.db import get_supabase
 from app.services.apify_search import search_linkedin_posts, search_x_posts
 from app.services.emailer import send_daily_digest_email
 from app.services.embeddings import embed_query
+from app.services.user_keys import get_effective_keys
+from app.services.vector_store import is_vector_configured, query_kb_vectors
 
 logger = logging.getLogger(__name__)
 TModel = TypeVar("TModel", bound=BaseModel)
@@ -172,8 +174,8 @@ def _detect_ats(url: str) -> str:
 
 def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
     """Node 0: Read candidate resume & preferences to draft a tailored opportunity research prompt & search queries."""
-    settings = get_settings()
     profile = state["user_profile"]
+    keys = get_effective_keys(profile["user_id"])
     roles = profile.get("target_roles") or ["AI Engineer", "Software Engineer"]
     locations = profile.get("preferred_locations") or ["Remote"]
     exp = profile.get("years_experience", 0)
@@ -189,7 +191,7 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         ),
     })
 
-    if not settings.GROQ_API_KEY:
+    if not keys.groq_api_key:
         joined_roles = " OR ".join(f'"{r}"' for r in roles[:3])
         joined_locs = " OR ".join(f'"{l}"' for l in locations[:3])
         fallback_queries = [
@@ -203,7 +205,7 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         return {"search_plan": {}, "search_queries": fallback_queries, "social_queries": fallback_social}
 
     llm = ChatGroq(
-        api_key=settings.GROQ_API_KEY,
+        api_key=keys.groq_api_key,
         model="openai/gpt-oss-20b",
         temperature=0.1,
     )
@@ -278,6 +280,7 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     settings = get_settings()
     profile = state["user_profile"]
     user_id = profile["user_id"]
+    keys = get_effective_keys(user_id)
     channels = set(state.get("channels") or ["tavily", "linkedin", "x"])
     queries = state.get("search_queries") or []
     social_queries = state.get("social_queries") or []
@@ -297,10 +300,10 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
 
     def _run_tavily() -> list[str]:
         urls: list[str] = []
-        if not settings.TAVILY_API_KEY:
-            _emit(config, {"step": "discover", "status": "warning", "message": "TAVILY_API_KEY not configured."})
+        if not keys.tavily_api_key:
+            _emit(config, {"step": "discover", "status": "warning", "message": "Tavily API key not configured. Add it in Settings."})
             return urls
-        tavily = TavilyClient(api_key=settings.TAVILY_API_KEY)
+        tavily = TavilyClient(api_key=keys.tavily_api_key)
         for query in queries[:4]:
             _emit(config, {
                 "step": "discover",
@@ -328,7 +331,7 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
             "status": "thinking",
             "message": f"Running Apify LinkedIn Post Search ({settings.APIFY_LINKEDIN_ACTOR}) with queries: {social_queries}...",
         })
-        posts = search_linkedin_posts(social_queries, max_posts=5)
+        posts = search_linkedin_posts(social_queries, max_posts=5, api_token=keys.apify_api_token)
         _emit(config, {
             "step": "discover",
             "status": "done",
@@ -342,7 +345,7 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
             "status": "thinking",
             "message": f"Running Apify X.com Search ({settings.APIFY_X_ACTOR}) with queries: {social_queries}...",
         })
-        posts = search_x_posts(social_queries, max_items=5)
+        posts = search_x_posts(social_queries, max_items=5, api_token=keys.apify_api_token)
         _emit(config, {
             "step": "discover",
             "status": "done",
@@ -356,7 +359,7 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         f_tavily = pool.submit(_run_tavily) if "tavily" in channels else None
-        can_apify = bool(settings.APIFY_API_TOKEN and social_queries)
+        can_apify = bool(keys.apify_api_token and social_queries)
         f_li = pool.submit(_run_linkedin) if (can_apify and "linkedin" in channels) else None
         f_x = pool.submit(_run_x) if (can_apify and "x" in channels) else None
 
@@ -407,11 +410,11 @@ def extract_jds(state: PipelineState, config: RunnableConfig) -> dict:
         "message": f"Extracting {len(urls)} portal URL(s) and processing {len(social_posts)} LinkedIn/X.com post(s)...",
     })
 
-    settings = get_settings()
+    keys = get_effective_keys(state["user_profile"]["user_id"])
     extracted_by_url: dict[str, dict] = {}
 
-    if urls and settings.TAVILY_API_KEY:
-        tavily = TavilyClient(api_key=settings.TAVILY_API_KEY)
+    if urls and keys.tavily_api_key:
+        tavily = TavilyClient(api_key=keys.tavily_api_key)
         try:
             res = tavily.extract(urls=urls[:8])
             for item in res.get("results", []):
@@ -458,8 +461,10 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
         _emit(config, {"step": "filter", "status": "done", "message": "No extracted jobs to verify."})
         return {"filtered_jobs": []}
 
-    settings = get_settings()
-    if not settings.GROQ_API_KEY:
+    profile = state["user_profile"]
+    user_id = profile["user_id"]
+    keys = get_effective_keys(user_id)
+    if not keys.groq_api_key:
         return {"filtered_jobs": jobs}
 
     _emit(config, {
@@ -469,8 +474,6 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     })
 
     supabase = get_supabase()
-    profile = state["user_profile"]
-    user_id = profile["user_id"]
 
     # Load existing (company, title) pairs to prevent duplicate roles across different URLs/platforms
     existing_roles_resp = (
@@ -487,7 +490,7 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
 
     plan_summary = (state.get("search_plan") or {}).get("candidate_summary", "")
     llm = ChatGroq(
-        api_key=settings.GROQ_API_KEY,
+        api_key=keys.groq_api_key,
         model="openai/gpt-oss-20b",
         temperature=0,
     )
@@ -643,14 +646,18 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
         _emit(config, {"step": "analyze", "status": "done", "message": "No verified jobs to analyze."})
         return {"analyzed_jobs": []}
 
-    settings = get_settings()
     supabase = get_supabase()
     profile = state["user_profile"]
     user_id = profile["user_id"]
+    keys = get_effective_keys(user_id)
     resume_text = profile.get("resume_text") or "No resume provided."
 
+    if not keys.groq_api_key:
+        _emit(config, {"step": "analyze", "status": "warning", "message": "Groq API key not configured. Add it in Settings."})
+        return {"analyzed_jobs": []}
+
     llm = ChatGroq(
-        api_key=settings.GROQ_API_KEY,
+        api_key=keys.groq_api_key,
         model="openai/gpt-oss-120b",
         temperature=0.2,
     )
@@ -679,20 +686,22 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
 
         kb_context = "No knowledge base stories available."
         try:
-            if settings.VOYAGE_API_KEY:
-                jd_embedding = embed_query(job["jd_markdown"][:2000])
-                kb_resp = supabase.rpc(
-                    "match_kb_chunks",
-                    {
-                        "query_embedding": jd_embedding,
-                        "match_user_id": user_id,
-                        "match_count": 3,
-                    },
-                ).execute()
-                if kb_resp.data:
+            if (
+                keys.voyage_api_key
+                and is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token)
+            ):
+                jd_embedding = embed_query(job["jd_markdown"][:2000], api_key=keys.voyage_api_key)
+                kb_rows = query_kb_vectors(
+                    url=keys.upstash_vector_rest_url,
+                    token=keys.upstash_vector_rest_token,
+                    user_id=user_id,
+                    query_vector=jd_embedding,
+                    top_k=3,
+                )
+                if kb_rows:
                     kb_context = "\n\n".join(
                         f"[{row['category'].upper()}] {row['title']}: {row['content']}"
-                        for row in kb_resp.data
+                        for row in kb_rows
                     )
         except Exception as exc:
             logger.warning("KB retrieval failed for %s: %s", job["url"], exc)
@@ -807,10 +816,11 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
 
 
 def send_digest_email_node(state: PipelineState, config: RunnableConfig) -> dict:
-    """Node 5: Send urgent HTML alert digest via Resend and log run in digest_logs."""
+    """Node 5: Send urgent HTML alert digest via the user's configured email sender (Gmail SMTP / Resend) and log run."""
     settings = get_settings()
     supabase = get_supabase()
     profile = state["user_profile"]
+    keys = get_effective_keys(profile["user_id"])
     analyzed = state.get("analyzed_jobs") or []
 
     status = "skipped_no_jobs"
@@ -818,13 +828,14 @@ def send_digest_email_node(state: PipelineState, config: RunnableConfig) -> dict
         _emit(config, {
             "step": "email",
             "status": "thinking",
-            "message": f"Sending Urgent Alert digest for {len(analyzed)} verified role(s) via Resend...",
+            "message": f"Sending Urgent Alert digest for {len(analyzed)} verified role(s)...",
         })
         try:
             status = send_daily_digest_email(
                 to_email=profile.get("email", ""),
                 jobs=analyzed,
                 frontend_url=settings.FRONTEND_URL,
+                keys=keys,
             )
         except Exception as exc:
             logger.error("Failed to send digest email: %s", exc)
@@ -923,9 +934,9 @@ def extract_manual_job(state: PipelineState, config: RunnableConfig) -> dict:
             "message": f"Extracting {len(urls_to_extract)} submitted link(s) via Tavily (advanced)...",
         })
 
-        settings = get_settings()
-        if settings.TAVILY_API_KEY:
-            tavily = TavilyClient(api_key=settings.TAVILY_API_KEY)
+        keys = get_effective_keys(user_id)
+        if keys.tavily_api_key:
+            tavily = TavilyClient(api_key=keys.tavily_api_key)
             try:
                 res = tavily.extract(urls=urls_to_extract, extract_depth="advanced")
                 for item in res.get("results", []):

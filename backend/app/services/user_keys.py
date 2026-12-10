@@ -15,6 +15,7 @@ VALID_KEY_FIELDS = (
     "tavily_api_key",
     "voyage_api_key",
     "apify_api_token",
+    "upstash_vector_rest_token",
     "smtp_app_password",
     "resend_api_key",
 )
@@ -26,6 +27,8 @@ class UserRuntimeKeys:
     tavily_api_key: str = ""
     voyage_api_key: str = ""
     apify_api_token: str = ""
+    upstash_vector_rest_url: str = ""
+    upstash_vector_rest_token: str = ""
     email_provider: str = "smtp"
     smtp_email: str = ""
     smtp_app_password: str = ""
@@ -97,16 +100,22 @@ def get_effective_keys(user_id: str) -> UserRuntimeKeys:
     u_tavily = decrypt_secret(row.get("tavily_api_key_enc", ""))
     u_voyage = decrypt_secret(row.get("voyage_api_key_enc", ""))
     u_apify = decrypt_secret(row.get("apify_api_token_enc", ""))
+    u_upstash_url = (row.get("upstash_vector_rest_url") or "").strip().rstrip("/")
+    u_upstash_token = decrypt_secret(row.get("upstash_vector_rest_token_enc", ""))
     u_smtp_pw = decrypt_secret(row.get("smtp_app_password_enc", ""))
     u_resend = decrypt_secret(row.get("resend_api_key_enc", ""))
 
-    has_any_user_key = any([u_groq, u_tavily, u_voyage, u_apify, u_smtp_pw, u_resend])
+    has_any_user_key = any(
+        [u_groq, u_tavily, u_voyage, u_apify, u_upstash_url, u_upstash_token, u_smtp_pw, u_resend]
+    )
 
     return UserRuntimeKeys(
         groq_api_key=u_groq or settings.GROQ_API_KEY,
         tavily_api_key=u_tavily or settings.TAVILY_API_KEY,
         voyage_api_key=u_voyage or settings.VOYAGE_API_KEY,
         apify_api_token=u_apify or settings.APIFY_API_TOKEN,
+        upstash_vector_rest_url=u_upstash_url or (settings.UPSTASH_VECTOR_REST_URL or "").strip().rstrip("/"),
+        upstash_vector_rest_token=u_upstash_token or settings.UPSTASH_VECTOR_REST_TOKEN,
         email_provider=(row.get("email_provider") or "smtp"),
         smtp_email=(row.get("smtp_email") or "").strip(),
         smtp_app_password=u_smtp_pw,
@@ -126,6 +135,7 @@ def get_user_keys_status(user_id: str) -> dict:
         "tavily": decrypt_secret(row.get("tavily_api_key_enc", "")),
         "voyage": decrypt_secret(row.get("voyage_api_key_enc", "")),
         "apify": decrypt_secret(row.get("apify_api_token_enc", "")),
+        "upstash_vector": decrypt_secret(row.get("upstash_vector_rest_token_enc", "")),
         "smtp_app_password": decrypt_secret(row.get("smtp_app_password_enc", "")),
         "resend": decrypt_secret(row.get("resend_api_key_enc", "")),
     }
@@ -135,6 +145,7 @@ def get_user_keys_status(user_id: str) -> dict:
         "email_provider": row.get("email_provider") or "smtp",
         "smtp_email": row.get("smtp_email") or "",
         "from_email": row.get("from_email") or "",
+        "upstash_vector_rest_url": row.get("upstash_vector_rest_url") or "",
         "keys": {
             "groq_api_key": {
                 "configured": bool(dec["groq"]),
@@ -155,6 +166,11 @@ def get_user_keys_status(user_id: str) -> dict:
                 "configured": bool(dec["apify"]),
                 "server_fallback": bool(settings.APIFY_API_TOKEN),
                 "masked": mask_secret(dec["apify"]),
+            },
+            "upstash_vector_rest_token": {
+                "configured": bool(dec["upstash_vector"]),
+                "server_fallback": bool(settings.UPSTASH_VECTOR_REST_TOKEN and settings.UPSTASH_VECTOR_REST_URL),
+                "masked": mask_secret(dec["upstash_vector"]),
             },
             "smtp_app_password": {
                 "configured": bool(dec["smtp_app_password"]),
@@ -182,6 +198,8 @@ def upsert_user_keys(user_id: str, payload: dict) -> dict:
         "tavily_api_key_enc": existing.get("tavily_api_key_enc", ""),
         "voyage_api_key_enc": existing.get("voyage_api_key_enc", ""),
         "apify_api_token_enc": existing.get("apify_api_token_enc", ""),
+        "upstash_vector_rest_url": existing.get("upstash_vector_rest_url") or "",
+        "upstash_vector_rest_token_enc": existing.get("upstash_vector_rest_token_enc", ""),
         "smtp_app_password_enc": existing.get("smtp_app_password_enc", ""),
         "resend_api_key_enc": existing.get("resend_api_key_enc", ""),
         "email_provider": existing.get("email_provider") or "smtp",
@@ -195,6 +213,8 @@ def upsert_user_keys(user_id: str, payload: dict) -> dict:
         if raw_val:
             record[f"{field}_enc"] = encrypt_secret(raw_val)
 
+    if payload.get("upstash_vector_rest_url") is not None:
+        record["upstash_vector_rest_url"] = payload["upstash_vector_rest_url"].strip().rstrip("/")
     if payload.get("email_provider") in ("smtp", "resend"):
         record["email_provider"] = payload["email_provider"]
     if payload.get("smtp_email") is not None:

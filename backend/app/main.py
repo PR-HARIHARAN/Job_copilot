@@ -18,7 +18,14 @@ from app.graphs.github_kb_agent import github_kb_graph, list_github_repos
 from app.graphs.job_chat import stream_job_chat
 from app.graphs.resume_tailor import generate_resume_suggestions, resume_tailor_graph
 from app.services.embeddings import embed_document
-from app.services.user_keys import clear_user_key, get_user_keys_status, upsert_user_keys
+from app.services.user_keys import clear_user_key, get_effective_keys, get_user_keys_status, upsert_user_keys
+from app.services.vector_store import (
+    delete_kb_vectors,
+    fetch_kb_vector,
+    is_vector_configured,
+    list_kb_vectors,
+    upsert_kb_vector,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -105,6 +112,8 @@ class UserKeysUpdateRequest(BaseModel):
     tavily_api_key: str | None = None
     voyage_api_key: str | None = None
     apify_api_token: str | None = None
+    upstash_vector_rest_url: str | None = None
+    upstash_vector_rest_token: str | None = None
     email_provider: str | None = None
     smtp_email: str | None = None
     smtp_app_password: str | None = None
@@ -986,145 +995,185 @@ def update_answer(answer_id: str, payload: AnswerUpdate, user_id: str = Depends(
     return {"answer": resp.data[0]}
 
 
-# --- Global Knowledge Base ---
+# --- Global Knowledge Base (Upstash Vector BYOK) ---
 @app.get("/api/kb")
 def list_kb_items(user_id: str = Depends(get_current_user_id)):
-    supabase = get_supabase()
-    resp = (
-        supabase.table("knowledge_base_items")
-        .select("id, user_id, title, category, content, created_at, embedding")
-        .eq("user_id", user_id)
-        .order("created_at", desc=True)
-        .execute()
-    )
-    items = []
-    for row in resp.data or []:
-        items.append(
-            {
-                "id": row["id"],
-                "title": row["title"],
-                "category": row["category"],
-                "content": row["content"],
-                "created_at": row["created_at"],
-                "embedded": row.get("embedding") is not None,
-            }
+    keys = get_effective_keys(user_id)
+    if not is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
+        return {"items": [], "vector_configured": False}
+    try:
+        items = list_kb_vectors(
+            keys.upstash_vector_rest_url,
+            keys.upstash_vector_rest_token,
+            user_id,
         )
-    return {"items": items}
+        return {"items": items, "vector_configured": True}
+    except Exception as exc:
+        logger.warning("Upstash Vector list failed for user %s: %s", user_id, exc)
+        raise HTTPException(status_code=502, detail=f"Upstash Vector error: {exc}")
 
 
 @app.post("/api/kb")
 def create_kb_item(payload: KBItemCreate, user_id: str = Depends(get_current_user_id)):
-    supabase = get_supabase()
-    embedding = None
-    try:
-        embedding = embed_document(f"{payload.title}\n{payload.content}")
-    except Exception as exc:
-        logger.warning("Embedding failed during KB create: %s", exc)
+    keys = get_effective_keys(user_id)
+    if not is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
+        raise HTTPException(
+            status_code=400,
+            detail="Upstash Vector credentials required. Add UPSTASH_VECTOR_REST_URL and UPSTASH_VECTOR_REST_TOKEN in Settings.",
+        )
+    if not keys.voyage_api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Voyage AI API key required to embed Knowledge Base entries. Add it in Settings.",
+        )
 
-    resp = (
-        supabase.table("knowledge_base_items")
-        .insert(
-            {
-                "user_id": user_id,
+    item_id = str(uuid.uuid4())
+    created_at = datetime.now(timezone.utc).isoformat()
+    try:
+        embedding = embed_document(f"{payload.title}\n{payload.content}", api_key=keys.voyage_api_key)
+        upsert_kb_vector(
+            url=keys.upstash_vector_rest_url,
+            token=keys.upstash_vector_rest_token,
+            user_id=user_id,
+            item_id=item_id,
+            vector=embedding,
+            metadata={
                 "title": payload.title,
                 "category": payload.category,
                 "content": payload.content,
-                "embedding": embedding,
-            }
+                "created_at": created_at,
+            },
         )
-        .execute()
-    )
-    row = resp.data[0]
+    except Exception as exc:
+        logger.error("Failed to create KB vector in Upstash: %s", exc)
+        raise HTTPException(status_code=502, detail=f"Failed to store vector in Upstash: {exc}")
+
     return {
         "item": {
-            "id": row["id"],
-            "title": row["title"],
-            "category": row["category"],
-            "content": row["content"],
-            "created_at": row["created_at"],
-            "embedded": row.get("embedding") is not None,
+            "id": item_id,
+            "title": payload.title,
+            "category": payload.category,
+            "content": payload.content,
+            "created_at": created_at,
+            "embedded": True,
         }
     }
 
 
 @app.put("/api/kb/{item_id}")
 def update_kb_item(item_id: str, payload: KBItemUpdate, user_id: str = Depends(get_current_user_id)):
-    supabase = get_supabase()
-    existing_resp = (
-        supabase.table("knowledge_base_items")
-        .select("*")
-        .eq("id", item_id)
-        .eq("user_id", user_id)
-        .single()
-        .execute()
-    )
-    if not existing_resp.data:
-        raise HTTPException(status_code=404, detail="KB item not found")
+    keys = get_effective_keys(user_id)
+    if not is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
+        raise HTTPException(status_code=400, detail="Upstash Vector credentials required in Settings.")
+    if not keys.voyage_api_key:
+        raise HTTPException(status_code=400, detail="Voyage AI API key required in Settings.")
 
-    existing = existing_resp.data
+    existing = fetch_kb_vector(
+        keys.upstash_vector_rest_url,
+        keys.upstash_vector_rest_token,
+        user_id,
+        item_id,
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="KB item not found in Upstash Vector")
+
     new_title = payload.title if payload.title is not None else existing["title"]
     new_category = payload.category if payload.category is not None else existing["category"]
     new_content = payload.content if payload.content is not None else existing["content"]
+    created_at = existing.get("created_at") or datetime.now(timezone.utc).isoformat()
 
-    embedding = existing.get("embedding")
-    if payload.title is not None or payload.content is not None or embedding is None:
-        try:
-            embedding = embed_document(f"{new_title}\n{new_content}")
-        except Exception as exc:
-            logger.warning("Re-embedding failed during KB update: %s", exc)
-
-    resp = (
-        supabase.table("knowledge_base_items")
-        .update(
-            {
+    try:
+        embedding = embed_document(f"{new_title}\n{new_content}", api_key=keys.voyage_api_key)
+        upsert_kb_vector(
+            url=keys.upstash_vector_rest_url,
+            token=keys.upstash_vector_rest_token,
+            user_id=user_id,
+            item_id=item_id,
+            vector=embedding,
+            metadata={
                 "title": new_title,
                 "category": new_category,
                 "content": new_content,
-                "embedding": embedding,
-            }
+                "created_at": created_at,
+            },
         )
-        .eq("id", item_id)
-        .eq("user_id", user_id)
-        .execute()
-    )
-    row = resp.data[0]
+    except Exception as exc:
+        logger.error("Failed to update KB vector in Upstash: %s", exc)
+        raise HTTPException(status_code=502, detail=f"Failed to update vector in Upstash: {exc}")
+
     return {
         "item": {
-            "id": row["id"],
-            "title": row["title"],
-            "category": row["category"],
-            "content": row["content"],
-            "created_at": row["created_at"],
-            "embedded": row.get("embedding") is not None,
+            "id": item_id,
+            "title": new_title,
+            "category": new_category,
+            "content": new_content,
+            "created_at": created_at,
+            "embedded": True,
         }
     }
 
 
 @app.delete("/api/kb/{item_id}")
 def delete_kb_item(item_id: str, user_id: str = Depends(get_current_user_id)):
-    supabase = get_supabase()
-    supabase.table("knowledge_base_items").delete().eq("id", item_id).eq("user_id", user_id).execute()
+    keys = get_effective_keys(user_id)
+    if not is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
+        raise HTTPException(status_code=400, detail="Upstash Vector credentials required in Settings.")
+    delete_kb_vectors(
+        keys.upstash_vector_rest_url,
+        keys.upstash_vector_rest_token,
+        user_id,
+        [item_id],
+    )
     return {"deleted": True}
 
 
 @app.post("/api/kb/sync-embeddings")
 def sync_kb_embeddings(user_id: str = Depends(get_current_user_id)):
+    """Re-embed Upstash items and migrate any legacy Supabase knowledge_base_items into Upstash Vector."""
+    keys = get_effective_keys(user_id)
+    if not is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
+        raise HTTPException(status_code=400, detail="Upstash Vector credentials required in Settings.")
+    if not keys.voyage_api_key:
+        raise HTTPException(status_code=400, detail="Voyage AI API key required in Settings.")
+
     supabase = get_supabase()
-    resp = (
-        supabase.table("knowledge_base_items")
-        .select("id, title, content, embedding")
-        .eq("user_id", user_id)
-        .execute()
+    existing_upstash = list_kb_vectors(
+        keys.upstash_vector_rest_url,
+        keys.upstash_vector_rest_token,
+        user_id,
     )
+    existing_ids = {item["id"] for item in existing_upstash}
+
     synced = 0
-    for row in resp.data or []:
-        if row.get("embedding") is None:
-            try:
-                emb = embed_document(f"{row['title']}\n{row['content']}")
-                supabase.table("knowledge_base_items").update({"embedding": emb}).eq("id", row["id"]).execute()
-                synced += 1
-            except Exception as exc:
-                logger.warning("Failed to sync embedding for %s: %s", row["id"], exc)
+    # 1) Migrate any legacy pgvector rows that are not yet in Upstash Vector
+    try:
+        legacy_resp = (
+            supabase.table("knowledge_base_items")
+            .select("id, title, category, content, created_at")
+            .eq("user_id", user_id)
+            .execute()
+        )
+        for row in legacy_resp.data or []:
+            if row["id"] in existing_ids:
+                continue
+            emb = embed_document(f"{row['title']}\n{row['content']}", api_key=keys.voyage_api_key)
+            upsert_kb_vector(
+                url=keys.upstash_vector_rest_url,
+                token=keys.upstash_vector_rest_token,
+                user_id=user_id,
+                item_id=row["id"],
+                vector=emb,
+                metadata={
+                    "title": row["title"],
+                    "category": row.get("category") or "project",
+                    "content": row["content"],
+                    "created_at": row.get("created_at") or datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            synced += 1
+    except Exception as exc:
+        logger.warning("Legacy KB migration check skipped/failed: %s", exc)
+
     return {"synced": synced}
 
 

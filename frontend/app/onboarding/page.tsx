@@ -21,6 +21,8 @@ export default function OnboardingPage() {
   const [tavilyKey, setTavilyKey] = useState("");
   const [voyageKey, setVoyageKey] = useState("");
   const [apifyToken, setApifyToken] = useState("");
+  const [upstashUrl, setUpstashUrl] = useState("");
+  const [upstashToken, setUpstashToken] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -60,12 +62,21 @@ export default function OnboardingPage() {
         updated_at: new Date().toISOString(),
       });
 
-      if (groqKey.trim() || tavilyKey.trim() || voyageKey.trim() || apifyToken.trim()) {
+      if (
+        groqKey.trim() ||
+        tavilyKey.trim() ||
+        voyageKey.trim() ||
+        apifyToken.trim() ||
+        upstashUrl.trim() ||
+        upstashToken.trim()
+      ) {
         await saveUserKeys({
           groq_api_key: groqKey.trim() || undefined,
           tavily_api_key: tavilyKey.trim() || undefined,
           voyage_api_key: voyageKey.trim() || undefined,
           apify_api_token: apifyToken.trim() || undefined,
+          upstash_vector_rest_url: upstashUrl.trim() || undefined,
+          upstash_vector_rest_token: upstashToken.trim() || undefined,
         }).catch(() => {});
       }
 
@@ -304,6 +315,20 @@ export default function OnboardingPage() {
                 value={apifyToken}
                 onChange={(e) => setApifyToken(e.target.value)}
                 placeholder="Apify Token (optional)"
+                className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-4 py-2.5 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                type="url"
+                value={upstashUrl}
+                onChange={(e) => setUpstashUrl(e.target.value)}
+                placeholder="Upstash Vector REST URL (512-dim Cosine)"
+                className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-4 py-2.5 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                type="password"
+                value={upstashToken}
+                onChange={(e) => setUpstashToken(e.target.value)}
+                placeholder="Upstash Vector REST Token"
                 className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-4 py-2.5 text-xs text-originInk outline-none focus:border-originDeep"
               />
             </div>

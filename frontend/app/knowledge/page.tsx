@@ -37,6 +37,8 @@ const CATEGORIES: KnowledgeBaseItem["category"][] = [
 
 export default function KnowledgePage() {
   const [items, setItems] = useState<KnowledgeBaseItem[]>([]);
+  const [vectorConfigured, setVectorConfigured] = useState(true);
+  const [kbError, setKbError] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [category, setCategory] = useState<KnowledgeBaseItem["category"]>("project");
   const [content, setContent] = useState("");
@@ -56,8 +58,14 @@ export default function KnowledgePage() {
   const [ghEvents, setGhEvents] = useState<GitHubImportEvent[]>([]);
 
   async function loadItems() {
-    const res = await apiFetch<{ items: KnowledgeBaseItem[] }>("/api/kb");
-    setItems(res.items);
+    try {
+      const res = await apiFetch<{ items: KnowledgeBaseItem[]; vector_configured?: boolean }>("/api/kb");
+      setItems(res.items);
+      setVectorConfigured(res.vector_configured !== false);
+      setKbError(null);
+    } catch (err) {
+      setKbError((err as Error).message);
+    }
   }
 
   async function initGitHub() {
@@ -207,6 +215,7 @@ export default function KnowledgePage() {
     e.preventDefault();
     if (!title.trim() || !content.trim()) return;
     setSaving(true);
+    setKbError(null);
     try {
       const res = await apiFetch<{ item: KnowledgeBaseItem }>("/api/kb", {
         method: "POST",
@@ -215,19 +224,31 @@ export default function KnowledgePage() {
       setItems((prev) => [res.item, ...prev]);
       setTitle("");
       setContent("");
+    } catch (err) {
+      setKbError((err as Error).message);
     } finally {
       setSaving(false);
     }
   }
 
   async function handleDelete(id: string) {
-    await apiFetch(`/api/kb/${id}`, { method: "DELETE" });
-    setItems((prev) => prev.filter((item) => item.id !== id));
+    setKbError(null);
+    try {
+      await apiFetch(`/api/kb/${id}`, { method: "DELETE" });
+      setItems((prev) => prev.filter((item) => item.id !== id));
+    } catch (err) {
+      setKbError((err as Error).message);
+    }
   }
 
   async function handleSyncEmbeddings() {
-    await apiFetch("/api/kb/sync-embeddings", { method: "POST" });
-    await loadItems();
+    setKbError(null);
+    try {
+      await apiFetch("/api/kb/sync-embeddings", { method: "POST" });
+      await loadItems();
+    } catch (err) {
+      setKbError((err as Error).message);
+    }
   }
 
   const filteredRepos = repos.filter((r) =>
@@ -245,7 +266,7 @@ export default function KnowledgePage() {
             Global Knowledge Base
           </h1>
           <p className="mt-1 text-sm text-originSubtle">
-            Projects, metrics, and failure stories embedded via Voyage AI (<code className="font-mono text-originDeep">voyage-3-lite</code>).
+            Projects, metrics, and failure stories embedded via Voyage AI (<code className="font-mono text-originDeep">voyage-3-lite</code>) in your Upstash Vector index.
           </p>
         </div>
         <button
@@ -253,9 +274,29 @@ export default function KnowledgePage() {
           className="origin-pill origin-btn-mono flex items-center gap-1.5 rounded-full border border-originSlate/30 bg-white px-4 py-2 text-originDeep hover:border-originDeep"
         >
           <RefreshCw className="h-3.5 w-3.5" />
-          Sync Missing Embeddings
+          Migrate &amp; Sync Upstash
         </button>
       </div>
+
+      {!vectorConfigured && (
+        <div className="origin-card flex flex-wrap items-center justify-between gap-3 border border-originWarn/30 bg-amber-50/80 p-4 text-xs text-originInk">
+          <span>
+            Connect your free <strong>Upstash Vector (512-dim, Cosine)</strong> index + Voyage AI key in Settings to store and query your Knowledge Base.
+          </span>
+          <a
+            href="/settings"
+            className="origin-pill origin-btn-mono rounded-full bg-originDeep px-4 py-1.5 text-white hover:bg-originCerulean"
+          >
+            Configure in Settings &rarr;
+          </a>
+        </div>
+      )}
+
+      {kbError && (
+        <div className="origin-surface border border-originDanger/30 bg-rose-50/70 px-4 py-3 text-xs font-medium text-originDanger">
+          {kbError}
+        </div>
+      )}
 
       {/* GitHub Project Connector & Dedicated Agent */}
       <section className="origin-card space-y-4 p-5 sm:p-6">

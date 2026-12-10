@@ -11,9 +11,10 @@ from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 
-from app.config import get_settings
 from app.db import get_supabase
 from app.services.embeddings import embed_query
+from app.services.user_keys import get_effective_keys
+from app.services.vector_store import is_vector_configured, list_kb_vectors, query_kb_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,7 @@ class TailorState(TypedDict):
 def _load_grounding_bundle(user_id: str, job_match_id: str) -> tuple[dict, str, str]:
     """Load job_match, base LaTeX, and combined grounding context from all resumes + Global KB."""
     supabase = get_supabase()
-    settings = get_settings()
+    keys = get_effective_keys(user_id)
 
     job_resp = (
         supabase.table("job_matches")
@@ -125,33 +126,30 @@ def _load_grounding_bundle(user_id: str, job_match_id: str) -> tuple[dict, str, 
 
     kb_chunks_text = ""
     try:
-        if settings.VOYAGE_API_KEY and job.get("jd_markdown"):
-            q_emb = embed_query(job["jd_markdown"][:4000])
-            kb_resp = supabase.rpc(
-                "match_kb_chunks",
-                {"query_embedding": q_emb, "match_user_id": user_id, "match_count": 5},
-            ).execute()
-            if kb_resp.data:
+        if is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
+            kb_rows: list[dict] = []
+            if keys.voyage_api_key and job.get("jd_markdown"):
+                q_emb = embed_query(job["jd_markdown"][:4000], api_key=keys.voyage_api_key)
+                kb_rows = query_kb_vectors(
+                    url=keys.upstash_vector_rest_url,
+                    token=keys.upstash_vector_rest_token,
+                    user_id=user_id,
+                    query_vector=q_emb,
+                    top_k=5,
+                )
+            if not kb_rows:
+                kb_rows = list_kb_vectors(
+                    keys.upstash_vector_rest_url,
+                    keys.upstash_vector_rest_token,
+                    user_id,
+                )[:8]
+            if kb_rows:
                 kb_chunks_text = "\n\n".join(
                     f"[{c['category'].upper()}] {c['title']}: {c['content']}"
-                    for c in kb_resp.data
+                    for c in kb_rows
                 )
     except Exception as exc:
         logger.warning("KB lookup failed in resume_tailor: %s", exc)
-
-    if not kb_chunks_text:
-        all_kb = (
-            supabase.table("knowledge_base_items")
-            .select("category, title, content")
-            .eq("user_id", user_id)
-            .limit(8)
-            .execute()
-        )
-        if all_kb.data:
-            kb_chunks_text = "\n\n".join(
-                f"[{c['category'].upper()}] {c['title']}: {c['content']}"
-                for c in all_kb.data
-            )
 
     grounding_context = (
         "### CANDIDATE SAVED RESUMES\n"
@@ -164,7 +162,7 @@ def _load_grounding_bundle(user_id: str, job_match_id: str) -> tuple[dict, str, 
 
 def generate_resume_suggestions(user_id: str, job_match_id: str) -> dict:
     """Generate and cache Skills-section additions + low-weight skills that can be removed for 1-page A4 fit."""
-    settings = get_settings()
+    keys = get_effective_keys(user_id)
     supabase = get_supabase()
     job, _base_latex, grounding_context = _load_grounding_bundle(user_id, job_match_id)
 
@@ -178,11 +176,11 @@ def generate_resume_suggestions(user_id: str, job_match_id: str) -> dict:
             "low_weight_skills": cached.get("low_weight_skills", []),
         }
 
-    if not settings.GROQ_API_KEY:
+    if not keys.groq_api_key:
         return {"suggestions": [], "low_weight_skills": []}
 
     llm = ChatGroq(
-        api_key=settings.GROQ_API_KEY,
+        api_key=keys.groq_api_key,
         model="openai/gpt-oss-20b",
         temperature=0.2,
     ).with_structured_output(ResumeSuggestionsOutput, method="json_schema")
@@ -263,7 +261,7 @@ def retrieve_grounding_context_node(state: TailorState, config: RunnableConfig) 
 
 def edit_latex_resume_node(state: TailorState, config: RunnableConfig) -> dict:
     """Node 2: Edit the LaTeX resume grounded in KB + saved resumes, addressing any prior critique."""
-    settings = get_settings()
+    keys = get_effective_keys(state["user_id"])
     rev = state.get("revision_count", 0) + 1
     critique = state.get("critique", "")
     job = state["job_match"]
@@ -278,7 +276,7 @@ def edit_latex_resume_node(state: TailorState, config: RunnableConfig) -> dict:
     })
 
     llm = ChatGroq(
-        api_key=settings.GROQ_API_KEY,
+        api_key=keys.groq_api_key,
         model="openai/gpt-oss-120b",
         temperature=0.2,
     )
@@ -331,7 +329,7 @@ def edit_latex_resume_node(state: TailorState, config: RunnableConfig) -> dict:
 
 def groundedness_verifier_node(state: TailorState, config: RunnableConfig) -> dict:
     """Node 3: LLM-as-a-judge checks every edited bullet against KB + saved resumes."""
-    settings = get_settings()
+    keys = get_effective_keys(state["user_id"])
     _emit(config, {
         "step": "verify_groundedness",
         "status": "thinking",
@@ -339,7 +337,7 @@ def groundedness_verifier_node(state: TailorState, config: RunnableConfig) -> di
     })
 
     llm = ChatGroq(
-        api_key=settings.GROQ_API_KEY,
+        api_key=keys.groq_api_key,
         model="openai/gpt-oss-20b",
         temperature=0,
     ).with_structured_output(GroundednessVerdict, method="json_schema")

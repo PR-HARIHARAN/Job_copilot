@@ -413,11 +413,13 @@ export interface UserKeysStatus {
   email_provider: "smtp" | "resend";
   smtp_email: string;
   from_email: string;
+  upstash_vector_rest_url: string;
   keys: {
     groq_api_key: KeyFieldStatus;
     tavily_api_key: KeyFieldStatus;
     voyage_api_key: KeyFieldStatus;
     apify_api_token: KeyFieldStatus;
+    upstash_vector_rest_token: KeyFieldStatus;
     smtp_app_password: KeyFieldStatus;
     resend_api_key: KeyFieldStatus;
   };
@@ -429,6 +431,8 @@ export interface UserKeysUpdatePayload {
   tavily_api_key?: string;
   voyage_api_key?: string;
   apify_api_token?: string;
+  upstash_vector_rest_url?: string;
+  upstash_vector_rest_token?: string;
   email_provider?: "smtp" | "resend";
   smtp_email?: string;
   smtp_app_password?: string;
