@@ -90,8 +90,9 @@ def list_kb_vectors(
     url: str,
     token: str,
     user_id: str,
+    category_filter: str | None = None,
 ) -> list[dict[str, Any]]:
-    """List all Knowledge Base entries stored in the user's Upstash Vector namespace."""
+    """List Knowledge Base entries stored in the user's Upstash Vector namespace."""
     base_url, clean_token = _normalize_creds(url, token)
     items: list[dict[str, Any]] = []
     cursor = "0"
@@ -107,11 +108,14 @@ def list_kb_vectors(
         result = resp.json().get("result") or {}
         for vec in result.get("vectors") or []:
             meta = vec.get("metadata") or {}
+            cat = meta.get("category", "project")
+            if category_filter and cat != category_filter:
+                continue
             items.append(
                 {
                     "id": vec.get("id", ""),
                     "title": meta.get("title", ""),
-                    "category": meta.get("category", "project"),
+                    "category": cat,
                     "content": meta.get("content", ""),
                     "created_at": meta.get("created_at", ""),
                     "embedded": True,
@@ -132,17 +136,20 @@ def query_kb_vectors(
     user_id: str,
     query_vector: list[float],
     top_k: int = 3,
+    category_filter: str | None = None,
 ) -> list[dict[str, Any]]:
     """Semantic search over the user's Knowledge Base namespace in Upstash Vector."""
     if not is_vector_configured(url, token):
         return []
     base_url, clean_token = _normalize_creds(url, token)
+    # Request extra candidates when filtering by category so top_k projects are still returned
+    request_k = max(top_k * 4, 15) if category_filter else top_k
     resp = httpx.post(
         f"{base_url}/query/{user_id}",
         headers=_headers(clean_token),
         json={
             "vector": query_vector,
-            "topK": top_k,
+            "topK": request_k,
             "includeMetadata": True,
             "includeVectors": False,
         },
@@ -152,15 +159,20 @@ def query_kb_vectors(
     matches: list[dict[str, Any]] = []
     for entry in resp.json().get("result") or []:
         meta = entry.get("metadata") or {}
+        cat = meta.get("category", "project")
+        if category_filter and cat != category_filter:
+            continue
         matches.append(
             {
                 "id": entry.get("id", ""),
                 "title": meta.get("title", ""),
-                "category": meta.get("category", "project"),
+                "category": cat,
                 "content": meta.get("content", ""),
                 "similarity": float(entry.get("score", 0.0)),
             }
         )
+        if len(matches) >= top_k:
+            break
     return matches
 
 

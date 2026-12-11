@@ -229,35 +229,150 @@ export async function deleteResumeVersion(id: string): Promise<void> {
   await apiFetch(`/api/resumes/${id}`, { method: "DELETE" });
 }
 
-export async function tailorLatexResume(payload: {
-  latex_content: string;
-  job_match_id?: string;
-  missing_keywords?: string[];
-}): Promise<{ tailored_latex: string; extracted_text: string }> {
-  return apiFetch("/api/resumes/tailor-latex", {
-    method: "POST",
+export type RenderCVTheme =
+  | "engineeringresumes"
+  | "classic"
+  | "engineeringclassic"
+  | "sb2nov"
+  | "harvard";
+
+export interface StructuredEducation {
+  institution: string;
+  area: string;
+  degree: string;
+  date: string;
+  location: string;
+  highlights: string[];
+}
+
+export interface StructuredExperience {
+  company: string;
+  position: string;
+  date: string;
+  location: string;
+  highlights: string[];
+}
+
+export interface StructuredProject {
+  name: string;
+  github_url: string;
+  live_url: string;
+  tech_stack: string;
+  date: string;
+  summary: string;
+  highlights: string[];
+}
+
+export interface StructuredSkillRow {
+  label: string;
+  details: string;
+}
+
+export interface StructuredResumeData {
+  name: string;
+  headline: string;
+  location: string;
+  email: string;
+  phone: string;
+  website: string;
+  github_username: string;
+  linkedin_username: string;
+  extra_links: string[];
+  education: StructuredEducation[];
+  experience: StructuredExperience[];
+  projects: StructuredProject[];
+  achievements_and_opensource: string[];
+  skills: StructuredSkillRow[];
+}
+
+export interface KBProjectItem {
+  id: string;
+  title: string;
+  category: string;
+  content: string;
+  github_url?: string;
+}
+
+export interface MasterResumeResponse {
+  has_master_cv: boolean;
+  name: string;
+  theme: RenderCVTheme;
+  data: StructuredResumeData | null;
+  pdf_url: string | null;
+  extracted_text: string;
+  kb_projects: KBProjectItem[];
+}
+
+export interface KBResumeAdvice {
+  skills_to_add: string[];
+  bullet_improvements: string[];
+  recommended_projects: StructuredProject[];
+}
+
+export async function getMasterResume(): Promise<MasterResumeResponse> {
+  return apiFetch("/api/resumes/master");
+}
+
+export async function saveMasterResume(payload: {
+  name: string;
+  theme: RenderCVTheme;
+  data: StructuredResumeData;
+}): Promise<{ resume: ResumeVersion; page_count: number; theme: RenderCVTheme }> {
+  return apiFetch("/api/resumes/master", {
+    method: "PUT",
     body: JSON.stringify(payload),
   });
 }
 
-export async function compileLatexToPdf(latexContent: string): Promise<Blob> {
+export async function renderRendercvPreview(payload: {
+  data: StructuredResumeData;
+  theme: RenderCVTheme;
+  compact?: boolean;
+}): Promise<{ blob: Blob; pageCount: number }> {
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
-  const res = await fetch(`${BACKEND_URL}/api/resumes/compile-latex`, {
+  const res = await fetch(`${BACKEND_URL}/api/resumes/render-preview`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify({ latex_content: latexContent }),
+    body: JSON.stringify(payload),
   });
-
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(errText || `LaTeX compilation failed (${res.status})`);
+    throw new Error(errText || `RenderCV preview failed (${res.status})`);
   }
+  const pageCount = Number(res.headers.get("X-Page-Count") || "1") || 1;
+  return { blob: await res.blob(), pageCount };
+}
 
-  return res.blob();
+export async function prefillMasterResume(
+  pdfFile?: File
+): Promise<{ data: StructuredResumeData }> {
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  const form = new FormData();
+  if (pdfFile) form.append("pdf_file", pdfFile);
+  const res = await fetch(`${BACKEND_URL}/api/resumes/prefill-master`, {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: form,
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(errText || `Auto-fill failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function getResumeKbSuggestions(
+  data: StructuredResumeData
+): Promise<KBResumeAdvice> {
+  return apiFetch("/api/resumes/kb-suggestions", {
+    method: "POST",
+    body: JSON.stringify(data),
+  });
 }
 
 export interface TailorEvent {
@@ -284,7 +399,8 @@ export async function streamTailorResume(
   jobId: string,
   skillsToAdd: string[],
   skillsToRemove: string[],
-  onEvent: (event: TailorEvent) => void
+  onEvent: (event: TailorEvent) => void,
+  theme: RenderCVTheme = "engineeringresumes"
 ): Promise<void> {
   const headers = await getAuthHeaders();
   const res = await fetch(`${BACKEND_URL}/api/jobs/${jobId}/tailor-resume/stream`, {
@@ -293,6 +409,7 @@ export async function streamTailorResume(
     body: JSON.stringify({
       skills_to_add: skillsToAdd,
       skills_to_remove: skillsToRemove,
+      theme,
     }),
   });
   if (!res.ok || !res.body) {

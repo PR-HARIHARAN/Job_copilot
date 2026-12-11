@@ -2,255 +2,358 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
-  Save,
-  Upload,
-  FileText,
-  Loader2,
+  Check,
   CheckCircle2,
-  Code2,
-  Printer,
+  Download,
+  ExternalLink,
+  Eye,
+  FileText,
+  FolderGit2,
+  Github,
+  Lightbulb,
+  Loader2,
+  Play,
+  Plus,
+  Save,
   Sparkles,
   Trash2,
-  Download,
-  Check,
-  Play,
-  Eye,
+  Upload,
 } from "lucide-react";
-import { supabase, type JobMatch, type ResumeVersion } from "@/lib/supabase";
+import { Button } from "glisse";
+import { supabase, type ResumeVersion } from "@/lib/supabase";
 import {
   activateResumeVersion,
-  compileLatexToPdf,
-  createResumeVersion,
   deleteResumeVersion,
+  getMasterResume,
+  getResumeKbSuggestions,
   listResumes,
-  tailorLatexResume,
+  prefillMasterResume,
+  renderRendercvPreview,
+  saveMasterResume,
+  type KBProjectItem,
+  type KBResumeAdvice,
+  type RenderCVTheme,
+  type StructuredEducation,
+  type StructuredExperience,
+  type StructuredProject,
+  type StructuredResumeData,
+  type StructuredSkillRow,
 } from "@/lib/api";
-import { LatexPreview } from "@/components/LatexPreview";
 import { PdfViewerModal, type PdfViewerTarget } from "@/components/PdfViewerModal";
-import { Button, SegmentedControl } from "glisse";
 
-const STARTER_LATEX = `\\documentclass[a4paper,10pt]{article}
-\\usepackage[T1]{fontenc}
-\\usepackage[utf8]{inputenc}
-\\usepackage{geometry}
-\\geometry{a4paper,left=0.5in,right=0.5in,top=0.35in,bottom=0.3in}
-\\usepackage{hyperref}
-\\pagestyle{empty}
+const EMPTY_DATA: StructuredResumeData = {
+  name: "",
+  headline: "",
+  location: "",
+  email: "",
+  phone: "",
+  website: "",
+  github_username: "",
+  linkedin_username: "",
+  extra_links: [],
+  education: [
+    {
+      institution: "",
+      area: "",
+      degree: "",
+      date: "",
+      location: "",
+      highlights: [],
+    },
+  ],
+  experience: [],
+  projects: [],
+  achievements_and_opensource: [],
+  skills: [
+    { label: "Languages", details: "" },
+    { label: "Frameworks & AI", details: "" },
+  ],
+};
 
-\\begin{document}
+const FORMAL_THEMES: Array<{ value: RenderCVTheme; label: string; desc: string }> = [
+  {
+    value: "engineeringresumes",
+    label: "FAANG ATS (EngineeringResumes)",
+    desc: "r/EngineeringResumes ATS single-column serif · monochrome",
+  },
+  {
+    value: "engineeringclassic",
+    label: "FAANG Classic Blue",
+    desc: "Clean sans-serif Raleway · navy section lines & links",
+  },
+  {
+    value: "classic",
+    label: "Formal Executive (Classic)",
+    desc: "RenderCV Source Sans 3 executive ATS hierarchy",
+  },
+  {
+    value: "sb2nov",
+    label: "Google / SWE Classic (sb2nov)",
+    desc: "Sourabh Bajaj academic/FAANG Computer Modern style",
+  },
+  {
+    value: "harvard",
+    label: "Harvard Formal",
+    desc: "Centered formal dividers · traditional academic serif",
+  },
+];
 
-\\begin{center}
-{\\Huge \\textbf{Your Name}} \\\\
-your.email@example.com $|$ github.com/yourhandle $|$ Bangalore, India
-\\end{center}
+function extractGithubFromKb(item: KBProjectItem): string {
+  if (item.github_url) return item.github_url;
+  const m = (item.content || "").match(/https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/i);
+  return m ? m[0].replace(/[.,);]+$/, "") : "";
+}
 
-\\section*{Education}
-\\textbf{B.Tech in Computer Science} \\hfill \\textit{2023 -- 2027}
-
-\\section*{Technical Skills}
-Python, FastAPI, Next.js, TypeScript, SQL, LangGraph, PostgreSQL
-
-\\section*{Projects}
-\\textbf{AI Daily Job Matcher}
-\\begin{itemize}
-  \\item Built a multi-agent LangGraph pipeline with Groq and Voyage AI pgvector RAG.
-  \\item Deployed FastAPI backend on Render and Next.js frontend on Vercel.
-\\end{itemize}
-
-\\end{document}`;
+function parseLinesToArray(raw: string): string[] {
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*[•\-*]\s*/, "").trim())
+    .filter(Boolean);
+}
 
 export default function ResumePage() {
-  const [activeTab, setActiveTab] = useState<"pdf" | "text" | "latex">("pdf");
   const [resumes, setResumes] = useState<ResumeVersion[]>([]);
-  const [jobs, setJobs] = useState<JobMatch[]>([]);
-
   const [resumeName, setResumeName] = useState("Master Resume");
-  const [resumeText, setResumeText] = useState("");
-  const [latexCode, setLatexCode] = useState(STARTER_LATEX);
-  const [selectedJobId, setSelectedJobId] = useState("");
+  const [theme, setTheme] = useState<RenderCVTheme>("engineeringresumes");
+  const [formData, setFormData] = useState<StructuredResumeData>(EMPTY_DATA);
 
-  const [compiledPdfBlob, setCompiledPdfBlob] = useState<Blob | null>(null);
-  const [compiledPdfUrl, setCompiledPdfUrl] = useState<string | null>(null);
-  const [storagePdfUrl, setStoragePdfUrl] = useState<string | null>(null);
-  const [previewMode, setPreviewMode] = useState<"pdf" | "instant">("instant");
+  const [kbProjects, setKbProjects] = useState<KBProjectItem[]>([]);
+  const [kbAdvice, setKbAdvice] = useState<KBResumeAdvice | null>(null);
+  const [showKbPanel, setShowKbPanel] = useState(true);
+
+  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
+  const [previewPages, setPreviewPages] = useState<number>(1);
+  const [compactPreview, setCompactPreview] = useState(false);
   const [popupTarget, setPopupTarget] = useState<PdfViewerTarget | null>(null);
 
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [compiling, setCompiling] = useState(false);
+  const [rendering, setRendering] = useState(false);
+  const [loadingAdvice, setLoadingAdvice] = useState(false);
+  const [prefilling, setPrefilling] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const pdfInputRef = useRef<HTMLInputElement>(null);
-  const texInputRef = useRef<HTMLInputElement>(null);
-  const instantPreviewRef = useRef<HTMLDivElement>(null);
-
-  async function loadAll() {
-    const { data: userResp } = await supabase.auth.getUser();
-    if (!userResp.user) return;
-
-    const { data: profile } = await supabase
-      .from("user_profiles")
-      .select("resume_text")
-      .eq("user_id", userResp.user.id)
-      .single();
-    if (profile?.resume_text) setResumeText(profile.resume_text);
-
-    try {
-      const list = await listResumes();
-      setResumes(list);
-      const active = list.find((r) => r.is_active) || list[0];
-      if (active?.latex_content) setLatexCode(active.latex_content);
-      if (active?.pdf_url) {
-        setStoragePdfUrl(active.pdf_url);
-      }
-    } catch {
-      // ignore if resumes table migration hasn't run yet
-    }
-
-    const { data: jobRows } = await supabase
-      .from("job_matches")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .limit(20);
-
-    const typedJobs = (jobRows as JobMatch[]) || [];
-    setJobs(typedJobs);
-    if (typedJobs[0]) setSelectedJobId(typedJobs[0].id);
-  }
-
-  useEffect(() => {
-    loadAll();
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (compiledPdfUrl) URL.revokeObjectURL(compiledPdfUrl);
-    };
-  }, [compiledPdfUrl]);
 
   function notify(msg: string) {
     setErrorMsg(null);
     setStatusMsg(msg);
-    setTimeout(() => setStatusMsg(null), 4000);
+    setTimeout(() => setStatusMsg(null), 4500);
   }
 
-  async function handlePdfUpload(file: File) {
+  async function refreshPreview(
+    targetData: StructuredResumeData = formData,
+    targetTheme: RenderCVTheme = theme,
+    useCompact = compactPreview
+  ) {
+    if (!targetData.name.trim()) return;
+    setRendering(true);
+    setErrorMsg(null);
+    try {
+      const { blob, pageCount } = await renderRendercvPreview({
+        data: targetData,
+        theme: targetTheme,
+        compact: useCompact,
+      });
+      const nextUrl = URL.createObjectURL(blob);
+      setPreviewPdfUrl((prev) => {
+        if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
+        return nextUrl;
+      });
+      setPreviewPages(pageCount);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setRendering(false);
+    }
+  }
+
+  async function loadAll() {
+    setLoading(true);
+    try {
+      const { data: userResp } = await supabase.auth.getUser();
+      if (!userResp.user) return;
+
+      const [masterRes, list] = await Promise.all([
+        getMasterResume().catch(() => null),
+        listResumes().catch(() => [] as ResumeVersion[]),
+      ]);
+      setResumes(list);
+
+      if (masterRes) {
+        setKbProjects(masterRes.kb_projects || []);
+        if (masterRes.name) setResumeName(masterRes.name);
+        if (masterRes.theme) setTheme(masterRes.theme);
+        if (masterRes.data) {
+          setFormData(masterRes.data);
+          if (masterRes.pdf_url) {
+            setPreviewPdfUrl(masterRes.pdf_url);
+          } else {
+            refreshPreview(masterRes.data, masterRes.theme || "engineeringresumes", false);
+          }
+        } else if (masterRes.extracted_text?.trim()) {
+          // Existing user had only PDF text saved — one-time prefill into Master Form
+          setPrefilling(true);
+          try {
+            const parsed = await prefillMasterResume();
+            setFormData(parsed.data);
+            await refreshPreview(parsed.data, masterRes.theme || "engineeringresumes", false);
+            notify("Auto-populated Master Resume Form from your active PDF — review links & click Save Master Resume!");
+          } catch {
+            // ignore auto-prefill errors if Groq key missing
+          } finally {
+            setPrefilling(false);
+          }
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    loadAll();
+    return () => {
+      setPreviewPdfUrl((prev) => {
+        if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
+        return null;
+      });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function handleSaveMaster() {
+    if (!formData.name.trim()) {
+      setErrorMsg("Enter your Full Name in the Header section before saving.");
+      return;
+    }
     setBusy(true);
     setErrorMsg(null);
     try {
-      const saved = await createResumeVersion({
-        name: file.name.replace(/\.[^/.]+$/, "") || resumeName,
-        pdf_file: file,
-        set_active: true,
+      const res = await saveMasterResume({
+        name: resumeName || "Master Resume",
+        theme,
+        data: formData,
       });
-      setResumeText(saved.extracted_text);
-      if (saved.pdf_url) setStoragePdfUrl(saved.pdf_url);
-      await loadAll();
-      notify(`Uploaded ${file.name} to Supabase Storage & extracted text for agents.`);
+      setPreviewPages(res.page_count);
+      if (res.resume.pdf_url) {
+        setPreviewPdfUrl((prev) => {
+          if (prev && prev.startsWith("blob:")) URL.revokeObjectURL(prev);
+          return res.resume.pdf_url || null;
+        });
+      }
+      const list = await listResumes().catch(() => resumes);
+      setResumes(list);
+      notify(`Saved Master Resume (${res.page_count} A4 page · ${res.theme}) — locked for all job tailoring!`);
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handlePdfPrefillUpload(file: File) {
+    setPrefilling(true);
+    setErrorMsg(null);
+    try {
+      const res = await prefillMasterResume(file);
+      setFormData(res.data);
+      setResumeName(file.name.replace(/\.[^/.]+$/, "") || "Master Resume");
+      await refreshPreview(res.data, theme, compactPreview);
+      notify(`Imported fields from ${file.name} into the Master Resume Form!`);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setPrefilling(false);
       if (pdfInputRef.current) pdfInputRef.current.value = "";
     }
   }
 
-  async function handleSavePlainText() {
-    if (!resumeText.trim()) return;
-    setBusy(true);
+  async function handleFetchKbAdvice() {
+    setLoadingAdvice(true);
     setErrorMsg(null);
+    setShowKbPanel(true);
     try {
-      await createResumeVersion({
-        name: resumeName || "Plain Text Resume",
-        extracted_text: resumeText,
-        set_active: true,
-      });
-      await loadAll();
-      notify("Saved plain-text resume and set active for AI agents.");
+      const advice = await getResumeKbSuggestions(formData);
+      setKbAdvice(advice);
+      notify("Loaded personalized suggestions from your Upstash Knowledge Base!");
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
-      setBusy(false);
+      setLoadingAdvice(false);
     }
   }
 
-  async function handleTexFileUpload(file: File) {
-    const content = await file.text();
-    setLatexCode(content);
-    setResumeName(file.name.replace(/\.[^/.]+$/, "") || "LaTeX Resume");
-    setActiveTab("latex");
-    notify(`Loaded ${file.name} into the Overleaf LaTeX Editor.`);
+  function addRawKbProject(item: KBProjectItem) {
+    const ghUrl = extractGithubFromKb(item);
+    const stackMatch = item.content.match(/Tech Stack:\s*([^\n]+)/i);
+    const descLine = item.content
+      .split(/\r?\n/)
+      .find((l) => l.trim() && !l.startsWith("Repository:") && !l.startsWith("Tech Stack:"));
+    const newProj: StructuredProject = {
+      name: item.title,
+      github_url: ghUrl,
+      live_url: "",
+      tech_stack: stackMatch ? stackMatch[1].trim() : "",
+      date: "",
+      summary: "",
+      highlights: descLine ? [descLine.replace(/^User Context:\s*|^README & Architecture:\s*/i, "").trim().slice(0, 220)] : [],
+    };
+    setFormData((prev) => ({
+      ...prev,
+      projects: [...prev.projects, newProj],
+    }));
+    notify(`Added "${item.title}" from Knowledge Base to Projects!`);
   }
 
-  async function handleCompileOverleafPdf(): Promise<Blob | null> {
-    if (!latexCode.trim()) return null;
-    setCompiling(true);
-    setErrorMsg(null);
-    try {
-      const blob = await compileLatexToPdf(latexCode);
-      if (compiledPdfUrl) URL.revokeObjectURL(compiledPdfUrl);
-      const url = URL.createObjectURL(blob);
-      setCompiledPdfBlob(blob);
-      setCompiledPdfUrl(url);
-      setPreviewMode("pdf");
-      notify("Compiled real A4 PDF via pdflatex!");
-      return blob;
-    } catch (err) {
-      setErrorMsg((err as Error).message);
-      return null;
-    } finally {
-      setCompiling(false);
-    }
+  function addStructuredAdviceProject(proj: StructuredProject) {
+    setFormData((prev) => ({
+      ...prev,
+      projects: [...prev.projects, proj],
+    }));
+    notify(`Added "${proj.name}" (with links & metrics) to Projects!`);
   }
 
-  async function handleSaveLatexAndPdf() {
-    if (!latexCode.trim()) return;
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      let pdfBlob = compiledPdfBlob;
-      if (!pdfBlob) {
-        pdfBlob = await handleCompileOverleafPdf();
+  function addSuggestedSkill(skill: string) {
+    setFormData((prev) => {
+      if (prev.skills.length === 0) {
+        return { ...prev, skills: [{ label: "Core Skills", details: skill }] };
       }
-      const pdfFile = pdfBlob
-        ? new File([pdfBlob], `${resumeName || "resume"}.pdf`, { type: "application/pdf" })
-        : undefined;
-
-      const saved = await createResumeVersion({
-        name: resumeName || "LaTeX Resume",
-        latex_content: latexCode,
-        pdf_file: pdfFile,
-        set_active: true,
-      });
-      setResumeText(saved.extracted_text);
-      if (saved.pdf_url) setStoragePdfUrl(saved.pdf_url);
-      await loadAll();
-      notify("Saved LaTeX + A4 PDF to Supabase Storage and extracted clean text for AI agents.");
-    } catch (err) {
-      setErrorMsg((err as Error).message);
-    } finally {
-      setBusy(false);
-    }
+      const next = [...prev.skills];
+      const existing = next[0].details.trim();
+      const parts = existing.split(",").map((s) => s.trim().toLowerCase());
+      if (!parts.includes(skill.toLowerCase())) {
+        next[0] = {
+          ...next[0],
+          details: existing ? `${existing}, ${skill}` : skill,
+        };
+      }
+      return { ...prev, skills: next };
+    });
   }
 
-  async function handleTailorLatex() {
-    if (!selectedJobId || !latexCode.trim()) return;
-    setBusy(true);
-    setErrorMsg(null);
+  function handleLoadVersionIntoForm(r: ResumeVersion) {
+    if (!r.latex_content?.trim().startsWith("{")) {
+      setErrorMsg(`"${r.name}" is a legacy upload without structured Master JSON.`);
+      return;
+    }
     try {
-      const res = await tailorLatexResume({
-        latex_content: latexCode,
-        job_match_id: selectedJobId,
-      });
-      setLatexCode(res.tailored_latex);
-      setCompiledPdfBlob(null);
-      const job = jobs.find((j) => j.id === selectedJobId);
-      if (job) setResumeName(`${job.company} — Tailored`);
-      notify("Tailored LaTeX with missing ATS keywords! Click Recompile PDF to inspect A4 output.");
-    } catch (err) {
-      setErrorMsg((err as Error).message);
-    } finally {
-      setBusy(false);
+      const parsed = JSON.parse(r.latex_content) as {
+        format?: string;
+        theme?: RenderCVTheme;
+        data?: StructuredResumeData;
+      };
+      if (parsed.data) {
+        const nextTheme = parsed.theme || "engineeringresumes";
+        setFormData(parsed.data);
+        setTheme(nextTheme);
+        setResumeName(r.name);
+        refreshPreview(parsed.data, nextTheme, false);
+        notify(`Loaded "${r.name}" into the Form Builder!`);
+      }
+    } catch {
+      setErrorMsg("Could not parse structured data for this version.");
     }
   }
 
@@ -258,11 +361,12 @@ export default function ResumePage() {
     setBusy(true);
     try {
       const updated = await activateResumeVersion(id);
-      setResumeText(updated.extracted_text);
-      if (updated.latex_content) setLatexCode(updated.latex_content);
-      if (updated.pdf_url) setStoragePdfUrl(updated.pdf_url);
-      await loadAll();
-      notify(`Activated "${updated.name}" — plain text synced to AI agents.`);
+      if (updated.latex_content?.trim().startsWith("{")) {
+        handleLoadVersionIntoForm(updated);
+      }
+      const list = await listResumes();
+      setResumes(list);
+      notify(`Activated "${updated.name}" for AI agents.`);
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
@@ -272,64 +376,43 @@ export default function ResumePage() {
 
   async function handleDelete(id: string) {
     await deleteResumeVersion(id);
-    await loadAll();
+    setResumes((prev) => prev.filter((r) => r.id !== id));
   }
 
-  function handleIsolatedA4Print() {
-    const target = instantPreviewRef.current?.querySelector(".print-resume-sheet");
-    if (!target) return;
-
-    const iframe = document.createElement("iframe");
-    iframe.style.position = "fixed";
-    iframe.style.right = "0";
-    iframe.style.bottom = "0";
-    iframe.style.width = "0";
-    iframe.style.height = "0";
-    iframe.style.border = "0";
-    document.body.appendChild(iframe);
-
-    const doc = iframe.contentWindow?.document;
-    if (!doc) return;
-
-    const styles = Array.from(document.querySelectorAll('style, link[rel="stylesheet"]'))
-      .map((el) => el.outerHTML)
-      .join("\n");
-
-    doc.open();
-    doc.write(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <title>${resumeName || "Resume"}</title>
-          ${styles}
-          <style>
-            @page { size: A4 portrait; margin: 0; }
-            html, body { margin: 0; padding: 0; background: #fff; }
-            .a4-print-root {
-              width: 210mm;
-              min-height: 297mm;
-              padding: 0.32in 0.5in 0.25in 0.5in;
-              box-sizing: border-box;
-              background: #fff;
-              color: #000;
-            }
-          </style>
-        </head>
-        <body>
-          <div class="a4-print-root">${target.innerHTML}</div>
-        </body>
-      </html>
-    `);
-    doc.close();
-
-    iframe.contentWindow?.focus();
-    setTimeout(() => {
-      iframe.contentWindow?.print();
-      setTimeout(() => document.body.removeChild(iframe), 1000);
-    }, 350);
+  function updateField<K extends keyof StructuredResumeData>(
+    key: K,
+    value: StructuredResumeData[K]
+  ) {
+    setFormData((prev) => ({ ...prev, [key]: value }));
   }
 
-  const activeViewerPdf = compiledPdfUrl || storagePdfUrl;
+  function updateEducation(idx: number, patch: Partial<StructuredEducation>) {
+    setFormData((prev) => ({
+      ...prev,
+      education: prev.education.map((ed, i) => (i === idx ? { ...ed, ...patch } : ed)),
+    }));
+  }
+
+  function updateExperience(idx: number, patch: Partial<StructuredExperience>) {
+    setFormData((prev) => ({
+      ...prev,
+      experience: prev.experience.map((ex, i) => (i === idx ? { ...ex, ...patch } : ex)),
+    }));
+  }
+
+  function updateProject(idx: number, patch: Partial<StructuredProject>) {
+    setFormData((prev) => ({
+      ...prev,
+      projects: prev.projects.map((pr, i) => (i === idx ? { ...pr, ...patch } : pr)),
+    }));
+  }
+
+  function updateSkillRow(idx: number, patch: Partial<StructuredSkillRow>) {
+    setFormData((prev) => ({
+      ...prev,
+      skills: prev.skills.map((sk, i) => (i === idx ? { ...sk, ...patch } : sk)),
+    }));
+  }
 
   return (
     <div className="space-y-6">
@@ -337,25 +420,63 @@ export default function ResumePage() {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
-            Resume Studio
+            Formal Master Resume Builder
           </h1>
           <p className="mt-1 text-sm text-originSubtle">
-            Overleaf-style LaTeX compiler, PDF viewer, and Supabase Storage multi-resume manager.
+            Powered by <strong>RenderCV + Typst</strong> formal ATS templates. Fill your Master Resume once — job tailoring swaps only Knowledge Base Projects &amp; Skills.
           </p>
         </div>
 
-        <div className="shrink-0">
-          <SegmentedControl
-            size="lg"
-            aria-label="Resume Studio mode"
-            value={activeTab}
-            onValueChange={(val) => setActiveTab(val as "pdf" | "text" | "latex")}
-            items={[
-              { value: "pdf", label: "Upload PDF" },
-              { value: "text", label: "Paste Text" },
-              { value: "latex", label: "LaTeX Studio" },
-            ]}
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            ref={pdfInputRef}
+            type="file"
+            accept=".pdf"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) handlePdfPrefillUpload(f);
+            }}
           />
+          <button
+            type="button"
+            onClick={() => pdfInputRef.current?.click()}
+            disabled={prefilling}
+            className="origin-pill inline-flex items-center gap-1.5 rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs font-medium text-originInk hover:border-originDeep disabled:opacity-50"
+          >
+            {prefilling ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+            {prefilling ? "Parsing PDF..." : "Import Existing PDF"}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleFetchKbAdvice}
+            disabled={loadingAdvice}
+            className="origin-pill inline-flex items-center gap-1.5 rounded-full border border-originCerulean/35 bg-originMist/30 px-4 py-2 text-xs font-medium text-originDeep hover:bg-originMist/55 disabled:opacity-50"
+          >
+            {loadingAdvice ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+            KB Resume Suggestions
+          </button>
+
+          <button
+            type="button"
+            onClick={() => refreshPreview(formData, theme, compactPreview)}
+            disabled={rendering}
+            className="origin-pill inline-flex items-center gap-1.5 rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs font-medium text-originInk hover:border-originDeep disabled:opacity-50"
+          >
+            {rendering ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
+            {rendering ? "Rendering..." : "Preview PDF"}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSaveMaster}
+            disabled={busy}
+            className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
+          >
+            {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+            Save Master Resume
+          </button>
         </div>
       </div>
 
@@ -371,11 +492,11 @@ export default function ResumePage() {
         </div>
       )}
 
-      {/* Multi-Resume Switcher */}
+      {/* Saved Resume Versions */}
       <div className="origin-card space-y-3 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-originInk">
-            Saved Resumes (Supabase Storage · Choose Active for Agent)
+            Saved Resume Versions (Master &amp; Job-Tailored PDFs)
           </h2>
           <input
             value={resumeName}
@@ -385,341 +506,769 @@ export default function ResumePage() {
           />
         </div>
 
-        {resumes.length === 0 ? (
+        {loading ? (
+          <p className="text-xs text-originSlate">Loading saved resumes &amp; Knowledge Base...</p>
+        ) : resumes.length === 0 ? (
           <p className="text-xs text-originSlate">
-            No saved resume versions yet. Upload a PDF, paste text, or save a LaTeX version below.
+            No saved resumes yet. Fill the Master Resume Form below and click <strong>Save Master Resume</strong>.
           </p>
         ) : (
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {resumes.map((r) => (
-              <div
-                key={r.id}
-                className={`flex flex-col justify-between gap-3 rounded-xl border p-4 ${
-                  r.is_active
-                    ? "border-originCerulean bg-originMist/25"
-                    : "border-originMist/60 bg-originCanvas"
-                }`}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="text-sm font-semibold text-originInk">{r.name}</div>
-                    <div className="text-[11px] text-originSubtle">
-                      {r.extracted_text.length.toLocaleString()} chars extracted
-                      {r.latex_content ? " · LaTeX" : ""}
-                      {r.pdf_storage_path ? " · PDF" : ""}
+            {resumes.map((r) => {
+              const hasJson = r.latex_content?.trim().startsWith("{");
+              return (
+                <div
+                  key={r.id}
+                  className={`flex flex-col justify-between gap-3 rounded-xl border p-4 ${
+                    r.is_active
+                      ? "border-originCerulean bg-originMist/25"
+                      : "border-originMist/60 bg-originCanvas"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-sm font-semibold text-originInk">{r.name}</div>
+                      <div className="text-[11px] text-originSubtle">
+                        {r.job_match_id ? "Tailored Job Resume" : "Master Template"} ·{" "}
+                        {r.extracted_text.length.toLocaleString()} chars
+                      </div>
+                    </div>
+                    {r.is_active && (
+                      <span className="rounded-full bg-teal-50 px-2.5 py-0.5 text-[10px] font-semibold text-originSuccess">
+                        Active Master
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!r.is_active && (
+                      <Button
+                        size="sm"
+                        variant="filled"
+                        icon={<Check />}
+                        onClick={() => handleActivate(r.id)}
+                        disabled={busy}
+                      >
+                        Set Active
+                      </Button>
+                    )}
+                    {hasJson && (
+                      <Button
+                        size="sm"
+                        icon={<FileText />}
+                        onClick={() => handleLoadVersionIntoForm(r)}
+                      >
+                        Load Form
+                      </Button>
+                    )}
+                    {(r.pdf_url || hasJson) && (
+                      <Button
+                        size="sm"
+                        icon={<Eye />}
+                        onClick={() =>
+                          setPopupTarget({
+                            id: r.id,
+                            title: r.name,
+                            pdfUrl: r.pdf_url,
+                            latexContent: r.latex_content,
+                          })
+                        }
+                      >
+                        View
+                      </Button>
+                    )}
+                    {r.pdf_url && (
+                      <a href={r.pdf_url} target="_blank" rel="noreferrer" aria-label="Download PDF">
+                        <Button size="sm" icon={<Download />} aria-label="Download PDF" />
+                      </a>
+                    )}
+                    <div className="ml-auto">
+                      <Button
+                        size="sm"
+                        destructive
+                        icon={<Trash2 />}
+                        onClick={() => handleDelete(r.id)}
+                        aria-label="Delete resume version"
+                      />
                     </div>
                   </div>
-                  {r.is_active && (
-                    <span className="rounded-full bg-teal-50 px-2.5 py-0.5 text-[10px] font-semibold text-originSuccess">
-                      Active
-                    </span>
-                  )}
                 </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {!r.is_active && (
-                    <Button
-                      size="sm"
-                      variant="filled"
-                      icon={<Check />}
-                      onClick={() => handleActivate(r.id)}
-                      disabled={busy}
-                    >
-                      Use for Agent
-                    </Button>
-                  )}
-                  {(r.pdf_url || r.latex_content) && (
-                    <Button
-                      size="sm"
-                      icon={<Eye />}
-                      onClick={() =>
-                        setPopupTarget({
-                          id: r.id,
-                          title: r.name,
-                          pdfUrl: r.pdf_url,
-                          latexContent: r.latex_content,
-                        })
-                      }
-                    >
-                      View PDF
-                    </Button>
-                  )}
-                  {r.pdf_url && (
-                    <a href={r.pdf_url} target="_blank" rel="noreferrer" aria-label="Download PDF">
-                      <Button size="sm" icon={<Download />} aria-label="Download PDF" />
-                    </a>
-                  )}
-                  <div className="ml-auto">
-                    <Button
-                      size="sm"
-                      destructive
-                      icon={<Trash2 />}
-                      onClick={() => handleDelete(r.id)}
-                      aria-label="Delete resume version"
-                    />
-                  </div>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>
 
-      {/* TAB 1: Upload PDF + Embedded PDF Viewer */}
-      {activeTab === "pdf" && (
-        <div className="grid gap-6 lg:grid-cols-12">
-          <div className="space-y-4 lg:col-span-5">
-            <input
-              ref={pdfInputRef}
-              type="file"
-              accept=".pdf"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handlePdfUpload(f);
-              }}
-            />
-            <div
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                const f = e.dataTransfer.files?.[0];
-                if (f) handlePdfUpload(f);
-              }}
-              onClick={() => pdfInputRef.current?.click()}
-              className="origin-card flex cursor-pointer flex-col items-center justify-center gap-3 border-2 border-dashed border-originCerulean/40 bg-originMist/20 p-8 text-center transition hover:border-originDeep"
-            >
-              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-originMist/50 text-originDeep">
-                {busy ? <Loader2 className="h-6 w-6 animate-spin" /> : <Upload className="h-6 w-6" />}
-              </div>
-              <p className="text-sm font-semibold text-originInk">
-                {busy ? "Uploading to Supabase Storage..." : "Drop PDF resume here or click to upload"}
-              </p>
-              <p className="text-xs text-originSubtle">
-                Uploads PDF to Supabase Storage &amp; extracts text for agents.
-              </p>
+      {/* Main Split Builder: Structured Form (Left) + Genuine Compiled RenderCV PDF (Right) */}
+      <div className="grid items-start gap-6 lg:grid-cols-12">
+        {/* LEFT COLUMN: Formal RenderCV Theme + KB Assistant + Master Form */}
+        <div className="space-y-5 lg:col-span-7">
+          {/* Formal Template Selector */}
+          <div className="origin-card space-y-3 p-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-originInk">
+                1. Choose Formal RenderCV Template
+              </h2>
+              <span className="rounded-full bg-originMist/45 px-2.5 py-0.5 font-mono text-[10px] text-originDeep">
+                A4 · ATS Verified
+              </span>
             </div>
-
-            <div className="origin-card space-y-2 p-5">
-              <div className="origin-btn-mono text-originSlate">
-                Extracted Plain Text (Sent to AI Agents)
-              </div>
-              <textarea
-                rows={18}
-                value={resumeText}
-                onChange={(e) => setResumeText(e.target.value)}
-                className="w-full rounded-xl border border-originSlate/20 bg-originCanvas p-4 font-mono text-xs leading-relaxed text-originInk outline-none"
-              />
+            <div className="grid gap-2 sm:grid-cols-2">
+              {FORMAL_THEMES.map((t) => {
+                const selected = theme === t.value;
+                return (
+                  <button
+                    key={t.value}
+                    type="button"
+                    onClick={() => {
+                      setTheme(t.value);
+                      refreshPreview(formData, t.value, compactPreview);
+                    }}
+                    className={`rounded-xl border p-3 text-left transition ${
+                      selected
+                        ? "border-originDeep bg-originMist/30 ring-1 ring-originDeep"
+                        : "border-originMist bg-originCanvas hover:border-originCerulean"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-originInk">{t.label}</div>
+                    <div className="mt-0.5 text-[11px] text-originSubtle">{t.desc}</div>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          <div className="origin-card flex flex-col p-5 lg:col-span-7">
-            <div className="mb-3 flex items-center justify-between">
-              <span className="origin-btn-mono text-originSlate">
-                Embedded PDF Viewer (Supabase Storage)
-              </span>
-              {storagePdfUrl && (
-                <a
-                  href={storagePdfUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-xs font-medium text-originDeep"
-                >
-                  <Download className="h-3.5 w-3.5" /> Open Full PDF
-                </a>
-              )}
+          {/* Knowledge Base Projects & AI Suggestions Helper */}
+          <div className="origin-card space-y-3 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="flex items-center gap-1.5 text-sm font-semibold text-originInk">
+                <FolderGit2 className="h-4 w-4 text-originCerulean" />
+                Knowledge Base Projects &amp; Builder Assistant
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowKbPanel((v) => !v)}
+                className="text-xs font-medium text-originCerulean hover:underline"
+              >
+                {showKbPanel ? "Hide" : "Show"} ({kbProjects.length} KB project(s))
+              </button>
             </div>
-            {storagePdfUrl ? (
-              <iframe
-                src={storagePdfUrl}
-                title="Uploaded Resume PDF Viewer"
-                className="h-[440px] w-full rounded-xl border border-originMist bg-white sm:h-[740px]"
-              />
-            ) : (
-              <div className="flex h-[320px] items-center justify-center rounded-xl border border-dashed border-originMist text-xs text-originSlate sm:h-[740px]">
-                Upload a PDF on the left to view it here.
+
+            {showKbPanel && (
+              <div className="space-y-3">
+                {kbProjects.length === 0 ? (
+                  <p className="text-xs text-originSlate">
+                    No Knowledge Base projects found yet. Connect GitHub in{" "}
+                    <a href="/knowledge" className="font-medium text-originCerulean underline">
+                      Knowledge Base
+                    </a>{" "}
+                    to auto-import projects with repo links.
+                  </p>
+                ) : (
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {kbProjects.map((item) => {
+                      const ghUrl = extractGithubFromKb(item);
+                      return (
+                        <div
+                          key={item.id}
+                          className="origin-surface flex flex-col justify-between gap-2 p-3"
+                        >
+                          <div>
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="text-xs font-semibold text-originInk">
+                                {item.title}
+                              </span>
+                              {ghUrl && (
+                                <a
+                                  href={ghUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  title={ghUrl}
+                                  className="inline-flex shrink-0 items-center gap-1 text-[10px] font-medium text-originCerulean hover:underline"
+                                >
+                                  <Github className="h-3 w-3" /> GitHub
+                                </a>
+                              )}
+                            </div>
+                            <p className="mt-1 line-clamp-2 text-[11px] text-originSubtle">
+                              {item.content}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => addRawKbProject(item)}
+                            className="inline-flex items-center justify-center gap-1 rounded-full border border-originCerulean/30 bg-white px-3 py-1 text-[11px] font-medium text-originDeep hover:bg-originMist/40"
+                          >
+                            <Plus className="h-3 w-3" /> Add to Resume Projects
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {kbAdvice && (
+                  <div className="space-y-3 rounded-xl border border-originCerulean/25 bg-sky-50/60 p-4">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-originDeep">
+                      <Lightbulb className="h-3.5 w-3.5 text-originCerulean" />
+                      AI Suggestions from Your Knowledge Base
+                    </div>
+
+                    {kbAdvice.skills_to_add.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-medium text-originSubtle">
+                          Click to add KB-backed skills:
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {kbAdvice.skills_to_add.map((sk) => (
+                            <button
+                              key={sk}
+                              type="button"
+                              onClick={() => addSuggestedSkill(sk)}
+                              className="rounded-full border border-originCerulean/30 bg-white px-2.5 py-1 text-[11px] font-medium text-originDeep hover:bg-originDeep hover:text-white"
+                            >
+                              + {sk}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {kbAdvice.bullet_improvements.length > 0 && (
+                      <ul className="list-disc space-y-1 pl-4 text-xs text-originInk">
+                        {kbAdvice.bullet_improvements.map((tip, i) => (
+                          <li key={i}>{tip}</li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {kbAdvice.recommended_projects.length > 0 && (
+                      <div className="space-y-2">
+                        <div className="text-[11px] font-medium text-originSubtle">
+                          AI-Formatted KB Project Cards (click to insert with clickable link + metrics):
+                        </div>
+                        <div className="grid gap-2">
+                          {kbAdvice.recommended_projects.map((pr, idx) => (
+                            <div
+                              key={idx}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-originMist bg-white px-3 py-2 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <div className="truncate font-semibold text-originInk">
+                                  {pr.name}
+                                  {pr.github_url && (
+                                    <a
+                                      href={pr.github_url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="ml-2 font-normal text-originCerulean hover:underline"
+                                    >
+                                      GitHub ↗
+                                    </a>
+                                  )}
+                                </div>
+                                <div className="truncate text-[11px] text-originSubtle">
+                                  {pr.tech_stack}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => addStructuredAdviceProject(pr)}
+                                className="shrink-0 rounded-full bg-originDeep px-3 py-1 text-[11px] font-medium text-white hover:bg-originCerulean"
+                              >
+                                + Insert
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
-        </div>
-      )}
 
-      {/* TAB 2: Paste Plain Text */}
-      {activeTab === "text" && (
-        <div className="origin-card space-y-4 p-6">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="font-serif text-2xl font-normal text-originInk">
-                Paste Plain Text From Your Resume
-              </h2>
-              <p className="text-xs text-originSubtle">
-                Copy text directly from your PDF and save it as your active agent context.
-              </p>
-            </div>
-            <button
-              onClick={handleSavePlainText}
-              disabled={busy || !resumeText.trim()}
-              className="origin-pill origin-btn-mono flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
-            >
-              <Save className="h-4 w-4" />
-              Save &amp; Set Active for Agent
-            </button>
-          </div>
-          <textarea
-            rows={20}
-            value={resumeText}
-            onChange={(e) => setResumeText(e.target.value)}
-            placeholder="Paste plain text copied from your PDF resume..."
-            className="w-full rounded-xl border border-originSlate/25 bg-originCanvas p-4 font-mono text-xs leading-relaxed text-originInk outline-none focus:border-originDeep"
-          />
-        </div>
-      )}
-
-      {/* TAB 3: Overleaf-Style Split-Screen LaTeX Studio */}
-      {activeTab === "latex" && (
-        <div className="space-y-4">
-          <div className="origin-card flex flex-wrap items-center justify-between gap-3 p-4">
-            <div className="flex flex-wrap items-center gap-2">
+          {/* Section 2: Header & Contact Info */}
+          <div className="origin-card space-y-3 p-5">
+            <h2 className="text-sm font-semibold text-originInk">2. Header &amp; Contact Links</h2>
+            <div className="grid gap-3 sm:grid-cols-2">
               <input
-                ref={texInputRef}
-                type="file"
-                accept=".tex,.txt"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) handleTexFileUpload(f);
-                }}
+                value={formData.name}
+                onChange={(e) => updateField("name", e.target.value)}
+                placeholder="Full Name *"
+                className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
               />
+              <input
+                value={formData.headline}
+                onChange={(e) => updateField("headline", e.target.value)}
+                placeholder="Headline (e.g., AI/ML Engineer)"
+                className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                value={formData.location}
+                onChange={(e) => updateField("location", e.target.value)}
+                placeholder="Location (e.g., Chennai, India)"
+                className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                type="email"
+                value={formData.email}
+                onChange={(e) => updateField("email", e.target.value)}
+                placeholder="Email"
+                className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                value={formData.phone}
+                onChange={(e) => updateField("phone", e.target.value)}
+                placeholder="Phone (+91 9876543210)"
+                className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                value={formData.website}
+                onChange={(e) => updateField("website", e.target.value)}
+                placeholder="Portfolio Website URL"
+                className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                value={formData.github_username}
+                onChange={(e) => updateField("github_username", e.target.value)}
+                placeholder="GitHub Username (e.g., PR-HARIHARAN)"
+                className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                value={formData.linkedin_username}
+                onChange={(e) => updateField("linkedin_username", e.target.value)}
+                placeholder="LinkedIn Username (e.g., pr-hariharan)"
+                className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+              <input
+                value={formData.extra_links.join(", ")}
+                onChange={(e) =>
+                  updateField(
+                    "extra_links",
+                    e.target.value
+                      .split(",")
+                      .map((s) => s.trim())
+                      .filter(Boolean)
+                  )
+                }
+                placeholder="Extra Profile URLs comma-separated (e.g., https://leetcode.com/u/...)"
+                className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep sm:col-span-2"
+              />
+            </div>
+          </div>
+
+          {/* Section 3: Education */}
+          <div className="origin-card space-y-3 p-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-originInk">3. Education (Locked on Tailor)</h2>
               <button
                 type="button"
-                onClick={() => texInputRef.current?.click()}
-                className="origin-pill inline-flex items-center gap-1.5 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs font-medium text-originInk hover:border-originDeep"
+                onClick={() =>
+                  updateField("education", [
+                    ...formData.education,
+                    { institution: "", area: "", degree: "", date: "", location: "", highlights: [] },
+                  ])
+                }
+                className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-xs font-medium text-originDeep hover:bg-originMist"
               >
-                <FileText className="h-3.5 w-3.5" /> Upload .tex
+                <Plus className="h-3 w-3" /> Add Education
               </button>
-
-              {jobs.length > 0 && (
-                <div className="flex items-center gap-1.5">
-                  <select
-                    value={selectedJobId}
-                    onChange={(e) => setSelectedJobId(e.target.value)}
-                    className="max-w-[200px] rounded-full border border-originSlate/25 bg-originCanvas px-3 py-2 text-xs font-medium text-originInk outline-none"
-                  >
-                    {jobs.map((j) => (
-                      <option key={j.id} value={j.id}>
-                        {j.company} — {j.title}
-                      </option>
-                    ))}
-                  </select>
+            </div>
+            {formData.education.map((ed, idx) => (
+              <div key={idx} className="origin-surface space-y-2.5 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-[10px] uppercase text-originSlate">
+                    Education #{idx + 1}
+                  </span>
                   <button
                     type="button"
-                    onClick={handleTailorLatex}
-                    disabled={busy}
-                    className="origin-pill inline-flex items-center gap-1.5 rounded-full border border-originCerulean/40 bg-originMist/30 px-4 py-2 text-xs font-medium text-originDeep hover:bg-originMist/60 disabled:opacity-50"
+                    onClick={() =>
+                      updateField(
+                        "education",
+                        formData.education.filter((_, i) => i !== idx)
+                      )
+                    }
+                    className="text-originDanger hover:opacity-80"
+                    aria-label="Remove education"
                   >
-                    <Sparkles className="h-3.5 w-3.5" /> Tailor LaTeX
+                    <Trash2 className="h-3.5 w-3.5" />
                   </button>
                 </div>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={handleCompileOverleafPdf}
-                disabled={compiling}
-                className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originSuccess px-5 py-2 text-white disabled:opacity-50"
-              >
-                {compiling ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5 fill-current" />}
-                {compiling ? "Compiling A4 PDF..." : "Recompile PDF"}
-              </button>
-
-              <button
-                type="button"
-                onClick={handleIsolatedA4Print}
-                className="origin-pill inline-flex items-center gap-1.5 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs font-medium text-originInk hover:border-originDeep"
-              >
-                <Printer className="h-3.5 w-3.5" /> Print A4
-              </button>
-
-              <button
-                type="button"
-                onClick={handleSaveLatexAndPdf}
-                disabled={busy || compiling}
-                className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
-              >
-                <Save className="h-3.5 w-3.5" /> Save PDF &amp; Extract Text
-              </button>
-            </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <input
+                    value={ed.institution}
+                    onChange={(e) => updateEducation(idx, { institution: e.target.value })}
+                    placeholder="Institution / University"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none sm:col-span-2"
+                  />
+                  <input
+                    value={ed.degree}
+                    onChange={(e) => updateEducation(idx, { degree: e.target.value })}
+                    placeholder="Degree (e.g., B.Tech)"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                  />
+                  <input
+                    value={ed.area}
+                    onChange={(e) => updateEducation(idx, { area: e.target.value })}
+                    placeholder="Major / Area"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                  />
+                  <input
+                    value={ed.date}
+                    onChange={(e) => updateEducation(idx, { date: e.target.value })}
+                    placeholder="Dates (e.g., Sep 2023 - May 2027)"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                  />
+                  <input
+                    value={ed.location}
+                    onChange={(e) => updateEducation(idx, { location: e.target.value })}
+                    placeholder="Location"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                  />
+                </div>
+                <textarea
+                  rows={2}
+                  value={ed.highlights.join("\n")}
+                  onChange={(e) =>
+                    updateEducation(idx, { highlights: parseLinesToArray(e.target.value) })
+                  }
+                  placeholder="Highlights (1 per line: CGPA: 8.3/10, Coursework: DSA, ML, OS)"
+                  className="w-full rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                />
+              </div>
+            ))}
           </div>
 
-          <div className="grid items-start gap-6 lg:grid-cols-12">
-            {/* Left: Overleaf Code Editor */}
-            <div className="origin-card flex flex-col p-5 lg:col-span-6">
-              <div className="mb-3 flex items-center justify-between text-xs font-medium text-originSubtle">
-                <span>main.tex (never sent raw to daily/chat agents)</span>
-                <span className="rounded-full bg-originMist/45 px-2.5 py-0.5 font-mono text-[10px] text-originDeep">
-                  pdflatex · A4
-                </span>
-              </div>
-              <textarea
-                value={latexCode}
-                onChange={(e) => setLatexCode(e.target.value)}
-                spellCheck={false}
-                className="min-h-[420px] w-full flex-1 resize-y rounded-xl border border-originSlate/25 bg-originCanvas p-4 font-mono text-xs leading-relaxed text-originInk outline-none focus:border-originDeep sm:min-h-[760px]"
-              />
+          {/* Section 4: Experience */}
+          <div className="origin-card space-y-3 p-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-originInk">4. Experience (Locked on Tailor)</h2>
+              <button
+                type="button"
+                onClick={() =>
+                  updateField("experience", [
+                    ...formData.experience,
+                    { company: "", position: "", date: "", location: "", highlights: [] },
+                  ])
+                }
+                className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-xs font-medium text-originDeep hover:bg-originMist"
+              >
+                <Plus className="h-3 w-3" /> Add Experience
+              </button>
             </div>
-
-            {/* Right: Compiled PDF Viewer OR Instant Preview */}
-            <div className="origin-card flex flex-col p-5 lg:col-span-6">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <SegmentedControl
-                  size="sm"
-                  aria-label="Preview mode"
-                  value={previewMode}
-                  onValueChange={(val) => setPreviewMode(val as "pdf" | "instant")}
-                  items={[
-                    { value: "pdf", label: "Compiled PDF" },
-                    { value: "instant", label: "HTML Preview" },
-                  ]}
-                />
-
-                {activeViewerPdf && (
-                  <a
-                    href={activeViewerPdf}
-                    download={`${resumeName || "resume"}.pdf`}
-                    className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-[11px] font-medium text-originDeep"
+            {formData.experience.map((ex, idx) => (
+              <div key={idx} className="origin-surface space-y-2.5 p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[10px] uppercase text-originSlate">
+                    Experience #{idx + 1}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateField(
+                        "experience",
+                        formData.experience.filter((_, i) => i !== idx)
+                      )
+                    }
+                    className="text-originDanger hover:opacity-80"
+                    aria-label="Remove experience"
                   >
-                    <Download className="h-3 w-3" /> Download PDF
-                  </a>
-                )}
-              </div>
-
-              {previewMode === "pdf" && activeViewerPdf ? (
-                <iframe
-                  src={activeViewerPdf}
-                  title="Compiled A4 PDF Viewer"
-                  className="h-[440px] w-full rounded-xl border border-originMist bg-white sm:h-[760px]"
-                />
-              ) : (
-                <div ref={instantPreviewRef} className="max-h-[760px] overflow-y-auto">
-                  {previewMode === "pdf" && !activeViewerPdf && (
-                    <div className="mb-3 rounded-full border border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-originWarn">
-                      Click <strong>Recompile PDF</strong> above to render the genuine pdflatex A4 PDF here.
-                    </div>
-                  )}
-                  <LatexPreview latex={latexCode} />
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-              )}
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <input
+                    value={ex.company}
+                    onChange={(e) => updateExperience(idx, { company: e.target.value })}
+                    placeholder="Company"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                  />
+                  <input
+                    value={ex.position}
+                    onChange={(e) => updateExperience(idx, { position: e.target.value })}
+                    placeholder="Role / Position"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                  />
+                  <input
+                    value={ex.date}
+                    onChange={(e) => updateExperience(idx, { date: e.target.value })}
+                    placeholder="Dates (e.g., Apr 2025 - Sep 2025)"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                  />
+                  <input
+                    value={ex.location}
+                    onChange={(e) => updateExperience(idx, { location: e.target.value })}
+                    placeholder="Location (optional)"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                  />
+                </div>
+                <textarea
+                  rows={3}
+                  value={ex.highlights.join("\n")}
+                  onChange={(e) =>
+                    updateExperience(idx, { highlights: parseLinesToArray(e.target.value) })
+                  }
+                  placeholder="Impact bullets (1 per line; **bold** supported)"
+                  className="w-full rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                />
+              </div>
+            ))}
+          </div>
+
+          {/* Section 5: Projects (with Clickable GitHub & Live Links!) */}
+          <div className="origin-card space-y-3 p-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-originInk">
+                5. Projects (GitHub Links + Clean Inline Stack)
+              </h2>
+              <button
+                type="button"
+                onClick={() =>
+                  updateField("projects", [
+                    ...formData.projects,
+                    {
+                      name: "",
+                      github_url: "",
+                      live_url: "",
+                      tech_stack: "",
+                      date: "",
+                      summary: "",
+                      highlights: [],
+                    },
+                  ])
+                }
+                className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-xs font-medium text-originDeep hover:bg-originMist"
+              >
+                <Plus className="h-3 w-3" /> Add Project
+              </button>
             </div>
+            {formData.projects.map((pr, idx) => (
+              <div key={idx} className="origin-surface space-y-2.5 p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[10px] uppercase text-originSlate">
+                    Project #{idx + 1}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateField(
+                        "projects",
+                        formData.projects.filter((_, i) => i !== idx)
+                      )
+                    }
+                    className="text-originDanger hover:opacity-80"
+                    aria-label="Remove project"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <input
+                    value={pr.name}
+                    onChange={(e) => updateProject(idx, { name: e.target.value })}
+                    placeholder="Project Title"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs font-medium text-originInk outline-none sm:col-span-2"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={pr.github_url}
+                      onChange={(e) => updateProject(idx, { github_url: e.target.value })}
+                      placeholder="GitHub URL (https://github.com/...)"
+                      className="min-w-0 flex-1 rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                    />
+                    {pr.github_url.trim() && (
+                      <a
+                        href={
+                          /^https?:\/\//i.test(pr.github_url)
+                            ? pr.github_url
+                            : `https://${pr.github_url}`
+                        }
+                        target="_blank"
+                        rel="noreferrer"
+                        title="Open GitHub Repository"
+                        className="rounded-lg border border-originMist bg-white p-1.5 text-originCerulean hover:border-originDeep"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={pr.live_url}
+                      onChange={(e) => updateProject(idx, { live_url: e.target.value })}
+                      placeholder="Live / Demo URL (optional)"
+                      className="min-w-0 flex-1 rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                    />
+                    {pr.live_url.trim() && (
+                      <a
+                        href={
+                          /^https?:\/\//i.test(pr.live_url)
+                            ? pr.live_url
+                            : `https://${pr.live_url}`
+                        }
+                        target="_blank"
+                        rel="noreferrer"
+                        title="Open Live Link"
+                        className="rounded-lg border border-originMist bg-white p-1.5 text-originCerulean hover:border-originDeep"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                  </div>
+                  <input
+                    value={pr.tech_stack}
+                    onChange={(e) => updateProject(idx, { tech_stack: e.target.value })}
+                    placeholder="Tech Stack (e.g., Python, LangGraph, FastAPI)"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                  />
+                  <input
+                    value={pr.date}
+                    onChange={(e) => updateProject(idx, { date: e.target.value })}
+                    placeholder="Date / Year (optional, e.g., 2025)"
+                    className="rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                  />
+                </div>
+                <textarea
+                  rows={3}
+                  value={pr.highlights.join("\n")}
+                  onChange={(e) =>
+                    updateProject(idx, { highlights: parseLinesToArray(e.target.value) })
+                  }
+                  placeholder="Impact bullets (1 per line; **bold** supported)"
+                  className="w-full rounded-lg border border-originMist bg-white px-3 py-1.5 text-xs text-originInk outline-none"
+                />
+              </div>
+            ))}
+          </div>
+
+          {/* Section 6: Technical Skills */}
+          <div className="origin-card space-y-3 p-5">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-originInk">6. Technical Skills</h2>
+              <button
+                type="button"
+                onClick={() =>
+                  updateField("skills", [...formData.skills, { label: "", details: "" }])
+                }
+                className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-xs font-medium text-originDeep hover:bg-originMist"
+              >
+                <Plus className="h-3 w-3" /> Add Skill Row
+              </button>
+            </div>
+            {formData.skills.map((sk, idx) => (
+              <div key={idx} className="flex items-center gap-2">
+                <input
+                  value={sk.label}
+                  onChange={(e) => updateSkillRow(idx, { label: e.target.value })}
+                  placeholder="Category (e.g., Languages)"
+                  className="w-40 rounded-lg border border-originMist bg-originCanvas px-3 py-1.5 text-xs font-semibold text-originInk outline-none"
+                />
+                <input
+                  value={sk.details}
+                  onChange={(e) => updateSkillRow(idx, { details: e.target.value })}
+                  placeholder="Comma-separated skills..."
+                  className="min-w-0 flex-1 rounded-lg border border-originMist bg-originCanvas px-3 py-1.5 text-xs text-originInk outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateField(
+                      "skills",
+                      formData.skills.filter((_, i) => i !== idx)
+                    )
+                  }
+                  className="text-originDanger hover:opacity-80"
+                  aria-label="Remove skill category"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          {/* Section 7: Achievements & Certifications */}
+          <div className="origin-card space-y-3 p-5">
+            <h2 className="text-sm font-semibold text-originInk">
+              7. Achievements &amp; Certifications (Open Source contribution automatically placed first · Locked on Tailor)
+            </h2>
+            <textarea
+              rows={4}
+              value={formData.achievements_and_opensource.join("\n")}
+              onChange={(e) =>
+                updateField("achievements_and_opensource", parseLinesToArray(e.target.value))
+              }
+              placeholder="1 per line — add your Open Source contribution (automatically placed #1) plus achievements & certifications..."
+              className="w-full rounded-xl border border-originMist bg-originCanvas p-3 text-xs text-originInk outline-none focus:border-originDeep"
+            />
           </div>
         </div>
-      )}
+
+        {/* RIGHT COLUMN: Sticky Live Compiled RenderCV A4 PDF */}
+        <div className="origin-card flex flex-col p-5 lg:sticky lg:top-24 lg:col-span-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="origin-btn-mono text-originSlate">Live RenderCV A4 PDF</span>
+              <span
+                className={`rounded-full px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+                  previewPages === 1
+                    ? "bg-teal-50 text-originSuccess"
+                    : "bg-amber-50 text-originWarn"
+                }`}
+              >
+                {previewPages} {previewPages === 1 ? "Page (Fits A4)" : "Pages (Tighten!)"}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !compactPreview;
+                  setCompactPreview(next);
+                  refreshPreview(formData, theme, next);
+                }}
+                className={`rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
+                  compactPreview
+                    ? "border-originDeep bg-originDeep text-white"
+                    : "border-originMist bg-white text-originSubtle hover:text-originInk"
+                }`}
+              >
+                Compact Margins
+              </button>
+              {previewPdfUrl && (
+                <a
+                  href={previewPdfUrl}
+                  download={`${resumeName || "Master_Resume"}.pdf`}
+                  className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-[11px] font-medium text-originDeep hover:bg-originMist"
+                >
+                  <Download className="h-3 w-3" /> Download PDF
+                </a>
+              )}
+            </div>
+          </div>
+
+          {previewPdfUrl ? (
+            <iframe
+              src={previewPdfUrl}
+              title="Formal RenderCV A4 PDF Preview"
+              className="h-[540px] w-full rounded-xl border border-originMist bg-white sm:h-[740px]"
+            />
+          ) : (
+            <div className="flex h-[540px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-originMist bg-originCanvas/60 p-6 text-center text-xs text-originSlate sm:h-[740px]">
+              <FileText className="h-8 w-8 text-originCerulean/60" />
+              <p>
+                Fill in your Master Resume Form (or click <strong>Import Existing PDF</strong>) and click <strong>Preview PDF</strong> to inspect your RenderCV A4 output with clickable project links.
+              </p>
+            </div>
+          )}
+        </div>
+      </div>
 
       <PdfViewerModal
         target={popupTarget}
         compareOptions={resumes
-          .filter((r) => r.pdf_url || r.latex_content)
+          .filter((r) => r.pdf_url || r.latex_content?.trim().startsWith("{"))
           .map((r) => ({
             id: r.id,
             title: r.name,

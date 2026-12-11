@@ -16,7 +16,21 @@ from app.db import get_current_user_id, get_supabase
 from app.graphs.daily_pipeline import daily_pipeline_graph, manual_job_graph
 from app.graphs.github_kb_agent import github_kb_graph, list_github_repos
 from app.graphs.job_chat import stream_job_chat
-from app.graphs.resume_tailor import generate_resume_suggestions, resume_tailor_graph
+from app.graphs.resume_tailor import (
+    generate_resume_suggestions,
+    load_master_resume_record,
+    parse_resume_to_master_data,
+    resume_tailor_graph,
+    retrieve_kb_projects_tool,
+    suggest_kb_resume_advice,
+)
+from app.services.rendercv_builder import (
+    StructuredResumeData,
+    VALID_THEMES,
+    compile_rendercv_pdf,
+    serialize_master_cv,
+    structured_cv_to_text,
+)
 from app.services.embeddings import embed_document
 from app.services.user_keys import clear_user_key, get_effective_keys, get_user_keys_status, upsert_user_keys
 from app.services.vector_store import (
@@ -658,117 +672,6 @@ def delete_resume_version(resume_id: str, user_id: str = Depends(get_current_use
     return {"deleted": True}
 
 
-@app.post("/api/resumes/tailor-latex")
-def tailor_latex_resume(
-    payload: TailorLatexRequest,
-    user_id: str = Depends(get_current_user_id),
-):
-    """Explicitly tailor LaTeX resume code for a target job's missing ATS keywords."""
-    cfg = get_settings()
-    if not cfg.GROQ_API_KEY:
-        raise HTTPException(status_code=500, detail="GROQ_API_KEY not configured")
-    if not payload.latex_content.strip():
-        raise HTTPException(status_code=400, detail="LaTeX content is empty")
-
-    supabase = get_supabase()
-    keywords = list(payload.missing_keywords or [])
-    job_title = ""
-    company = ""
-
-    if payload.job_match_id:
-        job_resp = (
-            supabase.table("job_matches")
-            .select("title, company, missing_keywords")
-            .eq("id", payload.job_match_id)
-            .eq("user_id", user_id)
-            .single()
-            .execute()
-        )
-        if job_resp.data:
-            job_title = job_resp.data.get("title", "")
-            company = job_resp.data.get("company", "")
-            keywords = job_resp.data.get("missing_keywords") or keywords
-
-    from langchain_core.messages import HumanMessage, SystemMessage
-    from langchain_groq import ChatGroq
-
-    llm = ChatGroq(
-        api_key=cfg.GROQ_API_KEY,
-        model="openai/gpt-oss-120b",
-        temperature=0.2,
-    )
-    resp = llm.invoke(
-        [
-            SystemMessage(
-                content=(
-                    "You are an expert LaTeX resume editor. Return ONLY valid LaTeX source code (no markdown fences). "
-                    "Do NOT modify Education, Experience, Achievements, Open Source, or Projects sections. "
-                    "ONLY update the Skills section to add missing ATS keywords that are truthful to the candidate's background, "
-                    "preserving the exact LaTeX template structure and 1-page A4 fit."
-                )
-            ),
-            HumanMessage(
-                content=(
-                    f"Target Role: {job_title} at {company}\n"
-                    f"Missing ATS Keywords to weave in where truthful: {', '.join(keywords)}\n\n"
-                    f"Original LaTeX:\n{payload.latex_content[:12000]}"
-                )
-            ),
-        ]
-    )
-    tailored = str(resp.content).strip()
-    tailored = re.sub(r"^```(?:latex|tex)?\s*", "", tailored)
-    tailored = re.sub(r"\s*```$", "", tailored)
-    return {
-        "tailored_latex": tailored,
-        "extracted_text": _strip_latex_to_text(tailored),
-    }
-
-
-class CompileLatexRequest(BaseModel):
-    latex_content: str
-
-
-@app.post("/api/resumes/compile-latex")
-async def compile_latex_to_pdf(
-    payload: CompileLatexRequest,
-    user_id: str = Depends(get_current_user_id),
-):
-    """Compile LaTeX source into a real A4 PDF using LaTeX-on-HTTP (Overleaf-style)."""
-    if not payload.latex_content.strip():
-        raise HTTPException(status_code=400, detail="LaTeX content is empty")
-
-    import httpx
-
-    api_url = "https://latex.ytotech.com/builds/sync"
-    req_body = {
-        "compiler": "pdflatex",
-        "resources": [
-            {
-                "main": True,
-                "content": payload.latex_content,
-            }
-        ],
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(api_url, json=req_body)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"LaTeX compiler unreachable: {exc}") from exc
-
-    if not resp.is_success:
-        detail = resp.text[:1500]
-        try:
-            err_json = resp.json()
-            detail = err_json.get("logs") or err_json.get("error") or detail
-        except Exception:
-            pass
-        raise HTTPException(status_code=422, detail=f"LaTeX compilation failed:\n{detail}")
-
-    return Response(content=resp.content, media_type="application/pdf")
-
-
 # --- Jobs & Application Answers ---
 @app.get("/api/jobs")
 def list_jobs(
@@ -854,6 +757,7 @@ def get_job_detail(job_id: str, user_id: str = Depends(get_current_user_id)):
 class TailorStreamRequest(BaseModel):
     skills_to_add: list[str] = []
     skills_to_remove: list[str] = []
+    theme: str = "engineeringresumes"
 
 
 @app.post("/api/jobs/{job_id}/resume-suggestions")
@@ -868,11 +772,13 @@ async def stream_tailor_resume_for_job(
     payload: TailorStreamRequest | None = None,
     user_id: str = Depends(get_current_user_id),
 ):
-    """Run LangGraph DAG + Reflection loop to edit Skills, verify groundedness/learnability, check 1-page A4 fit, and store mapped resume."""
+    """Run LangGraph + RenderCV formal ATS pipeline: lock Master Resume, retrieve KB projects, tailor skills/projects, check A4 fit, and store PDF."""
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
     skills_to_add = (payload.skills_to_add if payload else []) or []
     skills_to_remove = (payload.skills_to_remove if payload else []) or []
+    raw_theme = (payload.theme if payload else "engineeringresumes") or "engineeringresumes"
+    theme = raw_theme if raw_theme in VALID_THEMES else "engineeringresumes"
 
     def emit(event: dict) -> None:
         loop.call_soon_threadsafe(queue.put_nowait, event)
@@ -883,18 +789,22 @@ async def stream_tailor_resume_for_job(
                 {
                     "user_id": user_id,
                     "job_match_id": job_id,
+                    "theme": theme,
                     "skills_to_add": skills_to_add,
                     "skills_to_remove": skills_to_remove,
                     "job_match": {},
-                    "base_latex": "",
+                    "master_cv": None,
+                    "base_resume_text": "",
+                    "kb_projects": [],
                     "grounding_context": "",
                     "suggestions": [],
-                    "tailored_latex": "",
+                    "structured_cv": {},
+                    "pdf_bytes": None,
+                    "typst_source": "",
                     "grounded_score": "",
                     "critique": "",
                     "a4_fit": False,
                     "page_count": 0,
-                    "pdf_bytes": None,
                     "revision_count": 0,
                     "saved_resume": {},
                 },
@@ -903,7 +813,7 @@ async def stream_tailor_resume_for_job(
             emit({
                 "step": "complete",
                 "status": "done",
-                "message": "Tailored A4 resume verified, built, and mapped to this job session!",
+                "message": "FAANG ATS A4 resume built from your KB projects, verified, and mapped to this job!",
                 "saved_resume": res.get("saved_resume"),
             })
         except Exception as exc:
@@ -1696,115 +1606,189 @@ def delete_resume_version(resume_id: str, user_id: str = Depends(get_current_use
     return {"deleted": True}
 
 
-@app.post("/api/resumes/tailor-latex")
-def tailor_latex_resume(
-    payload: TailorLatexRequest,
-    user_id: str = Depends(get_current_user_id),
-):
-    """Explicitly tailor LaTeX resume code for a target job's missing ATS keywords."""
-    cfg = get_settings()
-    if not cfg.GROQ_API_KEY:
-        raise HTTPException(status_code=500, detail="GROQ_API_KEY not configured")
-    if not payload.latex_content.strip():
-        raise HTTPException(status_code=400, detail="LaTeX content is empty")
+# --- Master Resume (RenderCV Formal ATS Workflow) ---
+class MasterResumeSaveRequest(BaseModel):
+    name: str = "Master Resume"
+    theme: str = "engineeringresumes"
+    data: StructuredResumeData
 
+
+class RenderCVPreviewRequest(BaseModel):
+    data: StructuredResumeData
+    theme: str = "engineeringresumes"
+    compact: bool = False
+
+
+@app.get("/api/resumes/master")
+def get_master_resume(user_id: str = Depends(get_current_user_id)):
+    """Load structured Master Resume JSON (if saved), theme, signed PDF URL, and KB project entries."""
     supabase = get_supabase()
-    keywords = list(payload.missing_keywords or [])
-    job_title = ""
-    company = ""
+    master_data, theme, row, plain_text = load_master_resume_record(user_id)
+    pdf_url = None
+    if row and row.get("pdf_storage_path"):
+        try:
+            signed = supabase.storage.from_("resumes").create_signed_url(
+                row["pdf_storage_path"], 3600
+            )
+            pdf_url = signed.get("signedURL") or signed.get("signedUrl")
+        except Exception as exc:
+            logger.warning("Signed URL error on master resume: %s", exc)
 
-    if payload.job_match_id:
-        job_resp = (
-            supabase.table("job_matches")
-            .select("title, company, missing_keywords")
-            .eq("id", payload.job_match_id)
-            .eq("user_id", user_id)
-            .single()
-            .execute()
-        )
-        if job_resp.data:
-            job_title = job_resp.data.get("title", "")
-            company = job_resp.data.get("company", "")
-            keywords = job_resp.data.get("missing_keywords") or keywords
-
-    from langchain_core.messages import HumanMessage, SystemMessage
-    from langchain_groq import ChatGroq
-
-    llm = ChatGroq(
-        api_key=cfg.GROQ_API_KEY,
-        model="openai/gpt-oss-120b",
-        temperature=0.2,
+    kb_projects = retrieve_kb_projects_tool.invoke(
+        {"user_id": user_id, "job_query": "", "top_k": 15}
     )
-    resp = llm.invoke(
-        [
-            SystemMessage(
-                content=(
-                    "You are an expert LaTeX resume editor. Return ONLY valid LaTeX source code (no markdown fences). "
-                    "Do NOT modify Education, Experience, Achievements, Open Source, or Projects sections. "
-                    "ONLY update the Skills section to add missing ATS keywords that are truthful to the candidate's background, "
-                    "preserving the exact LaTeX template structure and 1-page A4 fit."
-                )
-            ),
-            HumanMessage(
-                content=(
-                    f"Target Role: {job_title} at {company}\n"
-                    f"Missing ATS Keywords to weave in where truthful: {', '.join(keywords)}\n\n"
-                    f"Original LaTeX:\n{payload.latex_content[:12000]}"
-                )
-            ),
-        ]
-    )
-    tailored = str(resp.content).strip()
-    tailored = re.sub(r"^```(?:latex|tex)?\s*", "", tailored)
-    tailored = re.sub(r"\s*```$", "", tailored)
+
     return {
-        "tailored_latex": tailored,
-        "extracted_text": _strip_latex_to_text(tailored),
+        "has_master_cv": master_data is not None,
+        "name": (row or {}).get("name") or "Master Resume",
+        "theme": theme,
+        "data": master_data.model_dump() if master_data else None,
+        "pdf_url": pdf_url,
+        "extracted_text": plain_text,
+        "kb_projects": kb_projects,
     }
 
 
-class CompileLatexRequest(BaseModel):
-    latex_content: str
-
-
-@app.post("/api/resumes/compile-latex")
-async def compile_latex_to_pdf(
-    payload: CompileLatexRequest,
+@app.put("/api/resumes/master")
+def save_master_resume(
+    payload: MasterResumeSaveRequest,
     user_id: str = Depends(get_current_user_id),
 ):
-    """Compile LaTeX source into a real A4 PDF using LaTeX-on-HTTP (Overleaf-style)."""
-    if not payload.latex_content.strip():
-        raise HTTPException(status_code=400, detail="LaTeX content is empty")
-
-    import httpx
-
-    api_url = "https://latex.ytotech.com/builds/sync"
-    req_body = {
-        "compiler": "pdflatex",
-        "resources": [
-            {
-                "main": True,
-                "content": payload.latex_content,
-            }
-        ],
-    }
+    """Save structured Master Resume Form, compile formal RenderCV A4 PDF, upload to Storage, and set active."""
+    supabase = get_supabase()
+    theme = payload.theme if payload.theme in VALID_THEMES else "engineeringresumes"
 
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(api_url, json=req_body)
+        pdf_bytes, typst_src, pages = compile_rendercv_pdf(
+            payload.data, theme=theme, compact=False, auto_fit_one_page=True
+        )
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"LaTeX compiler unreachable: {exc}") from exc
+        raise HTTPException(status_code=422, detail=f"RenderCV build error: {exc}") from exc
 
-    if not resp.is_success:
-        detail = resp.text[:1500]
+    resume_id = str(uuid.uuid4())
+    pdf_path = f"{user_id}/{resume_id}.pdf"
+    typ_path = f"{user_id}/{resume_id}.typ"
+    try:
+        supabase.storage.from_("resumes").upload(
+            pdf_path, pdf_bytes, {"content-type": "application/pdf"}
+        )
+    except Exception as exc:
+        logger.warning("Master PDF upload failed: %s", exc)
+        pdf_path = None
+
+    try:
+        supabase.storage.from_("resumes").upload(
+            typ_path, typst_src.encode("utf-8"), {"content-type": "text/plain; charset=utf-8"}
+        )
+    except Exception as exc:
+        logger.warning("Master Typst upload failed: %s", exc)
+        typ_path = None
+
+    plain_text = structured_cv_to_text(payload.data)
+    serialized = serialize_master_cv(payload.data, theme=theme)
+
+    supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
+
+    insert_res = (
+        supabase.table("resumes")
+        .insert(
+            {
+                "id": resume_id,
+                "user_id": user_id,
+                "name": (payload.name or "Master Resume").strip()[:120],
+                "pdf_storage_path": pdf_path,
+                "tex_storage_path": typ_path,
+                "latex_content": serialized,
+                "extracted_text": plain_text,
+                "is_active": True,
+            }
+        )
+        .execute()
+    )
+
+    if plain_text:
+        supabase.table("user_profiles").update(
+            {
+                "resume_text": plain_text,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ).eq("user_id", user_id).execute()
+
+    saved_row = insert_res.data[0]
+    saved_row["pdf_url"] = None
+    if pdf_path:
         try:
-            err_json = resp.json()
-            detail = err_json.get("logs") or err_json.get("error") or detail
-        except Exception:
-            pass
-        raise HTTPException(status_code=422, detail=f"LaTeX compilation failed:\n{detail}")
+            signed = supabase.storage.from_("resumes").create_signed_url(pdf_path, 3600)
+            saved_row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
+        except Exception as exc:
+            logger.warning("Signed URL error after saving Master Resume: %s", exc)
 
-    return Response(content=resp.content, media_type="application/pdf")
+    return {"resume": saved_row, "page_count": pages, "theme": theme}
+
+
+@app.post("/api/resumes/render-preview")
+def render_rendercv_preview(
+    payload: RenderCVPreviewRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Compile structured Master Resume Form to formal RenderCV A4 PDF bytes in-process (<0.3s)."""
+    theme = payload.theme if payload.theme in VALID_THEMES else "engineeringresumes"
+    try:
+        pdf_bytes, _typ, pages = compile_rendercv_pdf(
+            payload.data, theme=theme, compact=payload.compact, auto_fit_one_page=True
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"RenderCV preview error: {exc}") from exc
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "X-Page-Count": str(pages),
+            "Access-Control-Expose-Headers": "X-Page-Count",
+        },
+    )
+
+
+@app.post("/api/resumes/prefill-master")
+async def prefill_master_resume_form(
+    pdf_file: UploadFile | None = File(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Parse an uploaded PDF (or existing extracted resume text) into structured Form JSON using Groq + KB project URLs."""
+    raw_text = ""
+    if pdf_file is not None:
+        raw_bytes = await pdf_file.read()
+        if raw_bytes:
+            raw_text = _extract_text_from_bytes(pdf_file.filename or "resume.pdf", raw_bytes).strip()
+
+    if not raw_text:
+        _master, _theme, _row, existing_text = load_master_resume_record(user_id)
+        raw_text = existing_text
+
+    if not raw_text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="No resume text or PDF provided to extract from.",
+        )
+
+    try:
+        parsed = parse_resume_to_master_data(user_id, raw_text)
+        return {"data": parsed.model_dump()}
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Auto-fill failed: {exc}") from exc
+
+
+@app.post("/api/resumes/kb-suggestions")
+def get_kb_resume_builder_suggestions(
+    payload: StructuredResumeData,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Suggest missing projects, skills, and bullet improvements grounded in the user's Knowledge Base."""
+    try:
+        return suggest_kb_resume_advice(user_id, payload)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"KB suggestion error: {exc}") from exc
 
 
 # --- Encrypted Per-User BYOK API Keys ---

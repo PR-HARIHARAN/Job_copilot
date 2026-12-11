@@ -24,6 +24,7 @@ import {
   streamJobChat,
   streamTailorResume,
   type ChatToolEvent,
+  type RenderCVTheme,
   type TailorEvent,
 } from "@/lib/api";
 import type {
@@ -74,6 +75,7 @@ export default function JobCopilotPage() {
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
 
   const [tailoring, setTailoring] = useState(false);
+  const [resumeTheme, setResumeTheme] = useState<RenderCVTheme>("engineeringresumes");
   const [tailorEvents, setTailorEvents] = useState<TailorEvent[]>([]);
 
   const [input, setInput] = useState("");
@@ -200,12 +202,18 @@ export default function JobCopilotPage() {
     setTailoring(true);
     setTailorEvents([]);
     try {
-      await streamTailorResume(id, skillsToAdd, skillsToRemove, (evt) => {
-        setTailorEvents((prev) => [...prev, evt]);
-        if (evt.saved_resume) {
-          setMappedResume(evt.saved_resume);
-        }
-      });
+      await streamTailorResume(
+        id,
+        skillsToAdd,
+        skillsToRemove,
+        (evt) => {
+          setTailorEvents((prev) => [...prev, evt]);
+          if (evt.saved_resume) {
+            setMappedResume(evt.saved_resume);
+          }
+        },
+        resumeTheme
+      );
     } catch (err) {
       setTailorEvents((prev) => [
         ...prev,
@@ -338,30 +346,44 @@ export default function JobCopilotPage() {
           </div>
         </div>
 
-        {/* Resume Suggestions & LangGraph Tailored A4 Resume Builder */}
+        {/* Resume Suggestions & RenderCV FAANG ATS A4 Resume Builder */}
         <div className="origin-card space-y-4 p-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="flex items-center gap-1.5 text-sm font-semibold text-originInk">
                 <FileText className="h-4 w-4 text-originCerulean" />
-                Resume Suggestions &amp; A4 Builder
+                FAANG ATS Resume Builder (RenderCV + KB Projects)
               </h2>
               <p className="text-xs text-originSubtle">
-                Select skills to add or remove · verified for 1-page A4 fit.
+                Locks your Master Resume &amp; swaps JD-matched KB Projects (with links) &amp; Skills · 1-page A4 PDF.
               </p>
             </div>
-            <button
-              onClick={handleMakeResumeChanges}
-              disabled={tailoring}
-              className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-4 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
-            >
-              {tailoring ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Wand2 className="h-3.5 w-3.5" />
-              )}
-              {tailoring ? "Tailoring & Checking A4..." : "Make Changes & Build A4"}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Formal RenderCV Template"
+                value={resumeTheme}
+                onChange={(e) => setResumeTheme(e.target.value as RenderCVTheme)}
+                className="rounded-full border border-originSlate/25 bg-originCanvas px-3 py-2 text-xs font-medium text-originInk outline-none focus:border-originDeep"
+              >
+                <option value="engineeringresumes">FAANG ATS (EngineeringResumes)</option>
+                <option value="engineeringclassic">FAANG Classic Blue (EngineeringClassic)</option>
+                <option value="classic">Formal Executive (Classic)</option>
+                <option value="sb2nov">Google / SWE Classic (sb2nov)</option>
+                <option value="harvard">Harvard Formal (Harvard)</option>
+              </select>
+              <button
+                onClick={handleMakeResumeChanges}
+                disabled={tailoring}
+                className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-4 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
+              >
+                {tailoring ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3.5 w-3.5" />
+                )}
+                {tailoring ? "Building FAANG PDF..." : "Build Tailored A4 PDF"}
+              </button>
+            </div>
           </div>
 
           {loadingSuggestions ? (

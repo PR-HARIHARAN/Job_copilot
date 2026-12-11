@@ -3,6 +3,17 @@ from fastapi.testclient import TestClient
 from app.main import _extract_text_from_bytes, _strip_latex_to_text, app
 from app.graphs.daily_pipeline import _detect_ats
 from app.services.emailer import build_digest_html, send_daily_digest_email
+from app.services.rendercv_builder import (
+    StructuredEducation,
+    StructuredExperience,
+    StructuredProject,
+    StructuredResumeData,
+    StructuredSkillRow,
+    VALID_THEMES,
+    compile_rendercv_pdf,
+    parse_master_cv,
+    serialize_master_cv,
+)
 from app.services.user_keys import UserRuntimeKeys, decrypt_secret, encrypt_secret, mask_secret
 from app.services.vector_store import (
     delete_kb_vectors,
@@ -147,6 +158,165 @@ def test_emailer_gmail_smtp_routing():
 def test_keys_route_requires_auth():
     res = client.get("/api/keys")
     assert res.status_code == 401
+
+
+def test_upstash_project_only_filter():
+    query_resp = MagicMock()
+    query_resp.raise_for_status.return_value = None
+    query_resp.json.return_value = {
+        "result": [
+            {
+                "id": "kb-story",
+                "score": 0.95,
+                "metadata": {"title": "Prod Failure", "category": "failure", "content": "Rollback story"},
+            },
+            {
+                "id": "kb-proj",
+                "score": 0.89,
+                "metadata": {"title": "Agentic Travel", "category": "project", "content": "LangGraph + FastAPI"},
+            },
+        ]
+    }
+    with patch("app.services.vector_store.httpx.post", return_value=query_resp):
+        projects = query_kb_vectors(
+            "https://test-vector.upstash.io",
+            "tok_123",
+            "user-1",
+            [0.1] * 512,
+            top_k=3,
+            category_filter="project",
+        )
+    assert len(projects) == 1
+    assert projects[0]["category"] == "project"
+    assert projects[0]["title"] == "Agentic Travel"
+
+
+def test_rendercv_faang_pdf_build():
+    data = StructuredResumeData(
+        name="Alex Candidate",
+        headline="AI Engineer",
+        email="alex@example.com",
+        phone="+1 415 555 0100",
+        github_username="alexdev",
+        education=[
+            StructuredEducation(
+                institution="State University",
+                area="Computer Science",
+                degree="B.S.",
+                date="2022 - 2026",
+            ),
+            StructuredEducation(
+                institution="Ramya Senior Sec School",
+                degree="HSC",
+                area="",
+                date="2020 - 2022",
+            ),
+        ],
+        experience=[
+            StructuredExperience(
+                company="Acme AI",
+                position="SWE Intern",
+                date="May 2025 - Aug 2025",
+                highlights=["Cut inference latency by 40% using FastAPI."],
+            ),
+            StructuredExperience(company="", position=""),
+        ],
+        projects=[
+            StructuredProject(
+                name="Job Copilot",
+                github_url="https://github.com/alexdev/job-copilot",
+                tech_stack="Python, LangGraph, RenderCV",
+                date="2025",
+                highlights=[
+                    "Automated JD matching and FAANG A4 PDF tailoring using Upstash Vector RAG.",
+                    "Reduced end-to-end tailor latency by 65% by locking Master Resume JSON.",
+                ],
+            ),
+            StructuredProject(
+                name="End-to-End MLOps Pipeline",
+                github_url="https://github.com/alexdev/mlops",
+                tech_stack="Docker, MLflow, AWS ECR, GitHub Actions",
+                highlights=[
+                    "Containerized training stages and tracked 50+ experiments in MLflow.",
+                    "Automated ECR/EC2 deployments via CI/CD workflows.",
+                ],
+            ),
+        ],
+        achievements_and_opensource=[
+            "Completed Intel Industrial Training on cloud engineering workflows.",
+            "Rank 446 in Amazon ML Summer Challenge across 20k+ participants.",
+            "Earned Machine Learning Specialization (Coursera, Andrew Ng).",
+            "Open-source contribution: Fixed label slicing bug in Pandas (GitHub Issue #63311).",
+        ],
+        skills=[
+            StructuredSkillRow(label="Languages", details="Python, TypeScript, SQL, JavaScript"),
+            StructuredSkillRow(label="Backend & Systems", details="FastAPI, REST APIs, Docker, CI/CD"),
+            StructuredSkillRow(label="AI & ML", details="LangGraph, LangChain, PyTorch, RAG, MLflow"),
+        ],
+    )
+    for th in VALID_THEMES:
+        pdf_bytes, typst_src, pages = compile_rendercv_pdf(data, theme=th, auto_fit_one_page=True)
+        assert pdf_bytes.startswith(b"%PDF")
+        assert pages == 1, f"{th} overflowed to {pages} pages"
+
+    _, typst_src, _ = compile_rendercv_pdf(data, theme="classic", auto_fit_one_page=True)
+    assert "== Achievements & Certifications" in typst_src
+    ach_section = typst_src.split("== Achievements & Certifications", 1)[1]
+    assert ach_section.index("Open-source contribution") < ach_section.index("Intel Industrial Training")
+    assert "Alex Candidate" in typst_src
+    assert "https://github.com/alexdev/job-copilot" in typst_src
+    assert "Tech Stack: Python, LangGraph, RenderCV" in typst_src
+
+    serialized = serialize_master_cv(data, theme="classic")
+    parsed = parse_master_cv(serialized)
+    assert parsed is not None
+    parsed_data, parsed_theme = parsed
+    assert parsed_theme == "classic"
+    assert parsed_data.projects[0].github_url == "https://github.com/alexdev/job-copilot"
+
+    from app.graphs.resume_tailor import TailoredDeltaOutput, _invoke_json
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    delta = TailoredDeltaOutput.model_validate(
+        {
+            "headline": None,
+            "projects": [
+                {
+                    "name": "Proj",
+                    "github_url": None,
+                    "live_url": None,
+                    "tech_stack": ["Python", "LangChain", "LangGraph", "LLMs"],
+                    "date": None,
+                    "summary": None,
+                    "highlights": "Built RAG chatbot cutting latency by 40%.",
+                }
+            ],
+            "skills": [{"label": "Languages", "details": ["Python", "SQL"]}],
+        }
+    )
+    assert delta.headline == ""
+    assert delta.projects[0].github_url == ""
+    assert delta.projects[0].live_url == ""
+    assert delta.projects[0].tech_stack == "Python, LangChain, LangGraph, LLMs"
+    assert delta.projects[0].highlights == ["Built RAG chatbot cutting latency by 40%."]
+    assert delta.skills[0].details == "Python, SQL"
+
+    # Verify agent self-repair loop recovers from invalid JSON on attempt 1
+    bad_resp = MagicMock()
+    bad_resp.content = '{"headline": "AI Intern", "projects": "broken_not_a_list", "skills": []}'
+    good_resp = MagicMock()
+    good_resp.content = '{"headline": "AI Intern", "projects": [{"name": "Fix", "tech_stack": "Python"}], "skills": [{"label": "Lang", "details": "Python"}]}'
+    bound_llm = MagicMock()
+    bound_llm.invoke.side_effect = [bad_resp, good_resp]
+    fake_llm = MagicMock()
+    fake_llm.bind.return_value = bound_llm
+    repaired = _invoke_json(
+        fake_llm,
+        TailoredDeltaOutput,
+        [SystemMessage(content="sys"), HumanMessage(content="usr")],
+    )
+    assert repaired.projects[0].name == "Fix"
+    assert bound_llm.invoke.call_count == 2
 
 
 def test_extract_text_from_tex_and_txt():

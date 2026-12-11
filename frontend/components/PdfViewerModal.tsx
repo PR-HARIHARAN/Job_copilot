@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Columns2, Download, ExternalLink, FileText, Loader2, X } from "lucide-react";
 import { Button, Glass } from "glisse";
-import { compileLatexToPdf } from "@/lib/api";
+import { renderRendercvPreview, type RenderCVTheme, type StructuredResumeData } from "@/lib/api";
 
 export interface PdfViewerTarget {
   id?: string;
@@ -26,21 +26,35 @@ function useResolvedPdf(target: PdfViewerTarget | null) {
 
     if (!target) return;
 
-    if (!target.pdfUrl && target.latexContent?.trim()) {
-      setLoading(true);
-      compileLatexToPdf(target.latexContent)
-        .then((blob) => {
-          if (!active) return;
-          createdUrl = URL.createObjectURL(blob);
-          setBlobUrl(createdUrl);
-        })
-        .catch((err) => {
-          if (!active) return;
-          setError((err as Error).message);
-        })
-        .finally(() => {
-          if (active) setLoading(false);
-        });
+    if (!target.pdfUrl && target.latexContent?.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(target.latexContent) as {
+          format?: string;
+          theme?: RenderCVTheme;
+          data?: StructuredResumeData;
+        };
+        if (parsed.format === "rendercv_master_v1" && parsed.data) {
+          setLoading(true);
+          renderRendercvPreview({
+            data: parsed.data,
+            theme: parsed.theme || "engineeringresumes",
+          })
+            .then(({ blob }) => {
+              if (!active) return;
+              createdUrl = URL.createObjectURL(blob);
+              setBlobUrl(createdUrl);
+            })
+            .catch((err) => {
+              if (!active) return;
+              setError((err as Error).message);
+            })
+            .finally(() => {
+              if (active) setLoading(false);
+            });
+        }
+      } catch {
+        setError("Stored resume has no PDF preview available.");
+      }
     }
 
     return () => {
@@ -72,7 +86,7 @@ function PdfPane({
       {loading ? (
         <div className="flex h-full flex-col items-center justify-center gap-3 text-sm font-medium text-originDeep">
           <Loader2 className="h-7 w-7 animate-spin text-originCerulean" />
-          <span>Compiling A4 PDF via pdflatex...</span>
+          <span>Rendering formal A4 PDF via RenderCV...</span>
         </div>
       ) : error ? (
         <div className="flex h-full items-center justify-center p-6 text-center text-xs font-medium text-originDanger">
