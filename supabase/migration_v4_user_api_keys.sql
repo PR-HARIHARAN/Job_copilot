@@ -3,6 +3,7 @@
 create table if not exists public.user_api_keys (
   user_id uuid primary key references auth.users(id) on delete cascade,
   groq_api_key_enc text not null default '',
+  groq_model text not null default 'openai/gpt-oss-120b',
   tavily_api_key_enc text not null default '',
   voyage_api_key_enc text not null default '',
   apify_api_token_enc text not null default '',
@@ -20,6 +21,8 @@ alter table public.user_api_keys
   add column if not exists upstash_vector_rest_url text not null default '';
 alter table public.user_api_keys
   add column if not exists upstash_vector_rest_token_enc text not null default '';
+alter table public.user_api_keys
+  add column if not exists groq_model text not null default 'openai/gpt-oss-120b';
 
 alter table public.user_api_keys enable row level security;
 

@@ -269,6 +269,7 @@ export default function JobCopilotPage() {
         <SegmentedControl
           size="md"
           aria-label="Workspace view"
+          className="max-w-full [--lg-tab-width:clamp(118px,40vw,156px)]"
           value={mobilePane}
           onValueChange={(val) => setMobilePane(val as "workspace" | "chat")}
           items={[
@@ -294,7 +295,7 @@ export default function JobCopilotPage() {
               {job.match_score}% Match
             </span>
           </div>
-          <h1 className="font-serif text-3xl font-normal leading-tight tracking-tight text-originInk">
+          <h1 className="font-serif text-2xl font-normal leading-tight tracking-tight text-originInk sm:text-3xl">
             {job.title}
           </h1>
           <p className="mt-1 text-xs font-medium text-originSlate">
@@ -604,7 +605,7 @@ export default function JobCopilotPage() {
 
       {/* Right Pane: Cerulean-Header Streaming Chat */}
       <div
-        className={`origin-card flex h-[calc(100dvh-210px)] min-h-[440px] flex-col overflow-hidden lg:sticky lg:top-24 lg:col-span-6 lg:h-[calc(100vh-140px)] ${
+        className={`origin-card flex h-[calc(100dvh-230px)] min-h-[400px] flex-col overflow-hidden lg:sticky lg:top-24 lg:col-span-6 lg:h-[calc(100vh-140px)] ${
           mobilePane === "chat" ? "flex" : "hidden lg:flex"
         }`}
       >

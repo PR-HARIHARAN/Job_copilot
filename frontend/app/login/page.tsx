@@ -3,9 +3,8 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
-  Mail,
-  Chrome,
   Lock,
+  Mail,
   ArrowRight,
   Github,
   Eye,
@@ -16,7 +15,7 @@ import {
 import { SegmentedControl } from "glisse";
 import { supabase } from "@/lib/supabase";
 
-type AuthMode = "signin" | "signup" | "magic" | "forgot";
+type AuthMode = "signin" | "signup" | "forgot";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -29,7 +28,7 @@ export default function LoginPage() {
 
   const [sentMessage, setSentMessage] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [oauthLoading, setOauthLoading] = useState<"github" | "google" | null>(null);
+  const [oauthLoading, setOauthLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -130,19 +129,6 @@ export default function LoginPage() {
     else setSentMessage("Confirmation link resent. Please check your inbox and spam folder.");
   }
 
-  async function handleMagicLink(e: React.FormEvent) {
-    e.preventDefault();
-    setLoading(true);
-    setError(null);
-    const { error: err } = await supabase.auth.signInWithOtp({
-      email: email.trim(),
-      options: { emailRedirectTo: `${window.location.origin}/auth/callback` },
-    });
-    setLoading(false);
-    if (err) setError(err.message);
-    else setSentMessage("We sent a one-click sign-in link to your inbox.");
-  }
-
   async function handleForgotPassword(e: React.FormEvent) {
     e.preventDefault();
     setLoading(true);
@@ -155,33 +141,33 @@ export default function LoginPage() {
     else setSentMessage("Password reset instructions have been sent to your email.");
   }
 
-  async function handleOAuthLogin(provider: "github" | "google") {
+  async function handleGithubLogin() {
     setError(null);
-    setOauthLoading(provider);
+    setOauthLoading(true);
     const { error: err } = await supabase.auth.signInWithOAuth({
-      provider,
+      provider: "github",
       options: {
         redirectTo: `${window.location.origin}/auth/callback`,
-        ...(provider === "github" ? { scopes: "read:user repo" } : {}),
+        scopes: "read:user repo",
       },
     });
     if (err) {
-      setOauthLoading(null);
+      setOauthLoading(false);
       setError(err.message);
     }
   }
 
   return (
     <div
-      className="relative flex min-h-screen items-center justify-center p-4"
+      className="relative flex min-h-dvh items-center justify-center px-4 py-8"
       style={{
         background:
           "linear-gradient(180deg, #045991 0%, #0c649c 48%, #84b4cc 100%)",
       }}
     >
-      <div className="origin-card relative z-10 w-full max-w-md p-6 shadow-2xl sm:p-8">
+      <div className="relative z-10 w-full max-w-md rounded-3xl border border-white/80 bg-[#edf5fb] p-6 shadow-2xl sm:p-8">
         <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-11 w-11 items-center justify-center rounded-full bg-originDeep font-serif text-lg font-medium text-white">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-originDeep font-serif text-lg font-medium text-white">
             O
           </div>
           <div>
@@ -198,12 +184,12 @@ export default function LoginPage() {
         <div className="mb-5 flex justify-center">
           <SegmentedControl
             aria-label="Authentication mode"
+            className="max-w-full [--lg-tab-width:clamp(112px,36vw,138px)]"
             value={mode === "forgot" ? "signin" : mode}
             onValueChange={(val) => switchMode(val as AuthMode)}
             items={[
               { value: "signin", label: "Sign In" },
               { value: "signup", label: "Register" },
-              { value: "magic", label: "Magic Link" },
             ]}
           />
         </div>
@@ -236,46 +222,30 @@ export default function LoginPage() {
               </button>
             </div>
           </div>
-        ) : mode === "magic" ? (
-          <form onSubmit={handleMagicLink} className="space-y-3">
-            <input
-              type="email"
-              required
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="you@example.com"
-              className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-5 py-3 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
-            />
-            {error && <p className="px-2 text-xs font-medium text-originDanger">{error}</p>}
-            <button
-              type="submit"
-              disabled={loading}
-              className="origin-pill origin-btn-mono flex w-full items-center justify-center gap-2 rounded-full bg-originDeep px-5 py-3 text-white hover:bg-originCerulean disabled:opacity-50"
-            >
-              <Mail className="h-4 w-4" />
-              {loading ? "Sending..." : "Send Magic Link"}
-            </button>
-          </form>
         ) : mode === "forgot" ? (
           <form onSubmit={handleForgotPassword} className="space-y-3">
             <p className="px-1 text-xs text-originSubtle">
               Enter your account email and we will send a password reset link.
             </p>
-            <input
-              type="email"
-              required
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="you@example.com"
-              className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-5 py-3 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
-            />
+            <div className="relative">
+              <Mail className="pointer-events-none absolute left-4 top-3.5 h-4 w-4 text-originSlate" />
+              <input
+                id="forgot-email"
+                name="email"
+                type="email"
+                required
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@example.com"
+                className="min-h-[46px] w-full rounded-full border border-originSlate/30 bg-originCanvas py-3 pl-11 pr-5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+              />
+            </div>
             {error && <p className="px-2 text-xs font-medium text-originDanger">{error}</p>}
             <button
               type="submit"
               disabled={loading}
-              className="origin-pill origin-btn-mono flex w-full items-center justify-center gap-2 rounded-full bg-originDeep px-5 py-3 text-white hover:bg-originCerulean disabled:opacity-50"
+              className="origin-pill origin-btn-mono flex min-h-[46px] w-full items-center justify-center gap-2 rounded-full bg-originDeep px-5 py-3 text-white hover:bg-originCerulean disabled:opacity-50"
             >
               {loading ? "Sending..." : "Send Reset Link"}
               <ArrowRight className="h-4 w-4" />
@@ -284,7 +254,7 @@ export default function LoginPage() {
               <button
                 type="button"
                 onClick={() => switchMode("signin")}
-                className="text-xs font-medium text-originSubtle hover:text-originDeep"
+                className="inline-flex min-h-[40px] items-center px-3 text-xs font-medium text-originSubtle hover:text-originDeep"
               >
                 Back to Sign In
               </button>
@@ -296,30 +266,39 @@ export default function LoginPage() {
               <div className="relative">
                 <User className="pointer-events-none absolute left-4 top-3.5 h-4 w-4 text-originSlate" />
                 <input
+                  id="auth-full-name"
+                  name="fullName"
                   type="text"
                   required
                   autoComplete="name"
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="Full name"
-                  className="w-full rounded-full border border-originSlate/30 bg-originCanvas py-3 pl-11 pr-5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+                  className="min-h-[46px] w-full rounded-full border border-originSlate/30 bg-originCanvas py-3 pl-11 pr-5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
                 />
               </div>
             )}
 
-            <input
-              type="email"
-              required
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="Email address"
-              className="w-full rounded-full border border-originSlate/30 bg-originCanvas px-5 py-3 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
-            />
+            <div className="relative">
+              <Mail className="pointer-events-none absolute left-4 top-3.5 h-4 w-4 text-originSlate" />
+              <input
+                id="auth-email"
+                name="email"
+                type="email"
+                required
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="Email address"
+                className="min-h-[46px] w-full rounded-full border border-originSlate/30 bg-originCanvas py-3 pl-11 pr-5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+              />
+            </div>
 
             <div className="relative">
               <Lock className="pointer-events-none absolute left-4 top-3.5 h-4 w-4 text-originSlate" />
               <input
+                id="auth-password"
+                name="password"
                 type={showPassword ? "text" : "password"}
                 required
                 minLength={mode === "signup" ? 8 : 6}
@@ -331,12 +310,12 @@ export default function LoginPage() {
                     ? "Password (min 8 characters)"
                     : "Password"
                 }
-                className="w-full rounded-full border border-originSlate/30 bg-originCanvas py-3 pl-11 pr-11 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+                className="min-h-[46px] w-full rounded-full border border-originSlate/30 bg-originCanvas py-3 pl-11 pr-12 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
               />
               <button
                 type="button"
                 onClick={() => setShowPassword((prev) => !prev)}
-                className="absolute right-4 top-3 text-originSlate hover:text-originInk"
+                className="absolute right-1.5 top-1 flex h-9 w-9 items-center justify-center rounded-full text-originSlate hover:bg-white/70 hover:text-originInk"
                 aria-label={showPassword ? "Hide password" : "Show password"}
               >
                 {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -347,6 +326,8 @@ export default function LoginPage() {
               <div className="relative">
                 <Lock className="pointer-events-none absolute left-4 top-3.5 h-4 w-4 text-originSlate" />
                 <input
+                  id="auth-confirm-password"
+                  name="confirmPassword"
                   type={showPassword ? "text" : "password"}
                   required
                   minLength={8}
@@ -354,7 +335,7 @@ export default function LoginPage() {
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Confirm password"
-                  className="w-full rounded-full border border-originSlate/30 bg-originCanvas py-3 pl-11 pr-5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
+                  className="min-h-[46px] w-full rounded-full border border-originSlate/30 bg-originCanvas py-3 pl-11 pr-5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
                 />
               </div>
             )}
@@ -364,7 +345,7 @@ export default function LoginPage() {
                 <button
                   type="button"
                   onClick={() => switchMode("forgot")}
-                  className="text-xs font-medium text-originSubtle hover:text-originDeep"
+                  className="inline-flex min-h-[36px] items-center px-2 text-xs font-medium text-originSubtle hover:text-originDeep"
                 >
                   Forgot password?
                 </button>
@@ -376,7 +357,7 @@ export default function LoginPage() {
             <button
               type="submit"
               disabled={loading}
-              className="origin-pill origin-btn-mono flex w-full items-center justify-center gap-2 rounded-full bg-originDeep px-5 py-3 text-white hover:bg-originCerulean disabled:opacity-50"
+              className="origin-pill origin-btn-mono flex min-h-[46px] w-full items-center justify-center gap-2 rounded-full bg-originDeep px-5 py-3 text-white hover:bg-originCerulean disabled:opacity-50"
             >
               {loading
                 ? "Please wait..."
@@ -394,27 +375,18 @@ export default function LoginPage() {
           <div className="h-px flex-1 bg-originMist" />
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5">
-          <button
-            type="button"
-            onClick={() => handleOAuthLogin("github")}
-            disabled={oauthLoading !== null}
-            className="origin-pill flex items-center justify-center gap-2 rounded-full border border-originSlate/30 bg-white px-4 py-2.5 text-sm font-medium text-originInk hover:border-originDeep disabled:opacity-50"
-          >
-            <Github className="h-4 w-4 text-originInk" />
-            {oauthLoading === "github" ? "..." : "GitHub"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleOAuthLogin("google")}
-            disabled={oauthLoading !== null}
-            className="origin-pill flex items-center justify-center gap-2 rounded-full border border-originSlate/30 bg-white px-4 py-2.5 text-sm font-medium text-originInk hover:border-originDeep disabled:opacity-50"
-          >
-            <Chrome className="h-4 w-4 text-originCerulean" />
-            {oauthLoading === "google" ? "..." : "Google"}
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={handleGithubLogin}
+          disabled={oauthLoading}
+          className="origin-pill flex min-h-[46px] w-full items-center justify-center gap-2.5 rounded-full border border-originSlate/30 bg-white px-5 py-3 text-sm font-medium text-originInk hover:border-originDeep hover:bg-originCanvas disabled:opacity-50"
+        >
+          <Github className="h-4 w-4 shrink-0 text-originInk" />
+          {oauthLoading ? "Redirecting to GitHub..." : "Continue with GitHub"}
+        </button>
+        <p className="mt-2.5 text-center text-[11px] leading-relaxed text-originSlate">
+          After registration or GitHub sign-in, a quick guided setup walks you through your target roles &amp; personal BYOK keys.
+        </p>
       </div>
     </div>
   );

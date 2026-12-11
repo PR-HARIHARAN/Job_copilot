@@ -332,3 +332,39 @@ def test_strip_latex_to_text():
     assert "Job Copilot" in plain
     assert "FastAPI" in plain
     assert "\\textbf" not in plain
+
+
+def test_fetch_available_groq_models_filters_and_recommends():
+    from app.services.user_keys import fetch_available_groq_models
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "data": [
+            {"id": "whisper-large-v3", "active": True, "owned_by": "OpenAI", "context_window": 0},
+            {"id": "openai/gpt-oss-120b", "active": True, "owned_by": "OpenAI", "context_window": 131072},
+            {"id": "openai/gpt-oss-20b", "active": True, "owned_by": "OpenAI", "context_window": 131072},
+            {"id": "qwen/qwen3-32b", "active": True, "owned_by": "Alibaba", "context_window": 131072},
+            {"id": "deprecated-model", "active": False, "owned_by": "Other", "context_window": 8192},
+        ]
+    }
+    fake_client = MagicMock()
+    fake_client.get.return_value = mock_resp
+    cm = MagicMock()
+    cm.__enter__.return_value = fake_client
+    cm.__exit__.return_value = False
+
+    with patch("app.services.user_keys.httpx.Client", return_value=cm):
+        out = fetch_available_groq_models("gsk_test123")
+
+    ids = [m["id"] for m in out["models"]]
+    assert "whisper-large-v3" not in ids
+    assert "deprecated-model" not in ids
+    assert "openai/gpt-oss-20b" in ids
+    assert "openai/gpt-oss-120b" in ids
+    assert out["recommended_model"] == "qwen/qwen3-32b"
+
+
+def test_groq_models_route_requires_auth():
+    res = client.post("/api/keys/groq-models", json={"groq_api_key": "gsk_test"})
+    assert res.status_code == 401

@@ -41,13 +41,13 @@ export default function ResetPasswordPage() {
 
   return (
     <div
-      className="flex min-h-screen items-center justify-center p-4"
+      className="flex min-h-dvh items-center justify-center p-4"
       style={{
         background:
           "linear-gradient(180deg, #045991 0%, #0c649c 48%, #84b4cc 100%)",
       }}
     >
-      <div className="origin-card w-full max-w-md p-8 shadow-2xl">
+      <div className="origin-card w-full max-w-md p-6 shadow-2xl sm:p-8">
         <div className="mb-6">
           <h1 className="font-serif text-2xl font-normal text-originInk">
             Set New Password

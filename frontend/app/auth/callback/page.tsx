@@ -90,7 +90,7 @@ export default function AuthCallbackPage() {
 
   return (
     <div
-      className="flex min-h-screen items-center justify-center p-4"
+      className="flex min-h-dvh items-center justify-center p-4"
       style={{
         background:
           "linear-gradient(180deg, #045991 0%, #0c649c 48%, #84b4cc 100%)",

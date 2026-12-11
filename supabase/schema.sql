@@ -10,7 +10,7 @@ create table if not exists public.user_profiles (
   years_experience int not null default 0,
   min_compensation text not null default '',
   resume_text text not null default '',
-  email_hour_utc int not null default 13,
+  email_hour_utc int not null default 3,
   onboarding_completed boolean not null default false,
   github_username text not null default '',
   github_token text not null default '',
@@ -205,6 +205,7 @@ create index if not exists resumes_user_active_idx
 create table if not exists public.user_api_keys (
   user_id uuid primary key references auth.users(id) on delete cascade,
   groq_api_key_enc text not null default '',
+  groq_model text not null default 'openai/gpt-oss-120b',
   tavily_api_key_enc text not null default '',
   voyage_api_key_enc text not null default '',
   apify_api_token_enc text not null default '',

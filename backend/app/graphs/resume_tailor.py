@@ -416,7 +416,7 @@ def parse_resume_to_master_data(user_id: str, raw_resume_text: str) -> Structure
 
     llm = ChatGroq(
         api_key=keys.groq_api_key,
-        model="openai/gpt-oss-120b",
+        model=keys.groq_model or "openai/gpt-oss-120b",
         temperature=0.05,
     )
 
@@ -506,7 +506,7 @@ def suggest_kb_resume_advice(user_id: str, master_data: StructuredResumeData) ->
 
     llm = ChatGroq(
         api_key=keys.groq_api_key,
-        model="openai/gpt-oss-120b",
+        model=keys.groq_model or "openai/gpt-oss-120b",
         temperature=0.2,
     )
 
@@ -598,7 +598,7 @@ def edit_structured_cv_node(state: TailorState, config: RunnableConfig) -> dict:
 
     llm = ChatGroq(
         api_key=keys.groq_api_key,
-        model="openai/gpt-oss-120b",
+        model=keys.groq_model or "openai/gpt-oss-120b",
         temperature=0.15,
     )
 

@@ -32,7 +32,13 @@ from app.services.rendercv_builder import (
     structured_cv_to_text,
 )
 from app.services.embeddings import embed_document
-from app.services.user_keys import clear_user_key, get_effective_keys, get_user_keys_status, upsert_user_keys
+from app.services.user_keys import (
+    clear_user_key,
+    fetch_available_groq_models,
+    get_effective_keys,
+    get_user_keys_status,
+    upsert_user_keys,
+)
 from app.services.vector_store import (
     delete_kb_vectors,
     fetch_kb_vector,
@@ -123,6 +129,7 @@ class GitHubOAuthCallbackRequest(BaseModel):
 
 class UserKeysUpdateRequest(BaseModel):
     groq_api_key: str | None = None
+    groq_model: str | None = None
     tavily_api_key: str | None = None
     voyage_api_key: str | None = None
     apify_api_token: str | None = None
@@ -1805,6 +1812,25 @@ def save_user_api_keys(
 ):
     """Encrypt and store user's BYOK API keys in Supabase user_api_keys."""
     return upsert_user_keys(user_id, payload.model_dump())
+
+
+class GroqModelsLookupRequest(BaseModel):
+    groq_api_key: str | None = None
+
+
+@app.post("/api/keys/groq-models")
+def list_groq_models_for_user(
+    payload: GroqModelsLookupRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Validate a Groq API key and list available chat models with rate-limit guidance."""
+    raw_key = (payload.groq_api_key or "").strip() or get_effective_keys(user_id).groq_api_key
+    try:
+        return fetch_available_groq_models(raw_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to contact Groq API: {exc}") from exc
 
 
 @app.delete("/api/keys/{key_name}")

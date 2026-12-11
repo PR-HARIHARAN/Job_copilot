@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Cormorant_Garamond, Plus_Jakarta_Sans, Roboto_Mono } from "next/font/google";
 import "glisse/styles.css";
 import "./globals.css";
@@ -26,6 +26,12 @@ export const metadata: Metadata = {
   title: "Job Copilot — Proactive AI Career Studio",
   description:
     "Discover matching roles, verify companies, and tailor A4 resumes with LangGraph.",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
 };
 
 export default function RootLayout({

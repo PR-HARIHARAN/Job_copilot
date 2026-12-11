@@ -24,11 +24,11 @@ export function LandingView() {
           style={{ borderRadius: 9999 }}
           className="flex items-center justify-between px-5 py-2"
         >
-          <Link href="/landing" className="flex items-center gap-2.5 pl-1">
+          <Link href="/landing" className="flex items-center gap-2 pl-1">
             <span className="flex h-7 w-7 items-center justify-center rounded-full bg-originDeep font-serif text-xs font-medium text-white">
               O
             </span>
-            <span className="font-serif text-xl font-normal tracking-tight text-originInk">
+            <span className="font-serif text-lg font-normal tracking-tight text-originInk sm:text-xl">
               Job Copilot
             </span>
           </Link>
@@ -56,14 +56,14 @@ export function LandingView() {
 
           <Link
             href="/login"
-            className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean"
+            className="origin-pill origin-btn-mono inline-flex min-h-[44px] items-center gap-1.5 rounded-full bg-originDeep px-4 py-2 text-white hover:bg-originCerulean sm:px-5"
           >
             Get Started <ArrowRight className="h-3.5 w-3.5" />
           </Link>
         </Glass>
       </header>
 
-      <div className="mx-auto max-w-[1200px] space-y-12 px-4 sm:px-6">
+      <div className="mx-auto max-w-[1200px] space-y-10 px-3.5 sm:space-y-12 sm:px-6">
         {/* Marquee Hero: Cerulean Sky + Centered Serif Stack + Emerging Mockup */}
         <section
           data-glisse-backdrop=""
@@ -86,15 +86,15 @@ export function LandingView() {
                 color="#ffffff"
                 label="AI Agents Active"
               />
-              Proactive Career Copilot · $0/mo Stack
+              Proactive AI Copilot · BYOK
             </Glass>
 
-            <h1 className="font-serif text-4xl font-light leading-[1.08] tracking-tight text-white sm:text-6xl md:text-7xl">
+            <h1 className="font-serif text-3xl font-light leading-[1.08] tracking-tight text-white sm:text-6xl md:text-7xl">
               Meet your proactive AI Career Copilot.
             </h1>
 
-            <p className="mx-auto max-w-xl text-base leading-relaxed text-white/85 sm:text-lg">
-              Discover verified roles across ATS boards, LinkedIn posts, and X.com. Tailor strict 1-page A4 LaTeX resumes grounded in your Knowledge Base.
+            <p className="mx-auto max-w-xl text-sm leading-relaxed text-white/85 sm:text-lg">
+              Discover verified roles across ATS boards, LinkedIn posts, and X.com. Tailor strict 1-page A4 RenderCV PDFs grounded in your Knowledge Base.
             </p>
 
             <div className="pt-2">
@@ -131,7 +131,7 @@ export function LandingView() {
                 </div>
               </div>
               <div className="origin-surface p-3.5">
-                <div className="origin-btn-mono text-originSlate">LaTeX Tailor</div>
+                <div className="origin-btn-mono text-originSlate">RenderCV Tailor</div>
                 <div className="mt-1 flex items-center gap-1.5 text-sm font-medium text-originDeep">
                   <FileText className="h-4 w-4" /> 1-Page A4 Fit
                 </div>
@@ -185,7 +185,7 @@ export function LandingView() {
               <FileText className="h-4 w-4" /> 02 · A4 Tailor DAG
             </div>
             <h3 className="font-serif text-3xl font-light leading-tight text-originInk">
-              Grounded Overleaf PDFs
+              Grounded RenderCV PDFs
             </h3>
             <p className="text-sm leading-relaxed text-originSubtle">
               Select skills to add or low-weight keywords to remove, verify groundedness against your Knowledge Base, and enforce strict 1-page A4 fit.
@@ -200,7 +200,7 @@ export function LandingView() {
               Answers &amp; daily digest
             </h3>
             <p className="text-sm leading-relaxed text-originSubtle">
-              Voyage AI + pgvector retrieves your real project stories to draft tailored DM/portal answers and deliver daily Resend alerts.
+              Voyage AI + Upstash Vector retrieves your real project stories to draft tailored DM/portal answers and send daily Gmail or Resend digests.
             </p>
           </div>
         </section>

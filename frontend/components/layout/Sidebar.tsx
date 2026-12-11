@@ -55,21 +55,37 @@ export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
     },
   ];
 
+  const compactMobileToolbarActions = [
+    ...(onOpenCommand
+      ? [
+          {
+            label: "⌘K",
+            icon: <Search />,
+            onSelect: onOpenCommand,
+          },
+        ]
+      : []),
+    {
+      label: "Exit",
+      icon: <LogOut />,
+      onSelect: handleSignOut,
+    },
+  ];
+
   return (
     <>
-      <header className="no-print sticky top-3 z-30 mx-auto mb-6 max-w-[1200px] px-4 sm:px-6">
-        <div className="flex items-center justify-between gap-3">
-          {/* Brand Pill (non-interactive Glass) */}
+      <header className="no-print sticky top-3 z-30 mx-auto mb-5 max-w-[1200px] px-3 sm:mb-6 sm:px-6">
+        <div className="flex items-center justify-between gap-2 sm:gap-3">
+          {/* Brand Pill (non-interactive Glass inside Link) */}
           <Link href="/" className="shrink-0">
             <Glass
-              interactive
               style={{ borderRadius: 9999 }}
-              className="flex items-center gap-2.5 px-4 py-2"
+              className="flex items-center gap-2 px-3 py-1.5 sm:gap-2.5 sm:px-4 sm:py-2"
             >
               <span className="flex h-6 w-6 items-center justify-center rounded-full bg-originDeep font-serif text-xs font-medium text-white">
                 O
               </span>
-              <span className="font-serif text-lg font-normal tracking-tight text-originInk">
+              <span className="font-serif text-base font-normal tracking-tight text-originInk sm:text-lg">
                 Job Copilot
               </span>
             </Glass>
@@ -91,13 +107,18 @@ export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
 
           {/* Right Liquid Glass Toolbar */}
           <div className="shrink-0">
-            <Toolbar aria-label="Workspace actions" items={[toolbarActions]} />
+            <div className="hidden sm:block">
+              <Toolbar aria-label="Workspace actions" items={[toolbarActions]} />
+            </div>
+            <div className="sm:hidden">
+              <Toolbar aria-label="Workspace actions" items={[compactMobileToolbarActions]} />
+            </div>
           </div>
         </div>
       </header>
 
       {/* Mobile Liquid Glass Spring TabBar */}
-      <div className="no-print fixed inset-x-3 bottom-3 z-40 flex justify-center lg:hidden">
+      <div className="mobile-glisse-tabbar no-print fixed inset-x-2 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-40 flex justify-center lg:hidden">
         <TabBar
           link={Link}
           value={activeHref}

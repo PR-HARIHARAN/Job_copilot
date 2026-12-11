@@ -55,7 +55,7 @@ export default function ApplicationsPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
+        <h1 className="font-serif text-3xl font-light tracking-tight text-originInk sm:text-4xl">
           Application Tracker
         </h1>
         <p className="mt-1 text-sm text-originSubtle">

@@ -658,7 +658,7 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
 
     llm = ChatGroq(
         api_key=keys.groq_api_key,
-        model="openai/gpt-oss-120b",
+        model=keys.groq_model or "openai/gpt-oss-120b",
         temperature=0.2,
     )
 

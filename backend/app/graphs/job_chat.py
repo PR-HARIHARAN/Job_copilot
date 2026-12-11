@@ -469,16 +469,17 @@ async def stream_job_chat(
         }
     ).execute()
 
+    primary_model = keys.groq_model or "openai/gpt-oss-120b"
     yield {
         "type": "tool",
         "tool": "groq_generate",
         "status": "running",
-        "detail": "Streaming response (openai/gpt-oss-120b)...",
+        "detail": f"Streaming response ({primary_model})...",
     }
 
     llm = ChatGroq(
         api_key=keys.groq_api_key,
-        model="openai/gpt-oss-120b",
+        model=primary_model,
         temperature=0.3,
         streaming=True,
     )

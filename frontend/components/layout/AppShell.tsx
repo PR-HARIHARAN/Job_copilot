@@ -33,15 +33,51 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         router.replace("/login");
         return;
       }
+
+      if (
+        loggedIn &&
+        data.session?.user &&
+        !PUBLIC_PATHS.includes(pathname) &&
+        pathname !== "/onboarding"
+      ) {
+        const { data: profile, error: profileErr } = await supabase
+          .from("user_profiles")
+          .select("onboarding_completed")
+          .eq("user_id", data.session.user.id)
+          .maybeSingle();
+
+        if (!mounted) return;
+        if (!profileErr && profile?.onboarding_completed !== true) {
+          router.replace("/onboarding");
+          return;
+        }
+      }
+
       setChecked(true);
     }
     checkAuth();
 
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: listener } = supabase.auth.onAuthStateChange(async (_event, session) => {
       const loggedIn = Boolean(session);
       setHasSession(loggedIn);
       if (!loggedIn && !PUBLIC_PATHS.includes(pathname) && pathname !== "/") {
         router.replace("/login");
+        return;
+      }
+      if (
+        loggedIn &&
+        session?.user &&
+        !PUBLIC_PATHS.includes(pathname) &&
+        pathname !== "/onboarding"
+      ) {
+        const { data: profile, error: profileErr } = await supabase
+          .from("user_profiles")
+          .select("onboarding_completed")
+          .eq("user_id", session.user.id)
+          .maybeSingle();
+        if (!profileErr && profile?.onboarding_completed !== true) {
+          router.replace("/onboarding");
+        }
       }
     });
 
@@ -61,20 +97,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   if (isBarePage) {
     return (
-      <div className="relative min-h-screen">
+      <div className="relative min-h-dvh overflow-x-hidden">
         <div data-glisse-backdrop="" aria-hidden="true" className="origin-ambient-backdrop" />
-        <main className="relative z-10 min-h-screen">{children}</main>
+        <main className="relative z-10 min-h-dvh">{children}</main>
       </div>
     );
   }
 
   return (
-    <div className="relative min-h-screen pb-24 lg:pb-14">
+    <div className="relative min-h-dvh overflow-x-hidden pb-[max(6.5rem,calc(env(safe-area-inset-bottom)+5.25rem))] lg:pb-14">
       <div data-glisse-backdrop="" aria-hidden="true" className="origin-ambient-backdrop" />
       <div className="relative z-10">
         <Sidebar onOpenCommand={() => setCommandOpen(true)} />
         <CommandBar open={commandOpen} setOpen={setCommandOpen} />
-        <main className="origin-enter mx-auto max-w-[1200px] px-4 sm:px-6">
+        <main className="origin-enter mx-auto max-w-[1200px] px-3.5 sm:px-6">
           {children}
         </main>
       </div>

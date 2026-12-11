@@ -125,7 +125,7 @@ export default function ScrapedPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
+          <h1 className="font-serif text-3xl font-light tracking-tight text-originInk sm:text-4xl">
             Discover Opportunities
           </h1>
           <p className="mt-1 text-sm text-originSubtle">

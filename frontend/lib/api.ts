@@ -527,6 +527,8 @@ export interface KeyFieldStatus {
 
 export interface UserKeysStatus {
   permanent_digest_hour_utc: number;
+  permanent_digest_minute_utc?: number;
+  groq_model: string;
   email_provider: "smtp" | "resend";
   smtp_email: string;
   from_email: string;
@@ -545,6 +547,7 @@ export interface UserKeysStatus {
 
 export interface UserKeysUpdatePayload {
   groq_api_key?: string;
+  groq_model?: string;
   tavily_api_key?: string;
   voyage_api_key?: string;
   apify_api_token?: string;
@@ -573,5 +576,24 @@ export async function saveUserKeys(
 export async function clearUserKey(keyName: string): Promise<UserKeysStatus> {
   return apiFetch(`/api/keys/${encodeURIComponent(keyName)}`, {
     method: "DELETE",
+  });
+}
+
+export interface GroqModelOption {
+  id: string;
+  label: string;
+  tag: string;
+  summary: string;
+  higher_limit: boolean;
+  context_window: number;
+}
+
+export async function fetchGroqModels(groqApiKey?: string): Promise<{
+  models: GroqModelOption[];
+  recommended_model: string;
+}> {
+  return apiFetch("/api/keys/groq-models", {
+    method: "POST",
+    body: JSON.stringify({ groq_api_key: groqApiKey || "" }),
   });
 }

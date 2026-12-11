@@ -7,9 +7,11 @@ import { WaveBars, type WaveBarsAnimation } from "@/components/ui/wave-bars";
 import { supabase, type DigestLog } from "@/lib/supabase";
 import {
   clearUserKey,
+  fetchGroqModels,
   getUserKeys,
   saveUserKeys,
   streamPipelineRun,
+  type GroqModelOption,
   type PipelineEvent,
   type UserKeysStatus,
 } from "@/lib/api";
@@ -39,6 +41,9 @@ export default function SettingsPage() {
   // BYOK Encrypted User API Keys
   const [keyStatus, setKeyStatus] = useState<UserKeysStatus | null>(null);
   const [groqKey, setGroqKey] = useState("");
+  const [groqModel, setGroqModel] = useState("openai/gpt-oss-120b");
+  const [groqModels, setGroqModels] = useState<GroqModelOption[]>([]);
+  const [loadingGroqModels, setLoadingGroqModels] = useState(false);
   const [tavilyKey, setTavilyKey] = useState("");
   const [voyageKey, setVoyageKey] = useState("");
   const [apifyToken, setApifyToken] = useState("");
@@ -77,10 +82,16 @@ export default function SettingsPage() {
     try {
       const ks = await getUserKeys();
       setKeyStatus(ks);
+      setGroqModel(ks.groq_model || "openai/gpt-oss-120b");
       setUpstashUrl(ks.upstash_vector_rest_url || "");
       setEmailProvider(ks.email_provider || "smtp");
       setSmtpEmail(ks.smtp_email || "");
       setFromEmail(ks.from_email || "");
+      if (ks.keys.groq_api_key.configured || ks.keys.groq_api_key.server_fallback) {
+        fetchGroqModels()
+          .then((res) => setGroqModels(res.models || []))
+          .catch(() => {});
+      }
     } catch {
       // ignore if user_api_keys migration hasn't run yet
     }
@@ -101,6 +112,7 @@ export default function SettingsPage() {
     try {
       const updated = await saveUserKeys({
         groq_api_key: groqKey || undefined,
+        groq_model: groqModel || undefined,
         tavily_api_key: tavilyKey || undefined,
         voyage_api_key: voyageKey || undefined,
         apify_api_token: apifyToken || undefined,
@@ -144,8 +156,9 @@ export default function SettingsPage() {
     load();
   }, []);
 
-  function addRole() {
-    const items = roleDraft
+  function addRole(raw?: string) {
+    const src = raw ?? roleDraft;
+    const items = src
       .split(",")
       .map((s) => s.trim())
       .filter((s) => s && !roles.includes(s));
@@ -153,8 +166,9 @@ export default function SettingsPage() {
     setRoleDraft("");
   }
 
-  function addLocation() {
-    const items = locationDraft
+  function addLocation(raw?: string) {
+    const src = raw ?? locationDraft;
+    const items = src
       .split(",")
       .map((s) => s.trim())
       .filter((s) => s && !locations.includes(s));
@@ -194,7 +208,7 @@ export default function SettingsPage() {
         preferred_locations: finalLocs,
         years_experience: Number(yearsExp) || 0,
         min_compensation: minComp,
-        email_hour_utc: keyStatus?.permanent_digest_hour_utc ?? 13,
+        email_hour_utc: keyStatus?.permanent_digest_hour_utc ?? 3,
         onboarding_completed: true,
         updated_at: new Date().toISOString(),
       });
@@ -233,7 +247,7 @@ export default function SettingsPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
+          <h1 className="font-serif text-3xl font-light tracking-tight text-originInk sm:text-4xl">
             Settings &amp; Digest Logs
           </h1>
           <p className="mt-1 text-sm text-originSubtle">
@@ -397,19 +411,26 @@ export default function SettingsPage() {
             <div className="flex gap-2">
               <input
                 value={roleDraft}
-                onChange={(e) => setRoleDraft(e.target.value)}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v.includes(",")) {
+                    addRole(v);
+                  } else {
+                    setRoleDraft(v);
+                  }
+                }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
+                  if (e.key === "Enter" || e.key === ",") {
                     e.preventDefault();
                     addRole();
                   }
                 }}
-                placeholder="Add role (e.g., AI Engineer, Backend Intern) and press Enter"
+                placeholder="Type a role and press comma (,) or Enter"
                 className="flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
               />
               <button
                 type="button"
-                onClick={addRole}
+                onClick={() => addRole()}
                 className="origin-pill inline-flex items-center gap-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs font-medium text-originInk hover:border-originDeep"
               >
                 <Plus className="h-3.5 w-3.5" /> Add
@@ -443,19 +464,26 @@ export default function SettingsPage() {
             <div className="flex gap-2">
               <input
                 value={locationDraft}
-                onChange={(e) => setLocationDraft(e.target.value)}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v.includes(",")) {
+                    addLocation(v);
+                  } else {
+                    setLocationDraft(v);
+                  }
+                }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
+                  if (e.key === "Enter" || e.key === ",") {
                     e.preventDefault();
                     addLocation();
                   }
                 }}
-                placeholder="Add location (e.g., Bangalore, Remote) and press Enter"
+                placeholder="Type city/remote and press comma (,) or Enter"
                 className="flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
               />
               <button
                 type="button"
-                onClick={addLocation}
+                onClick={() => addLocation()}
                 className="origin-pill inline-flex items-center gap-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs font-medium text-originInk hover:border-originDeep"
               >
                 <Plus className="h-3.5 w-3.5" /> Add
@@ -493,8 +521,9 @@ export default function SettingsPage() {
               <Clock className="h-3.5 w-3.5 text-originCerulean" />
               <span>
                 Every day at{" "}
-                {String(keyStatus?.permanent_digest_hour_utc ?? 13).padStart(2, "0")}:00 UTC
-                {" "}(6:30 PM IST)
+                {String(keyStatus?.permanent_digest_hour_utc ?? 3).padStart(2, "0")}:
+                {String(keyStatus?.permanent_digest_minute_utc ?? 30).padStart(2, "0")} UTC
+                {" "}(9:00 AM IST)
               </span>
             </div>
           </div>
@@ -623,6 +652,57 @@ export default function SettingsPage() {
           })}
         </div>
 
+        {/* Groq Model Picker */}
+        <div className="origin-surface space-y-2.5 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-originInk">
+                Groq AI Model
+              </h3>
+              <p className="text-xs text-originSubtle">
+                Pick a lighter model like <strong>openai/gpt-oss-20b</strong> or <strong>qwen/qwen3-32b</strong> for higher free rate-limit headroom, or <strong>openai/gpt-oss-120b</strong> for maximum quality.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={loadingGroqModels}
+              onClick={async () => {
+                setLoadingGroqModels(true);
+                setKeysError(null);
+                try {
+                  const res = await fetchGroqModels(groqKey);
+                  setGroqModels(res.models || []);
+                } catch (err) {
+                  setKeysError((err as Error).message);
+                } finally {
+                  setLoadingGroqModels(false);
+                }
+              }}
+              className="origin-pill rounded-full border border-originSlate/25 bg-white px-3.5 py-1.5 text-[11px] font-medium text-originDeep hover:border-originDeep disabled:opacity-50"
+            >
+              {loadingGroqModels ? "Checking Groq..." : "Refresh Models"}
+            </button>
+          </div>
+          <select
+            value={groqModel}
+            onChange={(e) => setGroqModel(e.target.value)}
+            className="w-full rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+          >
+            {(groqModels.length > 0
+              ? groqModels
+              : [
+                  { id: "openai/gpt-oss-20b", label: "OpenAI GPT-OSS 20B", tag: "Higher Free Headroom" },
+                  { id: "openai/gpt-oss-120b", label: "OpenAI GPT-OSS 120B", tag: "Best Quality" },
+                  { id: "qwen/qwen3-32b", label: "Qwen 3 32B", tag: "High RPM" },
+                ]
+            ).map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.id} — {m.tag}
+              </option>
+            ))}
+          </select>
+        </div>
+
         {/* Upstash Vector BYOK Storage */}
         <div className="origin-surface space-y-3 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -716,6 +796,7 @@ export default function SettingsPage() {
             <SegmentedControl
               size="sm"
               aria-label="Email delivery provider"
+              className="max-w-full [--lg-tab-width:clamp(108px,34vw,138px)]"
               value={emailProvider}
               onValueChange={(val) => setEmailProvider(val as "smtp" | "resend")}
               items={[

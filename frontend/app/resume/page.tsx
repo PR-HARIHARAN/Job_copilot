@@ -419,7 +419,7 @@ export default function ResumePage() {
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="font-serif text-4xl font-light tracking-tight text-originInk">
+          <h1 className="font-serif text-3xl font-light tracking-tight text-originInk sm:text-4xl">
             Formal Master Resume Builder
           </h1>
           <p className="mt-1 text-sm text-originSubtle">
@@ -502,7 +502,7 @@ export default function ResumePage() {
             value={resumeName}
             onChange={(e) => setResumeName(e.target.value)}
             placeholder="Version name (e.g., Master Resume)"
-            className="rounded-full border border-originSlate/25 bg-originCanvas px-4 py-1.5 text-xs font-medium text-originInk outline-none focus:border-originDeep"
+            className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-xs font-medium text-originInk outline-none focus:border-originDeep sm:w-auto sm:min-w-[220px]"
           />
         </div>
 
@@ -1237,13 +1237,29 @@ export default function ResumePage() {
                 Compact Margins
               </button>
               {previewPdfUrl && (
-                <a
-                  href={previewPdfUrl}
-                  download={`${resumeName || "Master_Resume"}.pdf`}
-                  className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-[11px] font-medium text-originDeep hover:bg-originMist"
-                >
-                  <Download className="h-3 w-3" /> Download PDF
-                </a>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPopupTarget({
+                        id: "live-preview",
+                        title: resumeName || "Master Resume Preview",
+                        pdfUrl: previewPdfUrl,
+                        latexContent: JSON.stringify(formData),
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-full border border-originMist bg-white px-3 py-1 text-[11px] font-medium text-originInk hover:border-originDeep"
+                  >
+                    <Eye className="h-3 w-3" /> Full View
+                  </button>
+                  <a
+                    href={previewPdfUrl}
+                    download={`${resumeName || "Master_Resume"}.pdf`}
+                    className="inline-flex items-center gap-1 rounded-full bg-originMist/45 px-3 py-1 text-[11px] font-medium text-originDeep hover:bg-originMist"
+                  >
+                    <Download className="h-3 w-3" /> Download PDF
+                  </a>
+                </div>
               )}
             </div>
           </div>
@@ -1252,10 +1268,10 @@ export default function ResumePage() {
             <iframe
               src={previewPdfUrl}
               title="Formal RenderCV A4 PDF Preview"
-              className="h-[540px] w-full rounded-xl border border-originMist bg-white sm:h-[740px]"
+              className="h-[460px] w-full rounded-xl border border-originMist bg-white sm:h-[640px] lg:h-[740px]"
             />
           ) : (
-            <div className="flex h-[540px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-originMist bg-originCanvas/60 p-6 text-center text-xs text-originSlate sm:h-[740px]">
+            <div className="flex h-[360px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-originMist bg-originCanvas/60 p-6 text-center text-xs text-originSlate sm:h-[640px] lg:h-[740px]">
               <FileText className="h-8 w-8 text-originCerulean/60" />
               <p>
                 Fill in your Master Resume Form (or click <strong>Import Existing PDF</strong>) and click <strong>Preview PDF</strong> to inspect your RenderCV A4 output with clickable project links.

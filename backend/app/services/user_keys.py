@@ -4,6 +4,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from cryptography.fernet import Fernet, InvalidToken
+import httpx
 
 from app.config import get_settings
 from app.db import get_supabase
@@ -21,9 +22,68 @@ VALID_KEY_FIELDS = (
 )
 
 
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+
+_NON_CHAT_MODEL_TOKENS = (
+    "whisper",
+    "tts",
+    "playai",
+    "orpheus",
+    "guard",
+    "safeguard",
+    "prompt-guard",
+)
+
+_GROQ_MODEL_GUIDANCE: dict[str, dict] = {
+    "llama-3.1-8b-instant": {
+        "label": "Llama 3.1 8B Instant",
+        "tag": "Highest Free Limit",
+        "summary": "Fastest replies with the most generous daily request allowance on Groq.",
+        "higher_limit": True,
+        "priority": 1,
+    },
+    "qwen/qwen3-32b": {
+        "label": "Qwen 3 32B",
+        "tag": "Higher Request Limit",
+        "summary": "60 requests/min on free tier — strong reasoning with high availability.",
+        "higher_limit": True,
+        "priority": 2,
+    },
+    "openai/gpt-oss-20b": {
+        "label": "OpenAI GPT-OSS 20B",
+        "tag": "Higher Token Headroom · Recommended",
+        "summary": "Lighter and faster — uses fewer tokens per turn so you hit fewer limit errors.",
+        "higher_limit": True,
+        "priority": 3,
+    },
+    "meta-llama/llama-4-scout-17b-16e-instruct": {
+        "label": "Llama 4 Scout 17B",
+        "tag": "Higher TPM",
+        "summary": "Fast modern Llama 4 model with generous token throughput.",
+        "higher_limit": True,
+        "priority": 4,
+    },
+    "llama-3.3-70b-versatile": {
+        "label": "Llama 3.3 70B Versatile",
+        "tag": "Balanced",
+        "summary": "Strong writing and structured output across everyday job workflows.",
+        "higher_limit": False,
+        "priority": 5,
+    },
+    "openai/gpt-oss-120b": {
+        "label": "OpenAI GPT-OSS 120B",
+        "tag": "Smartest Quality",
+        "summary": "Deepest reasoning for resumes & answers (~8K tokens/min free limit).",
+        "higher_limit": False,
+        "priority": 6,
+    },
+}
+
+
 @dataclass
 class UserRuntimeKeys:
     groq_api_key: str = ""
+    groq_model: str = DEFAULT_GROQ_MODEL
     tavily_api_key: str = ""
     voyage_api_key: str = ""
     apify_api_token: str = ""
@@ -111,6 +171,7 @@ def get_effective_keys(user_id: str) -> UserRuntimeKeys:
 
     return UserRuntimeKeys(
         groq_api_key=u_groq or settings.GROQ_API_KEY,
+        groq_model=(row.get("groq_model") or "").strip() or DEFAULT_GROQ_MODEL,
         tavily_api_key=u_tavily or settings.TAVILY_API_KEY,
         voyage_api_key=u_voyage or settings.VOYAGE_API_KEY,
         apify_api_token=u_apify or settings.APIFY_API_TOKEN,
@@ -142,6 +203,8 @@ def get_user_keys_status(user_id: str) -> dict:
 
     return {
         "permanent_digest_hour_utc": settings.PERMANENT_DIGEST_HOUR_UTC,
+        "permanent_digest_minute_utc": settings.PERMANENT_DIGEST_MINUTE_UTC,
+        "groq_model": (row.get("groq_model") or "").strip() or DEFAULT_GROQ_MODEL,
         "email_provider": row.get("email_provider") or "smtp",
         "smtp_email": row.get("smtp_email") or "",
         "from_email": row.get("from_email") or "",
@@ -195,6 +258,7 @@ def upsert_user_keys(user_id: str, payload: dict) -> dict:
     record: dict = {
         "user_id": user_id,
         "groq_api_key_enc": existing.get("groq_api_key_enc", ""),
+        "groq_model": (existing.get("groq_model") or "").strip() or DEFAULT_GROQ_MODEL,
         "tavily_api_key_enc": existing.get("tavily_api_key_enc", ""),
         "voyage_api_key_enc": existing.get("voyage_api_key_enc", ""),
         "apify_api_token_enc": existing.get("apify_api_token_enc", ""),
@@ -213,6 +277,8 @@ def upsert_user_keys(user_id: str, payload: dict) -> dict:
         if raw_val:
             record[f"{field}_enc"] = encrypt_secret(raw_val)
 
+    if payload.get("groq_model") is not None and payload["groq_model"].strip():
+        record["groq_model"] = payload["groq_model"].strip()
     if payload.get("upstash_vector_rest_url") is not None:
         record["upstash_vector_rest_url"] = payload["upstash_vector_rest_url"].strip().rstrip("/")
     if payload.get("email_provider") in ("smtp", "resend"):
@@ -222,8 +288,72 @@ def upsert_user_keys(user_id: str, payload: dict) -> dict:
     if payload.get("from_email") is not None:
         record["from_email"] = payload["from_email"].strip()
 
-    supabase.table("user_api_keys").upsert(record).execute()
+    try:
+        supabase.table("user_api_keys").upsert(record).execute()
+    except Exception as exc:
+        if "groq_model" in str(exc):
+            logger.warning("user_api_keys.groq_model column missing; saving without it until SQL migration runs")
+            record.pop("groq_model", None)
+            supabase.table("user_api_keys").upsert(record).execute()
+        else:
+            raise
     return get_user_keys_status(user_id)
+
+
+def fetch_available_groq_models(api_key: str) -> dict:
+    """Query Groq's /v1/models with the user's key and return usable chat models sorted with higher-limit picks first."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise ValueError("Enter your Groq API key first so we can check your available models.")
+
+    with httpx.Client(timeout=10.0) as client:
+        resp = client.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {clean_key}"},
+        )
+
+    if resp.status_code in (401, 403):
+        raise ValueError("Groq rejected this API key. Double-check that you copied the full gsk_... key.")
+    if resp.status_code >= 400:
+        raise ValueError(f"Could not fetch models from Groq (HTTP {resp.status_code}).")
+
+    raw_models = (resp.json() or {}).get("data") or []
+    options: list[dict] = []
+    for item in raw_models:
+        if item.get("active") is False:
+            continue
+        model_id = (item.get("id") or "").strip()
+        if not model_id:
+            continue
+        lower_id = model_id.lower()
+        if any(tok in lower_id for tok in _NON_CHAT_MODEL_TOKENS):
+            continue
+
+        guide = _GROQ_MODEL_GUIDANCE.get(model_id)
+        ctx = int(item.get("context_window") or 0)
+        is_higher = bool(guide["higher_limit"]) if guide else ("8b" in lower_id or "20b" in lower_id or "32b" in lower_id or "scout" in lower_id)
+        options.append(
+            {
+                "id": model_id,
+                "label": guide["label"] if guide else model_id,
+                "tag": guide["tag"] if guide else ("Higher Throughput" if is_higher else "Available"),
+                "summary": (
+                    guide["summary"]
+                    if guide
+                    else f"Context window: {ctx:,} tokens · Provider: {item.get('owned_by') or 'Groq'}."
+                ),
+                "higher_limit": is_higher,
+                "context_window": ctx,
+                "_priority": guide["priority"] if guide else (10 if is_higher else 20),
+            }
+        )
+
+    options.sort(key=lambda m: (m["_priority"], m["id"]))
+    for opt in options:
+        opt.pop("_priority", None)
+
+    recommended_id = next((o["id"] for o in options if o["higher_limit"]), options[0]["id"] if options else DEFAULT_GROQ_MODEL)
+    return {"models": options, "recommended_model": recommended_id}
 
 
 def clear_user_key(user_id: str, key_name: str) -> dict:

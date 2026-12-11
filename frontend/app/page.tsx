@@ -13,6 +13,12 @@ export default function DashboardPage() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("code") || params.get("error")) {
+      window.location.replace(`/auth/callback${window.location.search}`);
+      return;
+    }
+
     async function load() {
       const { data: sessionResp } = await supabase.auth.getSession();
       if (!sessionResp.session) {
@@ -29,6 +35,13 @@ export default function DashboardPage() {
       setLoading(false);
     }
     load();
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session) {
+        load();
+      }
+    });
+    return () => listener.subscription.unsubscribe();
   }, []);
 
   if (isAuthenticated === false) {
@@ -37,7 +50,7 @@ export default function DashboardPage() {
 
   if (isAuthenticated === null) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-originCanvas">
+      <div className="flex min-h-dvh items-center justify-center bg-originCanvas">
         <div className="h-7 w-7 animate-spin rounded-full border-4 border-originCerulean border-t-transparent" />
       </div>
     );
