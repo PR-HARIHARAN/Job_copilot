@@ -60,7 +60,7 @@ def search_linkedin_posts(
 ) -> list[dict]:
     """Run cookie-less harvestapi/linkedin-post-search via langchain-apify ApifyWrapper (low-credit)."""
     settings = get_settings()
-    apify = _get_apify_wrapper((api_token or "").strip() or settings.APIFY_API_TOKEN)
+    apify = _get_apify_wrapper((api_token or "").strip())
     if not apify or not queries:
         return []
 
@@ -159,7 +159,7 @@ def search_x_posts(
 ) -> list[dict]:
     """Run low-cost cookie-less Apify X.com search actor via langchain-apify ApifyWrapper."""
     settings = get_settings()
-    apify = _get_apify_wrapper((api_token or "").strip() or settings.APIFY_API_TOKEN)
+    apify = _get_apify_wrapper((api_token or "").strip())
     if not apify or not queries:
         return []
 

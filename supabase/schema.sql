@@ -216,6 +216,11 @@ create table if not exists public.user_api_keys (
   smtp_app_password_enc text not null default '',
   resend_api_key_enc text not null default '',
   from_email text not null default '',
+  s3_endpoint_url text not null default '',
+  s3_bucket text not null default '',
+  s3_region text not null default 'auto',
+  s3_access_key_id_enc text not null default '',
+  s3_secret_access_key_enc text not null default '',
   updated_at timestamptz not null default now()
 );
 

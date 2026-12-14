@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Play, Save, Sparkles, CheckCircle2, XCircle, Loader2, ShieldCheck, Plus, X, MapPin, Briefcase, KeyRound, Mail, Clock, Trash2 } from "lucide-react";
+import { Play, Save, Sparkles, CheckCircle2, XCircle, Loader2, ShieldCheck, Plus, X, MapPin, Briefcase, KeyRound, Mail, Clock, Trash2, HardDrive } from "lucide-react";
 import { Button, SegmentedControl, Switch } from "glisse";
 import { WaveBars, type WaveBarsAnimation } from "@/components/ui/wave-bars";
 import { supabase, type DigestLog } from "@/lib/supabase";
@@ -11,6 +11,7 @@ import {
   getUserKeys,
   saveUserKeys,
   streamPipelineRun,
+  testUserKey,
   type GroqModelOption,
   type PipelineEvent,
   type UserKeysStatus,
@@ -54,6 +55,15 @@ export default function SettingsPage() {
   const [smtpAppPassword, setSmtpAppPassword] = useState("");
   const [resendKey, setResendKey] = useState("");
   const [fromEmail, setFromEmail] = useState("");
+  const [s3EndpointUrl, setS3EndpointUrl] = useState("");
+  const [s3Bucket, setS3Bucket] = useState("");
+  const [s3Region, setS3Region] = useState("");
+  const [s3AccessKeyId, setS3AccessKeyId] = useState("");
+  const [s3SecretAccessKey, setS3SecretAccessKey] = useState("");
+  const [testingResend, setTestingResend] = useState(false);
+  const [resendTestNotice, setResendTestNotice] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testingS3, setTestingS3] = useState(false);
+  const [s3TestNotice, setS3TestNotice] = useState<{ ok: boolean; message: string } | null>(null);
   const [savingKeys, setSavingKeys] = useState(false);
   const [savedKeysNotice, setSavedKeysNotice] = useState<string | null>(null);
   const [keysError, setKeysError] = useState<string | null>(null);
@@ -87,7 +97,10 @@ export default function SettingsPage() {
       setEmailProvider(ks.email_provider || "smtp");
       setSmtpEmail(ks.smtp_email || "");
       setFromEmail(ks.from_email || "");
-      if (ks.keys.groq_api_key.configured || ks.keys.groq_api_key.server_fallback) {
+      setS3EndpointUrl(ks.s3_endpoint_url || "");
+      setS3Bucket(ks.s3_bucket || "");
+      setS3Region(ks.s3_region || "");
+      if (ks.keys.groq_api_key.configured) {
         fetchGroqModels()
           .then((res) => setGroqModels(res.models || []))
           .catch(() => {});
@@ -123,9 +136,17 @@ export default function SettingsPage() {
         smtp_app_password: smtpAppPassword || undefined,
         resend_api_key: resendKey || undefined,
         from_email: fromEmail,
+        s3_endpoint_url: s3EndpointUrl,
+        s3_bucket: s3Bucket,
+        s3_region: s3Region,
+        s3_access_key_id: s3AccessKeyId || undefined,
+        s3_secret_access_key: s3SecretAccessKey || undefined,
       });
       setKeyStatus(updated);
       setUpstashUrl(updated.upstash_vector_rest_url || "");
+      setS3EndpointUrl(updated.s3_endpoint_url || "");
+      setS3Bucket(updated.s3_bucket || "");
+      setS3Region(updated.s3_region || "");
       setGroqKey("");
       setTavilyKey("");
       setVoyageKey("");
@@ -133,6 +154,8 @@ export default function SettingsPage() {
       setUpstashToken("");
       setSmtpAppPassword("");
       setResendKey("");
+      setS3AccessKeyId("");
+      setS3SecretAccessKey("");
       setSavedKeysNotice("API keys encrypted and saved to your vault!");
       setTimeout(() => setSavedKeysNotice(null), 3500);
     } catch (err) {
@@ -147,8 +170,50 @@ export default function SettingsPage() {
     try {
       const updated = await clearUserKey(keyName);
       setKeyStatus(updated);
+      if (!updated.s3_endpoint_url) setS3EndpointUrl("");
+      if (!updated.s3_bucket) setS3Bucket("");
+      if (!updated.s3_region) setS3Region("");
     } catch (err) {
       setKeysError((err as Error).message);
+    }
+  }
+
+  async function handleTestResend() {
+    setTestingResend(true);
+    setResendTestNotice(null);
+    try {
+      const { data } = await supabase.auth.getUser();
+      const res = await testUserKey({
+        provider: "resend",
+        resend_api_key: resendKey.trim() || undefined,
+        from_email: fromEmail.trim() || undefined,
+        test_to_email: data.user?.email || undefined,
+      });
+      setResendTestNotice({ ok: res.ok, message: res.message });
+    } catch (err) {
+      setResendTestNotice({ ok: false, message: (err as Error).message });
+    } finally {
+      setTestingResend(false);
+    }
+  }
+
+  async function handleTestS3() {
+    setTestingS3(true);
+    setS3TestNotice(null);
+    try {
+      const res = await testUserKey({
+        provider: "s3",
+        s3_endpoint_url: s3EndpointUrl.trim() || undefined,
+        s3_bucket: s3Bucket.trim() || undefined,
+        s3_region: s3Region.trim() || undefined,
+        s3_access_key_id: s3AccessKeyId.trim() || undefined,
+        s3_secret_access_key: s3SecretAccessKey.trim() || undefined,
+      });
+      setS3TestNotice({ ok: res.ok, message: res.message });
+    } catch (err) {
+      setS3TestNotice({ ok: false, message: (err as Error).message });
+    } finally {
+      setTestingS3(false);
     }
   }
 
@@ -639,10 +704,6 @@ export default function SettingsPage() {
                     <span className="font-medium text-originSuccess">
                       Saved in your vault ({st.masked})
                     </span>
-                  ) : st?.server_fallback ? (
-                    <span className="text-originSlate">
-                      Using shared server default until you add yours
-                    </span>
                   ) : (
                     <span className="text-originWarn">Not configured yet</span>
                   )}
@@ -692,8 +753,8 @@ export default function SettingsPage() {
               ? groqModels
               : [
                   { id: "openai/gpt-oss-20b", label: "OpenAI GPT-OSS 20B", tag: "Higher Free Headroom" },
+                  { id: "qwen/qwen3.8-27b", label: "Qwen 3.8 27B", tag: "Higher Throughput" },
                   { id: "openai/gpt-oss-120b", label: "OpenAI GPT-OSS 120B", tag: "Best Quality" },
-                  { id: "qwen/qwen3-32b", label: "Qwen 3 32B", tag: "High RPM" },
                 ]
             ).map((m) => (
               <option key={m.id} value={m.id}>
@@ -768,10 +829,6 @@ export default function SettingsPage() {
                 {keyStatus?.keys.upstash_vector_rest_token?.configured ? (
                   <span className="font-medium text-originSuccess">
                     Saved in your vault ({keyStatus.keys.upstash_vector_rest_token.masked})
-                  </span>
-                ) : keyStatus?.keys.upstash_vector_rest_token?.server_fallback ? (
-                  <span className="text-originSlate">
-                    Using shared server default until you add yours
                   </span>
                 ) : (
                   <span className="text-originWarn">Not configured yet</span>
@@ -902,8 +959,192 @@ export default function SettingsPage() {
                   className="w-full rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
                 />
               </div>
+              <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  loading={testingResend}
+                  icon={<ShieldCheck />}
+                  onClick={handleTestResend}
+                >
+                  Test Resend Key
+                </Button>
+                {resendTestNotice && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                      resendTestNotice.ok ? "text-originSuccess" : "text-originDanger"
+                    }`}
+                  >
+                    {resendTestNotice.ok ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <XCircle className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    {resendTestNotice.message}
+                  </span>
+                )}
+              </div>
             </div>
           )}
+        </div>
+
+        {/* Free S3 Cloud Storage for Resumes */}
+        <div className="origin-surface space-y-4 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="flex items-center gap-1.5 text-sm font-semibold text-originInk">
+                <HardDrive className="h-4 w-4 text-originCerulean" />
+                Free S3 Cloud Storage (Resumes &amp; Tailored PDFs)
+              </h3>
+              <p className="text-xs text-originSubtle">
+                Recommended: Backblaze B2 gives 10 GB permanently free without a credit card. Leave empty to use built-in storage.
+              </p>
+            </div>
+            {keyStatus?.keys.s3_access_key_id?.configured &&
+              keyStatus?.keys.s3_secret_access_key?.configured &&
+              keyStatus?.s3_bucket && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-originSuccess/15 px-2.5 py-1 text-[11px] font-medium text-originSuccess">
+                  <CheckCircle2 className="h-3 w-3" />
+                  Connected ({keyStatus.s3_bucket})
+                </span>
+              )}
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs font-medium text-originSubtle">
+                S3 Endpoint URL
+              </label>
+              <input
+                type="url"
+                value={s3EndpointUrl}
+                onChange={(e) => {
+                  setS3EndpointUrl(e.target.value);
+                  setS3TestNotice(null);
+                }}
+                placeholder="https://s3.us-west-004.backblazeb2.com"
+                className="w-full rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-originSubtle">
+                Region (optional)
+              </label>
+              <input
+                value={s3Region}
+                onChange={(e) => {
+                  setS3Region(e.target.value);
+                  setS3TestNotice(null);
+                }}
+                placeholder="us-west-004"
+                className="w-full rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-originSubtle">
+                Bucket Name
+              </label>
+              <input
+                value={s3Bucket}
+                onChange={(e) => {
+                  setS3Bucket(e.target.value);
+                  setS3TestNotice(null);
+                }}
+                placeholder="job-copilot-resumes"
+                className="w-full rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-originSubtle">
+                Access Key ID (keyID)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={s3AccessKeyId}
+                  onChange={(e) => {
+                    setS3AccessKeyId(e.target.value);
+                    setS3TestNotice(null);
+                  }}
+                  placeholder={
+                    keyStatus?.keys.s3_access_key_id?.configured
+                      ? `Saved (${keyStatus.keys.s3_access_key_id.masked})`
+                      : "005..."
+                  }
+                  className="min-w-0 flex-1 rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+                />
+                {keyStatus?.keys.s3_access_key_id?.configured && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    destructive
+                    icon={<Trash2 />}
+                    onClick={() => handleClearKey("s3_access_key_id")}
+                    aria-label="Clear S3 access key ID"
+                  />
+                )}
+              </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-originSubtle">
+                Secret Access Key (applicationKey)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={s3SecretAccessKey}
+                  onChange={(e) => {
+                    setS3SecretAccessKey(e.target.value);
+                    setS3TestNotice(null);
+                  }}
+                  placeholder={
+                    keyStatus?.keys.s3_secret_access_key?.configured
+                      ? `Saved (${keyStatus.keys.s3_secret_access_key.masked})`
+                      : "K005..."
+                  }
+                  className="min-w-0 flex-1 rounded-full border border-originSlate/25 bg-white px-4 py-2 text-xs text-originInk outline-none focus:border-originDeep"
+                />
+                {keyStatus?.keys.s3_secret_access_key?.configured && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    destructive
+                    icon={<Trash2 />}
+                    onClick={() => handleClearKey("s3_secret_access_key")}
+                    aria-label="Clear S3 secret access key"
+                  />
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <Button
+              type="button"
+              size="sm"
+              loading={testingS3}
+              icon={<ShieldCheck />}
+              onClick={handleTestS3}
+            >
+              Test S3 Bucket
+            </Button>
+            {s3TestNotice && (
+              <span
+                className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                  s3TestNotice.ok ? "text-originSuccess" : "text-originDanger"
+                }`}
+              >
+                {s3TestNotice.ok ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <XCircle className="h-3.5 w-3.5 shrink-0" />
+                )}
+                {s3TestNotice.message}
+              </span>
+            )}
+          </div>
         </div>
 
         {keysError && (

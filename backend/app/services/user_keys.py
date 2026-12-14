@@ -19,6 +19,8 @@ VALID_KEY_FIELDS = (
     "upstash_vector_rest_token",
     "smtp_app_password",
     "resend_api_key",
+    "s3_access_key_id",
+    "s3_secret_access_key",
 )
 
 
@@ -42,40 +44,54 @@ _GROQ_MODEL_GUIDANCE: dict[str, dict] = {
         "higher_limit": True,
         "priority": 1,
     },
-    "qwen/qwen3-32b": {
-        "label": "Qwen 3 32B",
-        "tag": "Higher Request Limit",
-        "summary": "60 requests/min on free tier — strong reasoning with high availability.",
+    "openai/gpt-oss-20b": {
+        "label": "OpenAI GPT-OSS 20B",
+        "tag": "Higher Free Limit · Recommended",
+        "summary": "Lighter and faster — uses fewer tokens per turn so you avoid limit errors on free tier.",
         "higher_limit": True,
         "priority": 2,
     },
-    "openai/gpt-oss-20b": {
-        "label": "OpenAI GPT-OSS 20B",
-        "tag": "Higher Token Headroom · Recommended",
-        "summary": "Lighter and faster — uses fewer tokens per turn so you hit fewer limit errors.",
+    "qwen/qwen3.8-27b": {
+        "label": "Qwen 3.8 27B",
+        "tag": "Higher Throughput",
+        "summary": "Fast compact reasoning model with strong structured output for job workflows.",
         "higher_limit": True,
         "priority": 3,
+    },
+    "qwen/qwen3-32b": {
+        "label": "Qwen 3 32B",
+        "tag": "High Request Limit",
+        "summary": "Fast 32B reasoning model with generous RPM limits.",
+        "higher_limit": True,
+        "priority": 4,
     },
     "meta-llama/llama-4-scout-17b-16e-instruct": {
         "label": "Llama 4 Scout 17B",
         "tag": "Higher TPM",
         "summary": "Fast modern Llama 4 model with generous token throughput.",
         "higher_limit": True,
-        "priority": 4,
+        "priority": 5,
+    },
+    "allam-2-7b": {
+        "label": "ALLaM 2 7B",
+        "tag": "Compact 7B",
+        "summary": "Lightweight 7B model with fast responses.",
+        "higher_limit": True,
+        "priority": 6,
     },
     "llama-3.3-70b-versatile": {
         "label": "Llama 3.3 70B Versatile",
         "tag": "Balanced",
         "summary": "Strong writing and structured output across everyday job workflows.",
         "higher_limit": False,
-        "priority": 5,
+        "priority": 7,
     },
     "openai/gpt-oss-120b": {
         "label": "OpenAI GPT-OSS 120B",
-        "tag": "Smartest Quality",
-        "summary": "Deepest reasoning for resumes & answers (~8K tokens/min free limit).",
+        "tag": "Best Quality",
+        "summary": "Deepest reasoning for tricky resumes & tailored answers (~8K TPM free limit).",
         "higher_limit": False,
-        "priority": 6,
+        "priority": 8,
     },
 }
 
@@ -94,6 +110,11 @@ class UserRuntimeKeys:
     smtp_app_password: str = ""
     resend_api_key: str = ""
     from_email: str = ""
+    s3_endpoint_url: str = ""
+    s3_bucket: str = ""
+    s3_region: str = "auto"
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
     using_user_keys: bool = False
 
 
@@ -152,8 +173,7 @@ def _fetch_raw_row(user_id: str) -> dict:
 
 
 def get_effective_keys(user_id: str) -> UserRuntimeKeys:
-    """Resolve user's decrypted API keys from DB, falling back to server .env defaults."""
-    settings = get_settings()
+    """Resolve user's decrypted BYOK API keys strictly from DB (never fall back to server .env keys)."""
     row = _fetch_raw_row(user_id)
 
     u_groq = decrypt_secret(row.get("groq_api_key_enc", ""))
@@ -164,24 +184,46 @@ def get_effective_keys(user_id: str) -> UserRuntimeKeys:
     u_upstash_token = decrypt_secret(row.get("upstash_vector_rest_token_enc", ""))
     u_smtp_pw = decrypt_secret(row.get("smtp_app_password_enc", ""))
     u_resend = decrypt_secret(row.get("resend_api_key_enc", ""))
+    u_s3_endpoint = (row.get("s3_endpoint_url") or "").strip().rstrip("/")
+    u_s3_bucket = (row.get("s3_bucket") or "").strip()
+    u_s3_region = (row.get("s3_region") or "").strip() or "auto"
+    u_s3_access_id = decrypt_secret(row.get("s3_access_key_id_enc", ""))
+    u_s3_secret = decrypt_secret(row.get("s3_secret_access_key_enc", ""))
 
     has_any_user_key = any(
-        [u_groq, u_tavily, u_voyage, u_apify, u_upstash_url, u_upstash_token, u_smtp_pw, u_resend]
+        [
+            u_groq,
+            u_tavily,
+            u_voyage,
+            u_apify,
+            u_upstash_url,
+            u_upstash_token,
+            u_smtp_pw,
+            u_resend,
+            u_s3_bucket,
+            u_s3_access_id,
+            u_s3_secret,
+        ]
     )
 
     return UserRuntimeKeys(
-        groq_api_key=u_groq or settings.GROQ_API_KEY,
+        groq_api_key=u_groq,
         groq_model=(row.get("groq_model") or "").strip() or DEFAULT_GROQ_MODEL,
-        tavily_api_key=u_tavily or settings.TAVILY_API_KEY,
-        voyage_api_key=u_voyage or settings.VOYAGE_API_KEY,
-        apify_api_token=u_apify or settings.APIFY_API_TOKEN,
-        upstash_vector_rest_url=u_upstash_url or (settings.UPSTASH_VECTOR_REST_URL or "").strip().rstrip("/"),
-        upstash_vector_rest_token=u_upstash_token or settings.UPSTASH_VECTOR_REST_TOKEN,
+        tavily_api_key=u_tavily,
+        voyage_api_key=u_voyage,
+        apify_api_token=u_apify,
+        upstash_vector_rest_url=u_upstash_url,
+        upstash_vector_rest_token=u_upstash_token,
         email_provider=(row.get("email_provider") or "smtp"),
         smtp_email=(row.get("smtp_email") or "").strip(),
         smtp_app_password=u_smtp_pw,
-        resend_api_key=u_resend or settings.RESEND_API_KEY,
-        from_email=(row.get("from_email") or "").strip() or settings.FROM_EMAIL,
+        resend_api_key=u_resend,
+        from_email=(row.get("from_email") or "").strip() or "Job Copilot <onboarding@resend.dev>",
+        s3_endpoint_url=u_s3_endpoint,
+        s3_bucket=u_s3_bucket,
+        s3_region=u_s3_region,
+        s3_access_key_id=u_s3_access_id,
+        s3_secret_access_key=u_s3_secret,
         using_user_keys=has_any_user_key,
     )
 
@@ -199,6 +241,8 @@ def get_user_keys_status(user_id: str) -> dict:
         "upstash_vector": decrypt_secret(row.get("upstash_vector_rest_token_enc", "")),
         "smtp_app_password": decrypt_secret(row.get("smtp_app_password_enc", "")),
         "resend": decrypt_secret(row.get("resend_api_key_enc", "")),
+        "s3_access_key_id": decrypt_secret(row.get("s3_access_key_id_enc", "")),
+        "s3_secret_access_key": decrypt_secret(row.get("s3_secret_access_key_enc", "")),
     }
 
     return {
@@ -209,30 +253,33 @@ def get_user_keys_status(user_id: str) -> dict:
         "smtp_email": row.get("smtp_email") or "",
         "from_email": row.get("from_email") or "",
         "upstash_vector_rest_url": row.get("upstash_vector_rest_url") or "",
+        "s3_endpoint_url": row.get("s3_endpoint_url") or "",
+        "s3_bucket": row.get("s3_bucket") or "",
+        "s3_region": row.get("s3_region") or "auto",
         "keys": {
             "groq_api_key": {
                 "configured": bool(dec["groq"]),
-                "server_fallback": bool(settings.GROQ_API_KEY),
+                "server_fallback": False,
                 "masked": mask_secret(dec["groq"]),
             },
             "tavily_api_key": {
                 "configured": bool(dec["tavily"]),
-                "server_fallback": bool(settings.TAVILY_API_KEY),
+                "server_fallback": False,
                 "masked": mask_secret(dec["tavily"]),
             },
             "voyage_api_key": {
                 "configured": bool(dec["voyage"]),
-                "server_fallback": bool(settings.VOYAGE_API_KEY),
+                "server_fallback": False,
                 "masked": mask_secret(dec["voyage"]),
             },
             "apify_api_token": {
                 "configured": bool(dec["apify"]),
-                "server_fallback": bool(settings.APIFY_API_TOKEN),
+                "server_fallback": False,
                 "masked": mask_secret(dec["apify"]),
             },
             "upstash_vector_rest_token": {
                 "configured": bool(dec["upstash_vector"]),
-                "server_fallback": bool(settings.UPSTASH_VECTOR_REST_TOKEN and settings.UPSTASH_VECTOR_REST_URL),
+                "server_fallback": False,
                 "masked": mask_secret(dec["upstash_vector"]),
             },
             "smtp_app_password": {
@@ -242,8 +289,18 @@ def get_user_keys_status(user_id: str) -> dict:
             },
             "resend_api_key": {
                 "configured": bool(dec["resend"]),
-                "server_fallback": bool(settings.RESEND_API_KEY),
+                "server_fallback": False,
                 "masked": mask_secret(dec["resend"]),
+            },
+            "s3_access_key_id": {
+                "configured": bool(dec["s3_access_key_id"]),
+                "server_fallback": False,
+                "masked": mask_secret(dec["s3_access_key_id"]),
+            },
+            "s3_secret_access_key": {
+                "configured": bool(dec["s3_secret_access_key"]),
+                "server_fallback": False,
+                "masked": mask_secret(dec["s3_secret_access_key"]),
             },
         },
         "updated_at": row.get("updated_at"),
@@ -269,6 +326,11 @@ def upsert_user_keys(user_id: str, payload: dict) -> dict:
         "email_provider": existing.get("email_provider") or "smtp",
         "smtp_email": existing.get("smtp_email") or "",
         "from_email": existing.get("from_email") or "",
+        "s3_endpoint_url": existing.get("s3_endpoint_url") or "",
+        "s3_bucket": existing.get("s3_bucket") or "",
+        "s3_region": existing.get("s3_region") or "auto",
+        "s3_access_key_id_enc": existing.get("s3_access_key_id_enc", ""),
+        "s3_secret_access_key_enc": existing.get("s3_secret_access_key_enc", ""),
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -287,13 +349,30 @@ def upsert_user_keys(user_id: str, payload: dict) -> dict:
         record["smtp_email"] = payload["smtp_email"].strip()
     if payload.get("from_email") is not None:
         record["from_email"] = payload["from_email"].strip()
+    if payload.get("s3_endpoint_url") is not None:
+        record["s3_endpoint_url"] = payload["s3_endpoint_url"].strip().rstrip("/")
+    if payload.get("s3_bucket") is not None:
+        record["s3_bucket"] = payload["s3_bucket"].strip()
+    if payload.get("s3_region") is not None:
+        record["s3_region"] = payload["s3_region"].strip() or "auto"
 
     try:
         supabase.table("user_api_keys").upsert(record).execute()
     except Exception as exc:
-        if "groq_model" in str(exc):
-            logger.warning("user_api_keys.groq_model column missing; saving without it until SQL migration runs")
-            record.pop("groq_model", None)
+        err_str = str(exc)
+        optional_cols = (
+            "groq_model",
+            "s3_endpoint_url",
+            "s3_bucket",
+            "s3_region",
+            "s3_access_key_id_enc",
+            "s3_secret_access_key_enc",
+        )
+        missing = [c for c in optional_cols if c in err_str]
+        if missing:
+            logger.warning("user_api_keys missing column(s) %s; saving available fields cleanly", missing)
+            for col in missing:
+                record.pop(col, None)
             supabase.table("user_api_keys").upsert(record).execute()
         else:
             raise
@@ -331,7 +410,14 @@ def fetch_available_groq_models(api_key: str) -> dict:
 
         guide = _GROQ_MODEL_GUIDANCE.get(model_id)
         ctx = int(item.get("context_window") or 0)
-        is_higher = bool(guide["higher_limit"]) if guide else ("8b" in lower_id or "20b" in lower_id or "32b" in lower_id or "scout" in lower_id)
+        is_higher = bool(guide["higher_limit"]) if guide else (
+            "7b" in lower_id
+            or "8b" in lower_id
+            or "20b" in lower_id
+            or "27b" in lower_id
+            or "32b" in lower_id
+            or "scout" in lower_id
+        )
         options.append(
             {
                 "id": model_id,
@@ -354,6 +440,296 @@ def fetch_available_groq_models(api_key: str) -> dict:
 
     recommended_id = next((o["id"] for o in options if o["higher_limit"]), options[0]["id"] if options else DEFAULT_GROQ_MODEL)
     return {"models": options, "recommended_model": recommended_id}
+
+
+def test_provider_key(user_id: str, provider: str, overrides: dict | None = None) -> dict:
+    """Verify whether a BYOK API credential (entered override or user's own saved key) is actively working."""
+    ov = overrides or {}
+    row = _fetch_raw_row(user_id)
+    clean_provider = (provider or "").strip().lower()
+
+    def _pick(ov_key: str, enc_col: str, plain_col: str | None = None) -> tuple[str, str]:
+        raw = (ov.get(ov_key) or "").strip()
+        if raw:
+            return raw, "entered"
+        saved = (
+            (row.get(plain_col) or "").strip()
+            if plain_col
+            else decrypt_secret(row.get(enc_col, ""))
+        )
+        if saved:
+            return saved, "saved"
+        return "", "missing"
+
+    if clean_provider == "groq":
+        key, _source = _pick("groq_api_key", "groq_api_key_enc")
+        if not key:
+            return {"ok": False, "provider": "groq", "message": "Enter a Groq API key first."}
+        model_info = fetch_available_groq_models(key)
+        selected_model = (ov.get("groq_model") or "").strip() or (row.get("groq_model") or "").strip() or model_info["recommended_model"]
+        with httpx.Client(timeout=12.0) as client:
+            chat_resp = client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={
+                    "model": selected_model,
+                    "messages": [{"role": "user", "content": "Reply with OK"}],
+                    "max_tokens": 4,
+                    "temperature": 0,
+                },
+            )
+        if chat_resp.status_code in (401, 403):
+            return {"ok": False, "provider": "groq", "message": "Groq rejected this API key. Check that you copied the full gsk_... key."}
+        if chat_resp.status_code == 429:
+            return {
+                "ok": False,
+                "provider": "groq",
+                "message": f"Key is valid, but {selected_model} hit a temporary rate limit. Try switching to another Higher Limit model.",
+                "models": model_info["models"],
+                "recommended_model": model_info["recommended_model"],
+            }
+        if chat_resp.status_code >= 400:
+            detail = ""
+            try:
+                detail = ((chat_resp.json() or {}).get("error") or {}).get("message", "")
+            except Exception:
+                detail = chat_resp.text[:140]
+            return {
+                "ok": False,
+                "provider": "groq",
+                "message": f"Groq model '{selected_model}' test failed: {detail or f'HTTP {chat_resp.status_code}'}",
+                "models": model_info["models"],
+                "recommended_model": model_info["recommended_model"],
+            }
+        return {
+            "ok": True,
+            "provider": "groq",
+            "message": f"Working! Verified your Groq key and tested {selected_model} ({len(model_info['models'])} models ready).",
+            "models": model_info["models"],
+            "recommended_model": model_info["recommended_model"],
+        }
+
+    if clean_provider == "apify":
+        token, _source = _pick("apify_api_token", "apify_api_token_enc")
+        if not token:
+            return {"ok": False, "provider": "apify", "message": "Enter an Apify API token first."}
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(
+                "https://api.apify.com/v2/users/me",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        if resp.status_code in (401, 403):
+            return {"ok": False, "provider": "apify", "message": "Apify rejected this token. Check Settings -> API & Integrations in Apify Console."}
+        if resp.status_code >= 400:
+            return {"ok": False, "provider": "apify", "message": f"Apify check failed (HTTP {resp.status_code})."}
+        data = (resp.json() or {}).get("data") or {}
+        username = data.get("username") or data.get("email") or "Apify user"
+        return {"ok": True, "provider": "apify", "message": f"Working! Connected to Apify account (@{username})."}
+
+    if clean_provider == "tavily":
+        key, _source = _pick("tavily_api_key", "tavily_api_key_enc")
+        if not key:
+            return {"ok": False, "provider": "tavily", "message": "Enter a Tavily API key first."}
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(
+                "https://api.tavily.com/usage",
+                headers={"Authorization": f"Bearer {key}"},
+            )
+        if resp.status_code in (401, 403):
+            return {"ok": False, "provider": "tavily", "message": "Tavily rejected this key. Make sure it starts with tvly- and is active."}
+        if resp.status_code >= 400:
+            return {"ok": False, "provider": "tavily", "message": f"Tavily check failed (HTTP {resp.status_code})."}
+        usage = resp.json() or {}
+        key_usage = (usage.get("key") or {}).get("usage")
+        limit = (usage.get("account") or {}).get("plan_limit")
+        extra = f" (used {key_usage}/{limit} credits)" if key_usage is not None and limit else ""
+        return {"ok": True, "provider": "tavily", "message": f"Working! Tavily web search key is active{extra}."}
+
+    if clean_provider == "voyage":
+        key, _source = _pick("voyage_api_key", "voyage_api_key_enc")
+        if not key:
+            return {"ok": False, "provider": "voyage", "message": "Enter a Voyage AI API key first."}
+        with httpx.Client(timeout=12.0) as client:
+            resp = client.post(
+                "https://api.voyageai.com/v1/embeddings",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={"input": ["health check"], "model": "voyage-3-lite", "input_type": "query"},
+            )
+        if resp.status_code in (401, 403):
+            return {"ok": False, "provider": "voyage", "message": "Voyage AI rejected this key. Double-check your pa-... key."}
+        if resp.status_code >= 400:
+            return {"ok": False, "provider": "voyage", "message": f"Voyage AI check failed (HTTP {resp.status_code})."}
+        emb_data = (resp.json() or {}).get("data") or []
+        dims = len(emb_data[0].get("embedding") or []) if emb_data else 0
+        return {"ok": True, "provider": "voyage", "message": f"Working! Voyage AI generated a {dims}-dim embedding."}
+
+    if clean_provider == "upstash":
+        url, _ = _pick("upstash_vector_rest_url", "", plain_col="upstash_vector_rest_url")
+        token, _ = _pick("upstash_vector_rest_token", "upstash_vector_rest_token_enc")
+        url = url.rstrip("/")
+        if not url or not token:
+            return {"ok": False, "provider": "upstash", "message": "Enter both your Upstash Vector URL and REST Token first."}
+        if not url.startswith(("https://", "http://")):
+            return {"ok": False, "provider": "upstash", "message": "Upstash Vector URL should start with https://..."}
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(
+                f"{url}/info",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        if resp.status_code in (401, 403):
+            return {"ok": False, "provider": "upstash", "message": "Upstash rejected this token. Check your REST Token."}
+        if resp.status_code >= 400:
+            return {"ok": False, "provider": "upstash", "message": f"Could not reach Upstash Vector index (HTTP {resp.status_code}). Check URL."}
+        info = (resp.json() or {}).get("result") or {}
+        dims = int(info.get("dimension") or 0)
+        sim = str(info.get("similarityFunction") or "")
+        vecs = int(info.get("vectorCount") or 0)
+        if dims and dims != 512:
+            return {
+                "ok": False,
+                "provider": "upstash",
+                "message": f"Connected, but your index has {dims} dimensions. Create an index with 512 dimensions (Cosine) for Voyage embeddings.",
+            }
+        return {
+            "ok": True,
+            "provider": "upstash",
+            "message": f"Working! Upstash Vector ready ({dims or 512} dims, {sim or 'COSINE'}, {vecs} stored vectors).",
+        }
+
+    if clean_provider == "resend":
+        key, _ = _pick("resend_api_key", "resend_api_key_enc")
+        from_email = (ov.get("from_email") or "").strip() or (row.get("from_email") or "").strip() or "Job Copilot <onboarding@resend.dev>"
+        if not key:
+            return {"ok": False, "provider": "resend", "message": "Enter a Resend API key first."}
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.get(
+                "https://api.resend.com/domains",
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            if resp.status_code in (401, 403):
+                err_name = ""
+                err_msg = ""
+                try:
+                    err_json = resp.json() or {}
+                    err_name = str(err_json.get("name") or "").lower()
+                    err_msg = str(err_json.get("message") or "")
+                except Exception:
+                    err_msg = resp.text[:160]
+
+                is_send_only = (
+                    "restricted" in err_name
+                    or "restricted" in err_msg.lower()
+                    or "only send emails" in err_msg.lower()
+                )
+                if is_send_only:
+                    # Sending-Access keys cannot read GET /domains; verify via POST /emails instead.
+                    target_email = (ov.get("test_to_email") or "").strip()
+                    if not target_email:
+                        try:
+                            prof = (
+                                get_supabase()
+                                .table("user_profiles")
+                                .select("email")
+                                .eq("user_id", user_id)
+                                .maybe_single()
+                                .execute()
+                            )
+                            target_email = ((prof.data or {}).get("email") or "").strip()
+                        except Exception:
+                            target_email = ""
+                    target_email = target_email or "delivered@resend.dev"
+
+                    send_resp = client.post(
+                        "https://api.resend.com/emails",
+                        headers={
+                            "Authorization": f"Bearer {key}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "from": from_email,
+                            "to": [target_email],
+                            "subject": "Job Copilot — Resend API Test",
+                            "text": "Your Resend Sending-Access key is connected and ready for daily 9:00 AM IST job alerts.",
+                        },
+                    )
+                    if send_resp.status_code in (200, 201):
+                        return {
+                            "ok": True,
+                            "provider": "resend",
+                            "message": f"Working! Verified Sending-Access key and sent a test email to {target_email}.",
+                        }
+                    s_msg = ""
+                    try:
+                        s_msg = str((send_resp.json() or {}).get("message") or "")
+                    except Exception:
+                        s_msg = send_resp.text[:160]
+                    if send_resp.status_code == 403 and (
+                        "your own email" in s_msg.lower() or "testing emails" in s_msg.lower()
+                    ):
+                        return {
+                            "ok": True,
+                            "provider": "resend",
+                            "message": f"Working! Your Sending-Access key is valid. Note: {s_msg}",
+                        }
+                    if send_resp.status_code == 401:
+                        return {
+                            "ok": False,
+                            "provider": "resend",
+                            "message": s_msg or "Resend rejected this API key.",
+                        }
+                    return {
+                        "ok": False,
+                        "provider": "resend",
+                        "message": f"API key verified, but sender check failed: {s_msg or f'HTTP {send_resp.status_code}'}",
+                    }
+
+                return {
+                    "ok": False,
+                    "provider": "resend",
+                    "message": err_msg or "Resend rejected this key. Make sure it starts with re_ and is active.",
+                }
+            if resp.status_code >= 400:
+                return {"ok": False, "provider": "resend", "message": f"Resend check failed (HTTP {resp.status_code})."}
+            domains = (resp.json() or {}).get("data") or []
+            verified_domains = [
+                d.get("name", "")
+                for d in domains
+                if isinstance(d, dict) and d.get("status") == "verified"
+            ]
+            if from_email and "@" in from_email:
+                email_part = from_email.split("<")[-1].rstrip(">").strip()
+                domain = email_part.split("@")[-1].lower()
+                if domain != "resend.dev" and domain not in [d.lower() for d in verified_domains]:
+                    return {
+                        "ok": False,
+                        "provider": "resend",
+                        "message": (
+                            f"API key works, but '{domain}' is not verified in Resend yet. "
+                            + (
+                                f"Verified domains: {', '.join(verified_domains)}."
+                                if verified_domains
+                                else "Verify your domain in Resend or use onboarding@resend.dev for testing."
+                            )
+                        ),
+                    }
+            domain_note = (
+                f" Verified domain(s): {', '.join(verified_domains)}."
+                if verified_domains
+                else " No custom domain verified yet (use onboarding@resend.dev to test sending to your own Resend email)."
+            )
+            return {"ok": True, "provider": "resend", "message": f"Working! Resend API key is valid.{domain_note}"}
+
+    if clean_provider == "s3":
+        from app.services.object_storage import test_s3_connection
+
+        endpoint, _ = _pick("s3_endpoint_url", "", plain_col="s3_endpoint_url")
+        bucket, _ = _pick("s3_bucket", "", plain_col="s3_bucket")
+        region, _ = _pick("s3_region", "", plain_col="s3_region")
+        access_id, _ = _pick("s3_access_key_id", "s3_access_key_id_enc")
+        secret_key, _ = _pick("s3_secret_access_key", "s3_secret_access_key_enc")
+        return test_s3_connection(endpoint, bucket, region or "auto", access_id, secret_key)
+
+    raise ValueError(f"Unsupported API provider: {provider}")
 
 
 def clear_user_key(user_id: str, key_name: str) -> dict:

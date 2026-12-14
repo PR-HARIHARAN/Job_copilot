@@ -362,9 +362,237 @@ def test_fetch_available_groq_models_filters_and_recommends():
     assert "deprecated-model" not in ids
     assert "openai/gpt-oss-20b" in ids
     assert "openai/gpt-oss-120b" in ids
-    assert out["recommended_model"] == "qwen/qwen3-32b"
+    assert out["recommended_model"] == "openai/gpt-oss-20b"
 
 
 def test_groq_models_route_requires_auth():
     res = client.post("/api/keys/groq-models", json={"groq_api_key": "gsk_test"})
     assert res.status_code == 401
+
+
+def test_key_test_route_requires_auth():
+    res = client.post("/api/keys/test", json={"provider": "tavily", "tavily_api_key": "tvly-x"})
+    assert res.status_code == 401
+
+
+def test_test_provider_key_verifies_upstash_dims_and_resend_domains():
+    from app.services.user_keys import test_provider_key
+
+    # Upstash wrong dimension (1536 instead of 512)
+    upstash_bad = MagicMock()
+    upstash_bad.status_code = 200
+    upstash_bad.json.return_value = {"result": {"dimension": 1536, "similarityFunction": "COSINE", "vectorCount": 0}}
+    cm = MagicMock()
+    cm.__enter__.return_value.get.return_value = upstash_bad
+    cm.__exit__.return_value = False
+
+    with patch("app.services.user_keys._fetch_raw_row", return_value={}), patch(
+        "app.services.user_keys.httpx.Client", return_value=cm
+    ):
+        res_bad = test_provider_key(
+            "u1",
+            "upstash",
+            {"upstash_vector_rest_url": "https://x.upstash.io", "upstash_vector_rest_token": "tok"},
+        )
+    assert res_bad["ok"] is False
+    assert "512" in res_bad["message"]
+
+    # Resend domain verified check
+    resend_ok = MagicMock()
+    resend_ok.status_code = 200
+    resend_ok.json.return_value = {"data": [{"name": "hariharan.dev", "status": "verified"}]}
+    cm2 = MagicMock()
+    cm2.__enter__.return_value.get.return_value = resend_ok
+    cm2.__exit__.return_value = False
+
+    with patch("app.services.user_keys._fetch_raw_row", return_value={}), patch(
+        "app.services.user_keys.httpx.Client", return_value=cm2
+    ):
+        res_ok = test_provider_key(
+            "u1",
+            "resend",
+            {"resend_api_key": "re_test", "from_email": "Job Copilot <alerts@hariharan.dev>"},
+        )
+    assert res_ok["ok"] is True
+    assert "hariharan.dev" in res_ok["message"]
+
+
+def test_get_effective_keys_does_not_fallback_to_env():
+    from app.services.user_keys import get_effective_keys
+
+    fake_settings = MagicMock(
+        GROQ_API_KEY="env_groq",
+        TAVILY_API_KEY="env_tavily",
+        VOYAGE_API_KEY="env_voyage",
+        APIFY_API_TOKEN="env_apify",
+        UPSTASH_VECTOR_REST_URL="https://env.upstash.io",
+        UPSTASH_VECTOR_REST_TOKEN="env_upstash",
+        RESEND_API_KEY="env_resend",
+    )
+    with patch("app.services.user_keys._fetch_raw_row", return_value={}), patch(
+        "app.services.user_keys.get_settings", return_value=fake_settings, create=True
+    ):
+        keys = get_effective_keys("user-without-keys")
+
+    assert keys.groq_api_key == ""
+    assert keys.tavily_api_key == ""
+    assert keys.voyage_api_key == ""
+    assert keys.apify_api_token == ""
+    assert keys.upstash_vector_rest_url == ""
+    assert keys.upstash_vector_rest_token == ""
+    assert keys.resend_api_key == ""
+    assert keys.using_user_keys is False
+
+
+def test_object_storage_s3_upload_and_inline_signed_url():
+    from app.services.object_storage import (
+        create_resume_signed_url,
+        derive_s3_region,
+        normalize_s3_endpoint,
+        test_s3_connection,
+        upload_resume_object,
+    )
+
+    assert (
+        normalize_s3_endpoint("s3.us-west-004.backblazeb2.com/")
+        == "https://s3.us-west-004.backblazeb2.com"
+    )
+    assert derive_s3_region("https://s3.us-west-004.backblazeb2.com", "") == "us-west-004"
+    assert derive_s3_region("https://fly.storage.tigris.dev", "auto") == "auto"
+
+    mock_client = MagicMock()
+    mock_client.generate_presigned_url.return_value = "https://b2.example/presigned.pdf"
+    s3_keys = UserRuntimeKeys(
+        s3_endpoint_url="https://s3.us-west-004.backblazeb2.com",
+        s3_bucket="my-resumes",
+        s3_region="us-west-004",
+        s3_access_key_id="005abc",
+        s3_secret_access_key="K005secret",
+    )
+
+    with patch("app.services.object_storage.boto3.client", return_value=mock_client) as mock_boto, patch(
+        "app.services.object_storage.get_effective_keys", return_value=s3_keys
+    ):
+        res = test_s3_connection(
+            "https://s3.us-west-004.backblazeb2.com",
+            "my-resumes",
+            "",
+            "005abc0000000000000000001",
+            "K005secret",
+        )
+        assert res["ok"] is True
+        assert "my-resumes" in res["message"]
+        mock_client.head_bucket.assert_not_called()
+        mock_client.put_object.assert_called()
+        mock_client.get_object.assert_called_once()
+        mock_client.delete_object.assert_called_once()
+        cfg = mock_boto.call_args.kwargs["config"]
+        assert cfg.request_checksum_calculation == "when_required"
+        assert cfg.response_checksum_validation == "when_required"
+
+        stored_path = upload_resume_object(
+            "user-1",
+            "user-1/tailored.pdf",
+            b"%PDF-1.4 mock",
+            "application/pdf",
+        )
+        assert stored_path == "s3:user-1/tailored.pdf"
+
+        signed = create_resume_signed_url(
+            "user-1",
+            stored_path,
+            expires_in=600,
+        )
+        assert signed == "https://b2.example/presigned.pdf"
+        _, call_kwargs = mock_client.generate_presigned_url.call_args
+        assert call_kwargs["Params"]["ResponseContentDisposition"] == "inline"
+        assert call_kwargs["Params"]["ResponseContentType"] == "application/pdf"
+
+    from botocore.exceptions import ClientError
+
+    master_fail_client = MagicMock()
+    master_fail_client.put_object.side_effect = ClientError(
+        {"Error": {"Code": "403", "Message": "Forbidden"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+        "PutObject",
+    )
+    with patch("app.services.object_storage.boto3.client", return_value=master_fail_client):
+        master_res = test_s3_connection(
+            "s3.us-east-005.backblazeb2.com",
+            "Resume20",
+            "",
+            "fd9a54e702b5",
+            "0057367040cf4d9_mock_master_key",
+        )
+        assert master_res["ok"] is False
+        assert "Master Application Keys" in master_res["message"]
+
+
+def test_resend_sending_access_key_verification():
+    from app.services.user_keys import test_provider_key
+
+    restricted_domains_resp = MagicMock(
+        status_code=401,
+        text='{"name":"restricted_api_key","message":"This API key is restricted to only send emails"}',
+    )
+    restricted_domains_resp.json.return_value = {
+        "name": "restricted_api_key",
+        "message": "This API key is restricted to only send emails",
+    }
+    own_email_403_resp = MagicMock(
+        status_code=403,
+        text='{"name":"validation_error","message":"You can only send testing emails to your own email address."}',
+    )
+    own_email_403_resp.json.return_value = {
+        "name": "validation_error",
+        "message": "You can only send testing emails to your own email address.",
+    }
+
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.get.return_value = restricted_domains_resp
+    mock_http.post.return_value = own_email_403_resp
+
+    with patch("app.services.user_keys._fetch_raw_row", return_value={}), patch(
+        "app.services.user_keys.httpx.Client", return_value=mock_http
+    ), patch("app.services.user_keys.httpx.get", return_value=restricted_domains_resp), patch(
+        "app.services.user_keys.httpx.post", return_value=own_email_403_resp
+    ):
+        result = test_provider_key(
+            "user-1",
+            "resend",
+            {
+                "resend_api_key": "re_test_valid_sending_key",
+                "from_email": "Job Copilot <onboarding@resend.dev>",
+                "test_to_email": "owner@example.com",
+            },
+        )
+    assert result["ok"] is True
+
+    invalid_resp = MagicMock(
+        status_code=401,
+        text='{"name":"validation_error","message":"API key is invalid"}',
+    )
+    invalid_resp.json.return_value = {
+        "name": "validation_error",
+        "message": "API key is invalid",
+    }
+    mock_http_bad = MagicMock()
+    mock_http_bad.__enter__.return_value = mock_http_bad
+    mock_http_bad.get.return_value = invalid_resp
+    mock_http_bad.post.return_value = invalid_resp
+
+    with patch("app.services.user_keys._fetch_raw_row", return_value={}), patch(
+        "app.services.user_keys.httpx.Client", return_value=mock_http_bad
+    ), patch("app.services.user_keys.httpx.get", return_value=invalid_resp), patch(
+        "app.services.user_keys.httpx.post", return_value=invalid_resp
+    ):
+        bad_result = test_provider_key(
+            "user-1",
+            "resend",
+            {
+                "resend_api_key": "re_invalid_key",
+                "from_email": "Job Copilot <onboarding@resend.dev>",
+                "test_to_email": "owner@example.com",
+            },
+        )
+    assert bad_result["ok"] is False

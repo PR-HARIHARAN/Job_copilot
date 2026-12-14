@@ -32,11 +32,17 @@ from app.services.rendercv_builder import (
     structured_cv_to_text,
 )
 from app.services.embeddings import embed_document
+from app.services.object_storage import (
+    create_resume_signed_url,
+    delete_resume_objects,
+    upload_resume_object,
+)
 from app.services.user_keys import (
     clear_user_key,
     fetch_available_groq_models,
     get_effective_keys,
     get_user_keys_status,
+    test_provider_key,
     upsert_user_keys,
 )
 from app.services.vector_store import (
@@ -140,6 +146,11 @@ class UserKeysUpdateRequest(BaseModel):
     smtp_app_password: str | None = None
     resend_api_key: str | None = None
     from_email: str | None = None
+    s3_endpoint_url: str | None = None
+    s3_bucket: str | None = None
+    s3_region: str | None = None
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
 
 
 class ChatRequest(BaseModel):
@@ -495,15 +506,7 @@ def list_resumes(user_id: str = Depends(get_current_user_id)):
     )
     rows = resp.data or []
     for row in rows:
-        row["pdf_url"] = None
-        if row.get("pdf_storage_path"):
-            try:
-                signed = supabase.storage.from_("resumes").create_signed_url(
-                    row["pdf_storage_path"], 3600
-                )
-                row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
-            except Exception as exc:
-                logger.warning("Signed URL error for %s: %s", row["id"], exc)
+        row["pdf_url"] = create_resume_signed_url(user_id, row.get("pdf_storage_path"), 3600)
     return {"resumes": rows}
 
 
@@ -530,23 +533,16 @@ async def create_resume_version(
         tex_bytes = await tex_file.read()
         if tex_bytes:
             final_latex = tex_bytes.decode("utf-8", errors="replace")
-            tex_path = f"{user_id}/{resume_id}.tex"
-            try:
-                supabase.storage.from_("resumes").upload(
-                    tex_path, tex_bytes, {"content-type": "application/x-tex"}
-                )
-            except Exception as exc:
-                logger.warning("Storage upload (.tex) failed: %s", exc)
-                tex_path = None
-    elif final_latex.strip():
-        tex_path = f"{user_id}/{resume_id}.tex"
-        try:
-            supabase.storage.from_("resumes").upload(
-                tex_path, final_latex.encode("utf-8"), {"content-type": "application/x-tex"}
+            tex_path = upload_resume_object(
+                user_id, f"{user_id}/{resume_id}.tex", tex_bytes, "application/x-tex"
             )
-        except Exception as exc:
-            logger.warning("Storage upload (.tex) failed: %s", exc)
-            tex_path = None
+    elif final_latex.strip():
+        tex_path = upload_resume_object(
+            user_id,
+            f"{user_id}/{resume_id}.tex",
+            final_latex.encode("utf-8"),
+            "application/x-tex",
+        )
 
     if pdf_file is not None:
         pdf_bytes = await pdf_file.read()
@@ -555,14 +551,9 @@ async def create_resume_version(
                 final_text = _extract_text_from_bytes(
                     pdf_file.filename or "resume.pdf", pdf_bytes
                 ).strip()
-            pdf_path = f"{user_id}/{resume_id}.pdf"
-            try:
-                supabase.storage.from_("resumes").upload(
-                    pdf_path, pdf_bytes, {"content-type": "application/pdf"}
-                )
-            except Exception as exc:
-                logger.warning("Storage upload (.pdf) failed: %s", exc)
-                pdf_path = None
+            pdf_path = upload_resume_object(
+                user_id, f"{user_id}/{resume_id}.pdf", pdf_bytes, "application/pdf"
+            )
 
     if not final_text and final_latex.strip():
         final_text = _strip_latex_to_text(final_latex)
@@ -596,13 +587,7 @@ async def create_resume_version(
         ).eq("user_id", user_id).execute()
 
     saved_row = insert_res.data[0]
-    saved_row["pdf_url"] = None
-    if pdf_path:
-        try:
-            signed = supabase.storage.from_("resumes").create_signed_url(pdf_path, 3600)
-            saved_row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
-        except Exception as exc:
-            logger.warning("Signed URL error after upload: %s", exc)
+    saved_row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
 
     return {"resume": saved_row}
 
@@ -670,10 +655,7 @@ def delete_resume_version(resume_id: str, user_id: str = Depends(get_current_use
 
     paths = [p for p in [target.data.get("pdf_storage_path"), target.data.get("tex_storage_path")] if p]
     if paths:
-        try:
-            supabase.storage.from_("resumes").remove(paths)
-        except Exception as exc:
-            logger.warning("Storage remove failed for %s: %s", resume_id, exc)
+        delete_resume_objects(user_id, paths)
 
     supabase.table("resumes").delete().eq("id", resume_id).eq("user_id", user_id).execute()
     return {"deleted": True}
@@ -745,13 +727,9 @@ def get_job_detail(job_id: str, user_id: str = Depends(get_current_user_id)):
     )
     mapped_resume = mapped_resp.data[0] if mapped_resp.data else None
     if mapped_resume and mapped_resume.get("pdf_storage_path"):
-        try:
-            signed = supabase.storage.from_("resumes").create_signed_url(
-                mapped_resume["pdf_storage_path"], 3600
-            )
-            mapped_resume["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
-        except Exception as exc:
-            logger.warning("Signed URL error for mapped resume: %s", exc)
+        mapped_resume["pdf_url"] = create_resume_signed_url(
+            user_id, mapped_resume["pdf_storage_path"], 3600
+        )
 
     return {
         "job": job_resp.data,
@@ -874,10 +852,7 @@ def delete_job(job_id: str, user_id: str = Depends(get_current_user_id)):
     for row in mapped.data or []:
         paths = [p for p in [row.get("pdf_storage_path"), row.get("tex_storage_path")] if p]
         if paths:
-            try:
-                supabase.storage.from_("resumes").remove(paths)
-            except Exception as exc:
-                logger.warning("Storage cleanup failed for resume %s: %s", row["id"], exc)
+            delete_resume_objects(user_id, paths)
         supabase.table("resumes").delete().eq("id", row["id"]).eq("user_id", user_id).execute()
 
     resp = (
@@ -1429,15 +1404,7 @@ def list_resumes(user_id: str = Depends(get_current_user_id)):
     )
     rows = resp.data or []
     for row in rows:
-        row["pdf_url"] = None
-        if row.get("pdf_storage_path"):
-            try:
-                signed = supabase.storage.from_("resumes").create_signed_url(
-                    row["pdf_storage_path"], 3600
-                )
-                row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
-            except Exception as exc:
-                logger.warning("Signed URL error for %s: %s", row["id"], exc)
+        row["pdf_url"] = create_resume_signed_url(user_id, row.get("pdf_storage_path"), 3600)
     return {"resumes": rows}
 
 
@@ -1464,23 +1431,16 @@ async def create_resume_version(
         tex_bytes = await tex_file.read()
         if tex_bytes:
             final_latex = tex_bytes.decode("utf-8", errors="replace")
-            tex_path = f"{user_id}/{resume_id}.tex"
-            try:
-                supabase.storage.from_("resumes").upload(
-                    tex_path, tex_bytes, {"content-type": "application/x-tex"}
-                )
-            except Exception as exc:
-                logger.warning("Storage upload (.tex) failed: %s", exc)
-                tex_path = None
-    elif final_latex.strip():
-        tex_path = f"{user_id}/{resume_id}.tex"
-        try:
-            supabase.storage.from_("resumes").upload(
-                tex_path, final_latex.encode("utf-8"), {"content-type": "application/x-tex"}
+            tex_path = upload_resume_object(
+                user_id, f"{user_id}/{resume_id}.tex", tex_bytes, "application/x-tex"
             )
-        except Exception as exc:
-            logger.warning("Storage upload (.tex) failed: %s", exc)
-            tex_path = None
+    elif final_latex.strip():
+        tex_path = upload_resume_object(
+            user_id,
+            f"{user_id}/{resume_id}.tex",
+            final_latex.encode("utf-8"),
+            "application/x-tex",
+        )
 
     if pdf_file is not None:
         pdf_bytes = await pdf_file.read()
@@ -1489,14 +1449,9 @@ async def create_resume_version(
                 final_text = _extract_text_from_bytes(
                     pdf_file.filename or "resume.pdf", pdf_bytes
                 ).strip()
-            pdf_path = f"{user_id}/{resume_id}.pdf"
-            try:
-                supabase.storage.from_("resumes").upload(
-                    pdf_path, pdf_bytes, {"content-type": "application/pdf"}
-                )
-            except Exception as exc:
-                logger.warning("Storage upload (.pdf) failed: %s", exc)
-                pdf_path = None
+            pdf_path = upload_resume_object(
+                user_id, f"{user_id}/{resume_id}.pdf", pdf_bytes, "application/pdf"
+            )
 
     if not final_text and final_latex.strip():
         final_text = _strip_latex_to_text(final_latex)
@@ -1530,13 +1485,7 @@ async def create_resume_version(
         ).eq("user_id", user_id).execute()
 
     saved_row = insert_res.data[0]
-    saved_row["pdf_url"] = None
-    if pdf_path:
-        try:
-            signed = supabase.storage.from_("resumes").create_signed_url(pdf_path, 3600)
-            saved_row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
-        except Exception as exc:
-            logger.warning("Signed URL error after upload: %s", exc)
+    saved_row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
 
     return {"resume": saved_row}
 
@@ -1604,10 +1553,7 @@ def delete_resume_version(resume_id: str, user_id: str = Depends(get_current_use
 
     paths = [p for p in [target.data.get("pdf_storage_path"), target.data.get("tex_storage_path")] if p]
     if paths:
-        try:
-            supabase.storage.from_("resumes").remove(paths)
-        except Exception as exc:
-            logger.warning("Storage remove failed for %s: %s", resume_id, exc)
+        delete_resume_objects(user_id, paths)
 
     supabase.table("resumes").delete().eq("id", resume_id).eq("user_id", user_id).execute()
     return {"deleted": True}
@@ -1631,15 +1577,11 @@ def get_master_resume(user_id: str = Depends(get_current_user_id)):
     """Load structured Master Resume JSON (if saved), theme, signed PDF URL, and KB project entries."""
     supabase = get_supabase()
     master_data, theme, row, plain_text = load_master_resume_record(user_id)
-    pdf_url = None
-    if row and row.get("pdf_storage_path"):
-        try:
-            signed = supabase.storage.from_("resumes").create_signed_url(
-                row["pdf_storage_path"], 3600
-            )
-            pdf_url = signed.get("signedURL") or signed.get("signedUrl")
-        except Exception as exc:
-            logger.warning("Signed URL error on master resume: %s", exc)
+    pdf_url = (
+        create_resume_signed_url(user_id, row["pdf_storage_path"], 3600)
+        if row and row.get("pdf_storage_path")
+        else None
+    )
 
     kb_projects = retrieve_kb_projects_tool.invoke(
         {"user_id": user_id, "job_query": "", "top_k": 15}
@@ -1673,23 +1615,15 @@ def save_master_resume(
         raise HTTPException(status_code=422, detail=f"RenderCV build error: {exc}") from exc
 
     resume_id = str(uuid.uuid4())
-    pdf_path = f"{user_id}/{resume_id}.pdf"
-    typ_path = f"{user_id}/{resume_id}.typ"
-    try:
-        supabase.storage.from_("resumes").upload(
-            pdf_path, pdf_bytes, {"content-type": "application/pdf"}
-        )
-    except Exception as exc:
-        logger.warning("Master PDF upload failed: %s", exc)
-        pdf_path = None
-
-    try:
-        supabase.storage.from_("resumes").upload(
-            typ_path, typst_src.encode("utf-8"), {"content-type": "text/plain; charset=utf-8"}
-        )
-    except Exception as exc:
-        logger.warning("Master Typst upload failed: %s", exc)
-        typ_path = None
+    pdf_path = upload_resume_object(
+        user_id, f"{user_id}/{resume_id}.pdf", pdf_bytes, "application/pdf"
+    )
+    typ_path = upload_resume_object(
+        user_id,
+        f"{user_id}/{resume_id}.typ",
+        typst_src.encode("utf-8"),
+        "text/plain; charset=utf-8",
+    )
 
     plain_text = structured_cv_to_text(payload.data)
     serialized = serialize_master_cv(payload.data, theme=theme)
@@ -1722,13 +1656,7 @@ def save_master_resume(
         ).eq("user_id", user_id).execute()
 
     saved_row = insert_res.data[0]
-    saved_row["pdf_url"] = None
-    if pdf_path:
-        try:
-            signed = supabase.storage.from_("resumes").create_signed_url(pdf_path, 3600)
-            saved_row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
-        except Exception as exc:
-            logger.warning("Signed URL error after saving Master Resume: %s", exc)
+    saved_row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
 
     return {"resume": saved_row, "page_count": pages, "theme": theme}
 
@@ -1818,6 +1746,25 @@ class GroqModelsLookupRequest(BaseModel):
     groq_api_key: str | None = None
 
 
+class UserKeyTestRequest(BaseModel):
+    provider: str
+    groq_api_key: str | None = None
+    groq_model: str | None = None
+    apify_api_token: str | None = None
+    tavily_api_key: str | None = None
+    voyage_api_key: str | None = None
+    upstash_vector_rest_url: str | None = None
+    upstash_vector_rest_token: str | None = None
+    resend_api_key: str | None = None
+    from_email: str | None = None
+    test_to_email: str | None = None
+    s3_endpoint_url: str | None = None
+    s3_bucket: str | None = None
+    s3_region: str | None = None
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
+
+
 @app.post("/api/keys/groq-models")
 def list_groq_models_for_user(
     payload: GroqModelsLookupRequest,
@@ -1831,6 +1778,29 @@ def list_groq_models_for_user(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to contact Groq API: {exc}") from exc
+
+
+@app.post("/api/keys/test")
+def verify_user_api_key(
+    payload: UserKeyTestRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Run a live health check against the requested provider using entered or saved BYOK keys."""
+    try:
+        return test_provider_key(
+            user_id=user_id,
+            provider=payload.provider,
+            overrides=payload.model_dump(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("Key verification error (%s): %s", payload.provider, exc)
+        return {
+            "ok": False,
+            "provider": payload.provider,
+            "message": f"Connection check failed: {exc}",
+        }
 
 
 @app.delete("/api/keys/{key_name}")

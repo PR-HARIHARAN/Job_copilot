@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   Briefcase,
@@ -15,6 +16,7 @@ import {
   EyeOff,
   FileText,
   Github,
+  HardDrive,
   KeyRound,
   Mail,
   Plus,
@@ -40,13 +42,15 @@ import {
   saveMasterResume,
   saveUserKeys,
   streamGitHubImport,
+  testUserKey,
   type GitHubRepo,
   type GroqModelOption,
+  type KeyTestProvider,
   type UserKeysStatus,
   type UserKeysUpdatePayload,
 } from "@/lib/api";
 
-const TOTAL_STEPS = 8;
+const TOTAL_STEPS = 9;
 
 const DEFAULT_GROQ_MODELS: GroqModelOption[] = [
   {
@@ -58,10 +62,10 @@ const DEFAULT_GROQ_MODELS: GroqModelOption[] = [
     context_window: 131072,
   },
   {
-    id: "qwen/qwen3-32b",
-    label: "Qwen 3 32B",
-    tag: "High Request Limit (60 RPM)",
-    summary: "Great free request allowance for everyday scanning, extraction, and Q&A.",
+    id: "qwen/qwen3.8-27b",
+    label: "Qwen 3.8 27B",
+    tag: "Higher Throughput",
+    summary: "Fast compact reasoning model with strong structured output for job workflows.",
     higher_limit: true,
     context_window: 131072,
   },
@@ -191,6 +195,24 @@ const KEY_STEP_GUIDES: Record<number, SimpleStepGuide> = {
     linkLabel: "Open Resend Dashboard",
     linkUrl: "https://resend.com/api-keys",
   },
+  8: {
+    title: "Free Cloud Storage for Resumes (S3)",
+    subtitle: "Store your tailored A4 PDF resumes safely in your own free cloud bucket",
+    badge: "Recommended",
+    plainWhy:
+      "Every tailored resume PDF is saved privately so you can preview and download it anytime. Connect a free S3-compatible bucket (like Backblaze B2 — 10 GB free forever, no credit card needed).",
+    conceptTitle: "Best Free S3 Options (No Credit Card)",
+    conceptText:
+      "Backblaze B2 gives 10 GB free forever without a credit card for private buckets. Tigris (5 GB free) and Cloudflare R2 (10 GB free, card required) also work cleanly.",
+    freeTier: "Backblaze B2: 10 GB free storage forever + free downloads up to 3x stored size.",
+    howTo: [
+      "Sign up free at Backblaze B2 -> Buckets -> Create a Bucket (Private, lowercase name like job-copilot-resumes).",
+      "Copy the Endpoint URL on your bucket card (e.g. https://s3.us-east-005.backblazeb2.com).",
+      "Go to App Keys -> Add a New Application Key (do NOT use the Master Application Key — B2 blocks it from S3). Give Read & Write access and copy keyID (005...) and applicationKey (K005...).",
+    ],
+    linkLabel: "Open Backblaze B2 Free",
+    linkUrl: "https://www.backblaze.com/sign-up/cloud-storage",
+  },
 };
 
 export default function OnboardingPage() {
@@ -221,10 +243,15 @@ export default function OnboardingPage() {
 
   const [groqKey, setGroqKey] = useState("");
   const [groqModel, setGroqModel] = useState("openai/gpt-oss-20b");
+  const userPickedModelRef = useRef(false);
   const [groqModels, setGroqModels] = useState<GroqModelOption[]>(DEFAULT_GROQ_MODELS);
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelsVerifiedLive, setModelsVerifiedLive] = useState(false);
   const [modelFetchError, setModelFetchError] = useState<string | null>(null);
+  const [testingStep, setTestingStep] = useState<number | null>(null);
+  const [testResults, setTestResults] = useState<
+    Record<number, { ok: boolean; message: string }>
+  >({});
 
   const [apifyToken, setApifyToken] = useState("");
   const [tavilyKey, setTavilyKey] = useState("");
@@ -233,6 +260,11 @@ export default function OnboardingPage() {
   const [upstashToken, setUpstashToken] = useState("");
   const [resendKey, setResendKey] = useState("");
   const [fromEmail, setFromEmail] = useState("");
+  const [s3EndpointUrl, setS3EndpointUrl] = useState("");
+  const [s3Bucket, setS3Bucket] = useState("");
+  const [s3Region, setS3Region] = useState("auto");
+  const [s3AccessKeyId, setS3AccessKeyId] = useState("");
+  const [s3SecretAccessKey, setS3SecretAccessKey] = useState("");
 
   // Step 8: Resume PDF + GitHub Projects + Knowledge Stories
   const pdfInputRef = useRef<HTMLInputElement>(null);
@@ -287,10 +319,15 @@ export default function OnboardingPage() {
       getUserKeys()
         .then((status) => {
           setKeyStatus(status);
-          if (status.groq_model) setGroqModel(status.groq_model);
+          if (status.groq_model && !userPickedModelRef.current) {
+            setGroqModel(status.groq_model);
+          }
           if (status.upstash_vector_rest_url) setUpstashUrl(status.upstash_vector_rest_url);
           if (status.from_email) setFromEmail(status.from_email);
-          if (status.keys.groq_api_key.configured || status.keys.groq_api_key.server_fallback) {
+          if (status.s3_endpoint_url) setS3EndpointUrl(status.s3_endpoint_url);
+          if (status.s3_bucket) setS3Bucket(status.s3_bucket);
+          if (status.s3_region) setS3Region(status.s3_region);
+          if (status.keys.groq_api_key.configured) {
             loadModelsForKey("");
           }
         })
@@ -326,10 +363,10 @@ export default function OnboardingPage() {
   // Auto-check Groq models right after the user pastes a new Groq key
   useEffect(() => {
     const trimmed = groqKey.trim();
-    if (!trimmed.startsWith("gsk_") || trimmed.length < 24) return;
+    if (!trimmed.startsWith("gsk_") || trimmed.length < 20) return;
     const timer = setTimeout(() => {
       loadModelsForKey(trimmed);
-    }, 450);
+    }, 400);
     return () => clearTimeout(timer);
   }, [groqKey]);
 
@@ -341,15 +378,89 @@ export default function OnboardingPage() {
       if (res.models?.length) {
         setGroqModels(res.models);
         setModelsVerifiedLive(true);
-        if (!groqModel || !res.models.some((m) => m.id === groqModel)) {
-          setGroqModel(res.recommended_model || res.models[0].id);
-        }
+        setGroqModel((prev) => {
+          if (userPickedModelRef.current && prev) return prev;
+          if (prev && res.models.some((m) => m.id === prev)) return prev;
+          return res.recommended_model || res.models[0].id;
+        });
       }
     } catch (err) {
       setModelsVerifiedLive(false);
       setModelFetchError(err instanceof Error ? err.message : "Could not load live Groq models.");
     } finally {
       setLoadingModels(false);
+    }
+  }
+
+  function clearStepTestResult(targetStep: number) {
+    setTestResults((prev) => {
+      if (!prev[targetStep]) return prev;
+      const next = { ...prev };
+      delete next[targetStep];
+      return next;
+    });
+  }
+
+  async function handleTestStepApi(targetStep: number) {
+    const providerMap: Record<number, KeyTestProvider> = {
+      2: "groq",
+      3: "apify",
+      4: "tavily",
+      5: "voyage",
+      6: "upstash",
+      7: "resend",
+      8: "s3",
+    };
+    const provider = providerMap[targetStep];
+    if (!provider) return;
+
+    setTestingStep(targetStep);
+    setError(null);
+    try {
+      const res = await testUserKey({
+        provider,
+        groq_api_key: groqKey.trim() || undefined,
+        groq_model: groqModel.trim() || undefined,
+        apify_api_token: apifyToken.trim() || undefined,
+        tavily_api_key: tavilyKey.trim() || undefined,
+        voyage_api_key: voyageKey.trim() || undefined,
+        upstash_vector_rest_url: upstashUrl.trim() || undefined,
+        upstash_vector_rest_token: upstashToken.trim() || undefined,
+        resend_api_key: resendKey.trim() || undefined,
+        from_email: fromEmail.trim() || undefined,
+        test_to_email: userEmail || undefined,
+        s3_endpoint_url: s3EndpointUrl.trim() || undefined,
+        s3_bucket: s3Bucket.trim() || undefined,
+        s3_region: s3Region.trim() || "auto",
+        s3_access_key_id: s3AccessKeyId.trim() || undefined,
+        s3_secret_access_key: s3SecretAccessKey.trim() || undefined,
+      });
+
+      setTestResults((prev) => ({
+        ...prev,
+        [targetStep]: { ok: res.ok, message: res.message },
+      }));
+
+      if (targetStep === 2 && res.models?.length) {
+        setGroqModels(res.models);
+        setModelsVerifiedLive(true);
+        setModelFetchError(null);
+        setGroqModel((prev) => {
+          if (userPickedModelRef.current && prev) return prev;
+          if (prev && res.models!.some((m) => m.id === prev)) return prev;
+          return res.recommended_model || res.models![0].id;
+        });
+      }
+    } catch (err) {
+      setTestResults((prev) => ({
+        ...prev,
+        [targetStep]: {
+          ok: false,
+          message: err instanceof Error ? err.message : "API check failed.",
+        },
+      }));
+    } finally {
+      setTestingStep(null);
     }
   }
 
@@ -429,7 +540,7 @@ export default function OnboardingPage() {
       return;
     }
 
-    if (step >= 2 && step <= 7) {
+    if (step >= 2 && step <= 8) {
       if (!skipCurrent) {
         const payload: UserKeysUpdatePayload = {};
         if (step === 2) {
@@ -447,6 +558,13 @@ export default function OnboardingPage() {
           payload.email_provider = "resend";
           if (resendKey.trim()) payload.resend_api_key = resendKey.trim();
           if (fromEmail.trim()) payload.from_email = fromEmail.trim();
+        }
+        if (step === 8) {
+          if (s3EndpointUrl.trim()) payload.s3_endpoint_url = s3EndpointUrl.trim();
+          if (s3Bucket.trim()) payload.s3_bucket = s3Bucket.trim();
+          if (s3Region.trim()) payload.s3_region = s3Region.trim();
+          if (s3AccessKeyId.trim()) payload.s3_access_key_id = s3AccessKeyId.trim();
+          if (s3SecretAccessKey.trim()) payload.s3_secret_access_key = s3SecretAccessKey.trim();
         }
 
         if (Object.keys(payload).length > 0) {
@@ -626,6 +744,16 @@ export default function OnboardingPage() {
       );
     }
     if (step === 7) return keyStatus.keys.resend_api_key.configured || Boolean(resendKey.trim());
+    if (step === 8) {
+      return (
+        (Boolean(keyStatus.s3_bucket) &&
+          Boolean(keyStatus.keys.s3_access_key_id?.configured) &&
+          Boolean(keyStatus.keys.s3_secret_access_key?.configured)) ||
+        (Boolean(s3Bucket.trim()) &&
+          Boolean(s3AccessKeyId.trim()) &&
+          Boolean(s3SecretAccessKey.trim()))
+      );
+    }
     return false;
   }
 
@@ -645,6 +773,8 @@ export default function OnboardingPage() {
         return <Database className="h-5 w-5 text-white" />;
       case 7:
         return <Mail className="h-5 w-5 text-white" />;
+      case 8:
+        return <HardDrive className="h-5 w-5 text-white" />;
       default:
         return <Rocket className="h-5 w-5 text-white" />;
     }
@@ -653,9 +783,7 @@ export default function OnboardingPage() {
   const progressPct = Math.round((step / TOTAL_STEPS) * 100);
   const guide = KEY_STEP_GUIDES[step];
   const groqKeyPresent = Boolean(
-    groqKey.trim() ||
-      keyStatus?.keys.groq_api_key.configured ||
-      keyStatus?.keys.groq_api_key.server_fallback
+    groqKey.trim() || keyStatus?.keys.groq_api_key.configured
   );
   const selectedRepoCount = Object.values(selectedRepos).filter(Boolean).length;
 
@@ -682,7 +810,7 @@ export default function OnboardingPage() {
                   <WaveBars
                     animation={waveForStep(
                       step,
-                      loading || loadingModels || uploadingResume || importingRepos
+                      loading || loadingModels || testingStep === step || uploadingResume || importingRepos
                     )}
                     bars={6}
                     barWidth={2.5}
@@ -897,8 +1025,8 @@ export default function OnboardingPage() {
           </div>
         )}
 
-        {/* STEPS 2–7: Simple-English One-by-One Key Walkthrough */}
-        {step >= 2 && step <= 7 && guide && (
+        {/* STEPS 2–8: Simple-English One-by-One Key Walkthrough */}
+        {step >= 2 && step <= 8 && guide && (
           <div className="space-y-4">
             <div>
               <div className="mb-1.5 flex flex-wrap items-center gap-2">
@@ -981,7 +1109,10 @@ export default function OnboardingPage() {
                       name="groqKey"
                       type={showSecret ? "text" : "password"}
                       value={groqKey}
-                      onChange={(e) => setGroqKey(e.target.value)}
+                      onChange={(e) => {
+                        setGroqKey(e.target.value);
+                        clearStepTestResult(2);
+                      }}
                       placeholder={
                         keyStatus?.keys.groq_api_key.configured
                           ? `Saved (${keyStatus.keys.groq_api_key.masked}) — paste to replace`
@@ -1000,101 +1131,124 @@ export default function OnboardingPage() {
                   </div>
                 </div>
 
-                {/* Show model selection once the user provides/has a Groq key */}
-                {groqKeyPresent && (
-                  <div className="space-y-2.5 rounded-2xl border border-originMist bg-white/95 p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <p className="text-xs font-semibold text-originInk">
-                          Choose Your Default AI Model
-                        </p>
-                        <p className="text-[11px] text-originSubtle">
-                          Tip: Pick a lighter model marked{" "}
-                          <strong className="text-originDeep">Higher Limit</strong> so your agent runs smoothly without hitting Groq free limits.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => loadModelsForKey(groqKey.trim())}
-                        disabled={loadingModels}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-originSlate/25 bg-originCanvas px-3 text-[11px] font-medium text-originDeep hover:border-originDeep disabled:opacity-50"
-                      >
-                        {loadingModels ? (
-                          <>
-                            <WaveBars
-                              animation="search"
-                              bars={5}
-                              barWidth={2}
-                              gap={1.5}
-                              minHeight={4}
-                              maxHeight={11}
-                              size={18}
-                              color="#045991"
-                              label="Checking models"
-                            />
-                            Checking...
-                          </>
-                        ) : modelsVerifiedLive ? (
-                          "Refresh from Groq"
-                        ) : (
-                          "Check Key & Load Models"
-                        )}
-                      </button>
-                    </div>
-
-                    {modelFetchError && (
-                      <p className="rounded-xl bg-amber-50 px-3 py-2 text-[11px] font-medium text-originWarn">
-                        {modelFetchError}
+                {/* Always-visible Model Selector so user can choose even before saving */}
+                <div className="space-y-2.5 rounded-2xl border border-originMist bg-white/95 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-semibold text-originInk">
+                        Choose Your Default AI Model
                       </p>
-                    )}
+                      <p className="text-[11px] text-originSubtle">
+                        Tip: Pick a lighter model marked{" "}
+                        <strong className="text-originDeep">Higher Limit</strong> so your agent runs smoothly on Groq&apos;s free plan.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => loadModelsForKey(groqKey.trim())}
+                      disabled={loadingModels || (!groqKey.trim() && !groqKeyPresent)}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-originSlate/25 bg-originCanvas px-3 text-[11px] font-medium text-originDeep hover:border-originDeep disabled:opacity-50"
+                    >
+                      {loadingModels ? (
+                        <>
+                          <WaveBars
+                            animation="search"
+                            bars={5}
+                            barWidth={2}
+                            gap={1.5}
+                            minHeight={4}
+                            maxHeight={11}
+                            size={18}
+                            color="#045991"
+                            label="Checking models"
+                          />
+                          Loading...
+                        </>
+                      ) : modelsVerifiedLive ? (
+                        "Refresh Live Models"
+                      ) : (
+                        "Load Models from Key"
+                      )}
+                    </button>
+                  </div>
 
-                    <div className="grid gap-2">
-                      {groqModels.slice(0, 6).map((m) => {
-                        const selected = groqModel === m.id;
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => setGroqModel(m.id)}
-                            className={`flex w-full items-start justify-between gap-3 rounded-2xl border p-3 text-left transition ${
+                  {modelFetchError && (
+                    <p className="rounded-xl bg-amber-50 px-3 py-2 text-[11px] font-medium text-originWarn">
+                      {modelFetchError}
+                    </p>
+                  )}
+
+                  <div className="grid max-h-64 gap-2 overflow-y-auto pr-1">
+                    {groqModels.map((m) => {
+                      const selected = groqModel === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            userPickedModelRef.current = true;
+                            setGroqModel(m.id);
+                            clearStepTestResult(2);
+                          }}
+                          className={`flex w-full items-start justify-between gap-3 rounded-2xl border p-3 text-left transition ${
+                            selected
+                              ? "border-originDeep bg-sky-50/80 shadow-sm"
+                              : "border-originMist bg-white hover:border-originCerulean"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-semibold text-originInk">
+                                {m.label}
+                              </span>
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                  m.higher_limit
+                                    ? "bg-teal-100 text-originSuccess"
+                                    : "bg-originCanvas text-originSubtle border border-originMist"
+                                }`}
+                              >
+                                {m.tag}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-originSubtle">{m.summary}</p>
+                            <p className="font-mono text-[10px] text-originSlate">{m.id}</p>
+                          </div>
+                          <span
+                            className={`mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
                               selected
-                                ? "border-originDeep bg-sky-50/80 shadow-sm"
-                                : "border-originMist bg-white hover:border-originCerulean"
+                                ? "border-originDeep bg-originDeep text-white"
+                                : "border-originSlate/40 bg-white"
                             }`}
                           >
-                            <div className="min-w-0 flex-1 space-y-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-xs font-semibold text-originInk">
-                                  {m.label}
-                                </span>
-                                <span
-                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                                    m.higher_limit
-                                      ? "bg-teal-100 text-originSuccess"
-                                      : "bg-originCanvas text-originSubtle border border-originMist"
-                                  }`}
-                                >
-                                  {m.tag}
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-originSubtle">{m.summary}</p>
-                              <p className="font-mono text-[10px] text-originSlate">{m.id}</p>
-                            </div>
-                            <span
-                              className={`mt-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
-                                selected
-                                  ? "border-originDeep bg-originDeep text-white"
-                                  : "border-originSlate/40 bg-white"
-                              }`}
-                            >
-                              {selected && <Check className="h-3 w-3" />}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                            {selected && <Check className="h-3 w-3" />}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
-                )}
+
+                  <div className="pt-1">
+                    <label
+                      htmlFor="onboarding-custom-groq-model"
+                      className="mb-1 block text-[11px] font-medium text-originSlate"
+                    >
+                      Selected Model ID (or type any Groq model ID)
+                    </label>
+                    <input
+                      id="onboarding-custom-groq-model"
+                      name="groqModel"
+                      type="text"
+                      value={groqModel}
+                      onChange={(e) => {
+                        userPickedModelRef.current = true;
+                        setGroqModel(e.target.value);
+                        clearStepTestResult(2);
+                      }}
+                      className="min-h-[40px] w-full rounded-xl border border-originSlate/25 bg-originCanvas px-3.5 font-mono text-xs text-originInk outline-none focus:border-originDeep"
+                    />
+                  </div>
+                </div>
               </div>
             )}
 
@@ -1114,7 +1268,10 @@ export default function OnboardingPage() {
                     name="apifyToken"
                     type={showSecret ? "text" : "password"}
                     value={apifyToken}
-                    onChange={(e) => setApifyToken(e.target.value)}
+                    onChange={(e) => {
+                      setApifyToken(e.target.value);
+                      clearStepTestResult(3);
+                    }}
                     placeholder={
                       keyStatus?.keys.apify_api_token.configured
                         ? `Saved (${keyStatus.keys.apify_api_token.masked}) — paste to replace`
@@ -1150,7 +1307,10 @@ export default function OnboardingPage() {
                     name="tavilyKey"
                     type={showSecret ? "text" : "password"}
                     value={tavilyKey}
-                    onChange={(e) => setTavilyKey(e.target.value)}
+                    onChange={(e) => {
+                      setTavilyKey(e.target.value);
+                      clearStepTestResult(4);
+                    }}
                     placeholder={
                       keyStatus?.keys.tavily_api_key.configured
                         ? `Saved (${keyStatus.keys.tavily_api_key.masked}) — paste to replace`
@@ -1186,7 +1346,10 @@ export default function OnboardingPage() {
                     name="voyageKey"
                     type={showSecret ? "text" : "password"}
                     value={voyageKey}
-                    onChange={(e) => setVoyageKey(e.target.value)}
+                    onChange={(e) => {
+                      setVoyageKey(e.target.value);
+                      clearStepTestResult(5);
+                    }}
                     placeholder={
                       keyStatus?.keys.voyage_api_key.configured
                         ? `Saved (${keyStatus.keys.voyage_api_key.masked}) — paste to replace`
@@ -1221,7 +1384,10 @@ export default function OnboardingPage() {
                     name="upstashUrl"
                     type="url"
                     value={upstashUrl}
-                    onChange={(e) => setUpstashUrl(e.target.value)}
+                    onChange={(e) => {
+                      setUpstashUrl(e.target.value);
+                      clearStepTestResult(6);
+                    }}
                     placeholder="https://your-index.upstash.io"
                     className="min-h-[46px] w-full rounded-2xl border border-originSlate/30 bg-white px-4 py-2.5 text-sm text-originInk outline-none focus:border-originDeep"
                   />
@@ -1240,7 +1406,10 @@ export default function OnboardingPage() {
                       name="upstashToken"
                       type={showSecret ? "text" : "password"}
                       value={upstashToken}
-                      onChange={(e) => setUpstashToken(e.target.value)}
+                      onChange={(e) => {
+                        setUpstashToken(e.target.value);
+                        clearStepTestResult(6);
+                      }}
                       placeholder={
                         keyStatus?.keys.upstash_vector_rest_token.configured
                           ? `Saved (${keyStatus.keys.upstash_vector_rest_token.masked}) — paste to replace`
@@ -1278,7 +1447,10 @@ export default function OnboardingPage() {
                       name="resendKey"
                       type={showSecret ? "text" : "password"}
                       value={resendKey}
-                      onChange={(e) => setResendKey(e.target.value)}
+                      onChange={(e) => {
+                        setResendKey(e.target.value);
+                        clearStepTestResult(7);
+                      }}
                       placeholder={
                         keyStatus?.keys.resend_api_key.configured
                           ? `Saved (${keyStatus.keys.resend_api_key.masked}) — paste to replace`
@@ -1309,7 +1481,10 @@ export default function OnboardingPage() {
                     name="fromEmail"
                     type="text"
                     value={fromEmail}
-                    onChange={(e) => setFromEmail(e.target.value)}
+                    onChange={(e) => {
+                      setFromEmail(e.target.value);
+                      clearStepTestResult(7);
+                    }}
                     placeholder="Job Copilot <alerts@yourdomain.com>"
                     className="min-h-[46px] w-full rounded-2xl border border-originSlate/30 bg-white px-4 py-2.5 text-sm text-originInk outline-none focus:border-originDeep"
                   />
@@ -1337,11 +1512,201 @@ export default function OnboardingPage() {
                 </p>
               </div>
             )}
+
+            {/* Step 8: Free S3 Cloud Storage (Backblaze B2 / Tigris / R2) */}
+            {step === 8 && (
+              <div className="space-y-3">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="onboarding-s3-endpoint"
+                      className="origin-mono-label mb-1.5 block text-originSlate"
+                    >
+                      S3 Endpoint URL
+                    </label>
+                    <input
+                      id="onboarding-s3-endpoint"
+                      name="s3EndpointUrl"
+                      type="url"
+                      value={s3EndpointUrl}
+                      onChange={(e) => {
+                        setS3EndpointUrl(e.target.value);
+                        clearStepTestResult(8);
+                      }}
+                      placeholder="https://s3.us-west-004.backblazeb2.com"
+                      className="min-h-[46px] w-full rounded-2xl border border-originSlate/30 bg-white px-4 py-2.5 text-sm text-originInk outline-none focus:border-originDeep"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="onboarding-s3-bucket"
+                      className="origin-mono-label mb-1.5 block text-originSlate"
+                    >
+                      Bucket Name
+                    </label>
+                    <input
+                      id="onboarding-s3-bucket"
+                      name="s3Bucket"
+                      type="text"
+                      value={s3Bucket}
+                      onChange={(e) => {
+                        setS3Bucket(e.target.value);
+                        clearStepTestResult(8);
+                      }}
+                      placeholder="job-copilot-resumes"
+                      className="min-h-[46px] w-full rounded-2xl border border-originSlate/30 bg-white px-4 py-2.5 text-sm text-originInk outline-none focus:border-originDeep"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="onboarding-s3-key-id"
+                      className="origin-mono-label mb-1.5 block text-originSlate"
+                    >
+                      Access Key ID (keyID)
+                    </label>
+                    <input
+                      id="onboarding-s3-key-id"
+                      name="s3AccessKeyId"
+                      type="text"
+                      value={s3AccessKeyId}
+                      onChange={(e) => {
+                        setS3AccessKeyId(e.target.value);
+                        clearStepTestResult(8);
+                      }}
+                      placeholder={
+                        keyStatus?.keys.s3_access_key_id?.configured
+                          ? `Saved (${keyStatus.keys.s3_access_key_id.masked}) — paste to replace`
+                          : "005xxxxxxxxxxxx0000000001"
+                      }
+                      className="min-h-[46px] w-full rounded-2xl border border-originSlate/30 bg-white px-4 py-2.5 text-sm text-originInk outline-none focus:border-originDeep"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="onboarding-s3-secret"
+                      className="origin-mono-label mb-1.5 block text-originSlate"
+                    >
+                      Secret Access Key (applicationKey)
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="pointer-events-none absolute left-4 top-3.5 h-4 w-4 text-originSlate" />
+                      <input
+                        id="onboarding-s3-secret"
+                        name="s3SecretAccessKey"
+                        type={showSecret ? "text" : "password"}
+                        value={s3SecretAccessKey}
+                        onChange={(e) => {
+                          setS3SecretAccessKey(e.target.value);
+                          clearStepTestResult(8);
+                        }}
+                        placeholder={
+                          keyStatus?.keys.s3_secret_access_key?.configured
+                            ? `Saved (${keyStatus.keys.s3_secret_access_key.masked}) — paste to replace`
+                            : "K005xxxxxxxxxxxx..."
+                        }
+                        className="min-h-[46px] w-full rounded-2xl border border-originSlate/30 bg-white py-2.5 pl-11 pr-12 text-sm text-originInk outline-none focus:border-originDeep"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowSecret((p) => !p)}
+                        aria-label={showSecret ? "Hide key" : "Show key"}
+                        className="absolute right-2 top-1.5 flex h-9 w-9 items-center justify-center rounded-full text-originSlate hover:bg-originCanvas hover:text-originInk"
+                      >
+                        {showSecret ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="onboarding-s3-region"
+                    className="origin-mono-label mb-1.5 block text-originSlate"
+                  >
+                    Region (Optional — Auto-Detected for Backblaze &amp; R2)
+                  </label>
+                  <input
+                    id="onboarding-s3-region"
+                    name="s3Region"
+                    type="text"
+                    value={s3Region}
+                    onChange={(e) => {
+                      setS3Region(e.target.value);
+                      clearStepTestResult(8);
+                    }}
+                    placeholder="auto"
+                    className="min-h-[44px] w-full rounded-2xl border border-originSlate/30 bg-white px-4 py-2 text-sm text-originInk outline-none focus:border-originDeep"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Live API Connection Check Bar for Steps 2–8 */}
+            <div className="rounded-2xl border border-originMist bg-white/95 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-semibold text-originInk">
+                    Verify This API Key
+                  </p>
+                  <p className="text-[11px] text-originSubtle">
+                    Run a quick live check to confirm this key works before continuing.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleTestStepApi(step)}
+                  disabled={testingStep === step}
+                  className="origin-pill inline-flex min-h-[40px] items-center gap-2 rounded-full border border-originDeep/30 bg-originCanvas px-4 text-xs font-semibold text-originDeep hover:border-originDeep disabled:opacity-50"
+                >
+                  {testingStep === step ? (
+                    <>
+                      <WaveBars
+                        animation="ping"
+                        bars={5}
+                        barWidth={2}
+                        gap={1.5}
+                        minHeight={4}
+                        maxHeight={12}
+                        size={18}
+                        color="#045991"
+                        label="Testing API"
+                      />
+                      Testing API...
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="h-4 w-4 text-originDeep" />
+                      Test API Connection
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {testResults[step] && (
+                <div
+                  className={`flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs font-medium ${
+                    testResults[step].ok
+                      ? "border-teal-200 bg-teal-50 text-originSuccess"
+                      : "border-red-200 bg-red-50 text-originDanger"
+                  }`}
+                >
+                  {testResults[step].ok ? (
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+                  ) : (
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  )}
+                  <span>{testResults[step].message}</span>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
-        {/* STEP 8: Resume Upload + GitHub Projects + Knowledge Stories */}
-        {step === 8 && (
+        {/* STEP 9: Resume Upload + GitHub Projects + Knowledge Stories */}
+        {step === 9 && (
           <div className="space-y-4">
             <div>
               <h1 className="font-serif text-2xl font-normal tracking-tight text-originInk sm:text-3xl">
@@ -1350,6 +1715,58 @@ export default function OnboardingPage() {
               <p className="mt-1 text-sm text-originSubtle">
                 Everything here feeds your agent&apos;s permanent memory so it tailors resumes and answers like you wrote them.
               </p>
+            </div>
+
+            {/* Quick API Connection Summary Chips */}
+            <div className="flex flex-wrap gap-1.5 rounded-2xl border border-originMist bg-white/90 p-3">
+              {[
+                { s: 2, label: "Groq LLM", ok: Boolean(keyStatus?.keys.groq_api_key.configured || groqKey.trim()) },
+                { s: 3, label: "Apify", ok: Boolean(keyStatus?.keys.apify_api_token.configured || apifyToken.trim()) },
+                { s: 4, label: "Tavily", ok: Boolean(keyStatus?.keys.tavily_api_key.configured || tavilyKey.trim()) },
+                { s: 5, label: "Voyage", ok: Boolean(keyStatus?.keys.voyage_api_key.configured || voyageKey.trim()) },
+                {
+                  s: 6,
+                  label: "Upstash DB",
+                  ok: Boolean(
+                    (keyStatus?.upstash_vector_rest_url && keyStatus?.keys.upstash_vector_rest_token.configured) ||
+                      (upstashUrl.trim() && upstashToken.trim())
+                  ),
+                },
+                { s: 7, label: "Resend", ok: Boolean(keyStatus?.keys.resend_api_key.configured || resendKey.trim()) },
+                {
+                  s: 8,
+                  label: "S3 Storage",
+                  ok: Boolean(
+                    (keyStatus?.s3_bucket && keyStatus?.keys.s3_access_key_id?.configured) ||
+                      (s3Bucket.trim() && s3AccessKeyId.trim() && s3SecretAccessKey.trim())
+                  ),
+                },
+              ].map((item) => {
+                const tested = testResults[item.s];
+                return (
+                  <button
+                    key={item.s}
+                    type="button"
+                    onClick={() => setStep(item.s)}
+                    className={`inline-flex min-h-[30px] items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition ${
+                      tested?.ok
+                        ? "border-teal-200 bg-teal-50 text-originSuccess"
+                        : item.ok
+                        ? "border-originMist bg-originCanvas text-originDeep hover:border-originDeep"
+                        : "border-amber-200 bg-amber-50 text-originWarn hover:border-originWarn"
+                    }`}
+                  >
+                    {tested?.ok ? (
+                      <CheckCircle2 className="h-3 w-3" />
+                    ) : item.ok ? (
+                      <Check className="h-3 w-3" />
+                    ) : (
+                      <AlertCircle className="h-3 w-3" />
+                    )}
+                    {item.label}
+                  </button>
+                );
+              })}
             </div>
 
             {/* 1. Resume PDF Upload */}
@@ -1668,7 +2085,7 @@ export default function OnboardingPage() {
                   </button>
                 )}
 
-                {step >= 2 && step <= 7 && (
+                {step >= 2 && step <= 8 && (
                   <button
                     type="button"
                     onClick={() => handleNext(true)}
@@ -1694,7 +2111,7 @@ export default function OnboardingPage() {
             <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
               <button
                 type="button"
-                onClick={() => setStep(7)}
+                onClick={() => setStep(8)}
                 disabled={loading}
                 className="origin-pill flex min-h-[44px] items-center justify-center gap-1.5 rounded-full border border-originSlate/30 bg-white px-4 text-xs text-originSubtle hover:border-originInk"
               >

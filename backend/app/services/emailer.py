@@ -236,8 +236,8 @@ def send_daily_digest_email(
             html_body=html_body,
         )
 
-    resend_key = (keys.resend_api_key if keys else "") or settings.RESEND_API_KEY
-    from_email = (keys.from_email if keys else "") or settings.FROM_EMAIL
+    resend_key = keys.resend_api_key if keys else ""
+    from_email = (keys.from_email if keys else "") or "Job Copilot <onboarding@resend.dev>"
     if not resend_key:
         if keys and keys.smtp_email and keys.smtp_app_password:
             return _send_via_gmail_smtp(

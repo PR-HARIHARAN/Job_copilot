@@ -13,6 +13,18 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
   };
 }
 
+function _extractErrorMessage(errText: string, status: number): string {
+  if (!errText) return `Request failed (${status})`;
+  try {
+    const parsed = JSON.parse(errText) as { detail?: unknown; message?: unknown };
+    if (typeof parsed.detail === "string" && parsed.detail) return parsed.detail;
+    if (typeof parsed.message === "string" && parsed.message) return parsed.message;
+  } catch {
+    // non-JSON body
+  }
+  return errText;
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
   options: RequestInit = {}
@@ -27,7 +39,7 @@ export async function apiFetch<T = unknown>(
   });
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(errText || `Request failed (${res.status})`);
+    throw new Error(_extractErrorMessage(errText, res.status));
   }
   return res.json() as Promise<T>;
 }
@@ -533,6 +545,9 @@ export interface UserKeysStatus {
   smtp_email: string;
   from_email: string;
   upstash_vector_rest_url: string;
+  s3_endpoint_url?: string;
+  s3_bucket?: string;
+  s3_region?: string;
   keys: {
     groq_api_key: KeyFieldStatus;
     tavily_api_key: KeyFieldStatus;
@@ -541,6 +556,8 @@ export interface UserKeysStatus {
     upstash_vector_rest_token: KeyFieldStatus;
     smtp_app_password: KeyFieldStatus;
     resend_api_key: KeyFieldStatus;
+    s3_access_key_id?: KeyFieldStatus;
+    s3_secret_access_key?: KeyFieldStatus;
   };
   updated_at: string | null;
 }
@@ -558,6 +575,11 @@ export interface UserKeysUpdatePayload {
   smtp_app_password?: string;
   resend_api_key?: string;
   from_email?: string;
+  s3_endpoint_url?: string;
+  s3_bucket?: string;
+  s3_region?: string;
+  s3_access_key_id?: string;
+  s3_secret_access_key?: string;
 }
 
 export async function getUserKeys(): Promise<UserKeysStatus> {
@@ -588,12 +610,220 @@ export interface GroqModelOption {
   context_window: number;
 }
 
+const GROQ_GUIDANCE_CLIENT: Record<
+  string,
+  { label: string; tag: string; summary: string; higher_limit: boolean; priority: number }
+> = {
+  "llama-3.1-8b-instant": {
+    label: "Llama 3.1 8B Instant",
+    tag: "Highest Free Limit",
+    summary: "Fastest replies with the most generous daily request allowance on Groq.",
+    higher_limit: true,
+    priority: 1,
+  },
+  "openai/gpt-oss-20b": {
+    label: "OpenAI GPT-OSS 20B",
+    tag: "Higher Free Limit · Recommended",
+    summary: "Lighter & faster — uses fewer tokens per turn so you avoid limit errors on free tier.",
+    higher_limit: true,
+    priority: 2,
+  },
+  "qwen/qwen3.8-27b": {
+    label: "Qwen 3.8 27B",
+    tag: "Higher Throughput",
+    summary: "Fast compact reasoning model with strong structured output for job workflows.",
+    higher_limit: true,
+    priority: 3,
+  },
+  "qwen/qwen3-32b": {
+    label: "Qwen 3 32B",
+    tag: "High Request Limit",
+    summary: "Fast 32B reasoning model with generous RPM limits.",
+    higher_limit: true,
+    priority: 4,
+  },
+  "meta-llama/llama-4-scout-17b-16e-instruct": {
+    label: "Llama 4 Scout 17B",
+    tag: "Higher TPM",
+    summary: "Fast modern Llama 4 model with generous token throughput.",
+    higher_limit: true,
+    priority: 5,
+  },
+  "allam-2-7b": {
+    label: "ALLaM 2 7B",
+    tag: "Compact 7B",
+    summary: "Lightweight 7B model with fast responses.",
+    higher_limit: true,
+    priority: 6,
+  },
+  "llama-3.3-70b-versatile": {
+    label: "Llama 3.3 70B Versatile",
+    tag: "Balanced",
+    summary: "Strong writing and structured output across everyday job workflows.",
+    higher_limit: false,
+    priority: 7,
+  },
+  "openai/gpt-oss-120b": {
+    label: "OpenAI GPT-OSS 120B",
+    tag: "Best Quality",
+    summary: "Deepest reasoning for tricky resumes & tailored answers (~8K TPM free limit).",
+    higher_limit: false,
+    priority: 8,
+  },
+};
+
+const NON_CHAT_GROQ_TOKENS = ["whisper", "tts", "playai", "orpheus", "guard", "safeguard", "prompt-guard"];
+
+async function _fetchGroqModelsDirect(cleanKey: string): Promise<{
+  models: GroqModelOption[];
+  recommended_model: string;
+}> {
+  const resp = await fetch("https://api.groq.com/openai/v1/models", {
+    headers: { Authorization: `Bearer ${cleanKey}` },
+  });
+  if (resp.status === 401 || resp.status === 403) {
+    throw new Error("Groq rejected this API key. Check that you copied the full gsk_... key.");
+  }
+  if (!resp.ok) {
+    throw new Error(`Could not load models from Groq (HTTP ${resp.status}).`);
+  }
+  const body = (await resp.json()) as {
+    data?: Array<{ id?: string; active?: boolean; owned_by?: string; context_window?: number }>;
+  };
+  const ranked: Array<GroqModelOption & { _priority: number }> = [];
+  for (const item of body.data || []) {
+    if (item.active === false) continue;
+    const id = (item.id || "").trim();
+    if (!id) continue;
+    const lower = id.toLowerCase();
+    if (NON_CHAT_GROQ_TOKENS.some((tok) => lower.includes(tok))) continue;
+    const guide = GROQ_GUIDANCE_CLIENT[id];
+    const ctx = Number(item.context_window || 0);
+    const higher = guide
+      ? guide.higher_limit
+      : lower.includes("7b") ||
+        lower.includes("8b") ||
+        lower.includes("20b") ||
+        lower.includes("27b") ||
+        lower.includes("32b") ||
+        lower.includes("scout");
+    ranked.push({
+      id,
+      label: guide?.label || id,
+      tag: guide?.tag || (higher ? "Higher Throughput" : "Available"),
+      summary:
+        guide?.summary ||
+        `Context window: ${ctx.toLocaleString()} tokens · Provider: ${item.owned_by || "Groq"}.`,
+      higher_limit: higher,
+      context_window: ctx,
+      _priority: guide?.priority ?? (higher ? 10 : 20),
+    });
+  }
+  ranked.sort((a, b) => a._priority - b._priority || a.id.localeCompare(b.id));
+  const models: GroqModelOption[] = ranked.map(({ _priority: _ignored, ...rest }) => rest);
+  const recommended =
+    models.find((m) => m.higher_limit)?.id || models[0]?.id || "openai/gpt-oss-120b";
+  return { models, recommended_model: recommended };
+}
+
 export async function fetchGroqModels(groqApiKey?: string): Promise<{
   models: GroqModelOption[];
   recommended_model: string;
 }> {
-  return apiFetch("/api/keys/groq-models", {
-    method: "POST",
-    body: JSON.stringify({ groq_api_key: groqApiKey || "" }),
-  });
+  const cleanKey = (groqApiKey || "").trim();
+  try {
+    return await apiFetch("/api/keys/groq-models", {
+      method: "POST",
+      body: JSON.stringify({ groq_api_key: cleanKey }),
+    });
+  } catch (err) {
+    // Fallback directly to Groq browser CORS API if backend hasn't deployed /api/keys/groq-models yet
+    if (cleanKey) {
+      return _fetchGroqModelsDirect(cleanKey);
+    }
+    throw err;
+  }
+}
+
+export type KeyTestProvider =
+  | "groq"
+  | "apify"
+  | "tavily"
+  | "voyage"
+  | "upstash"
+  | "resend"
+  | "s3";
+
+export interface KeyTestPayload {
+  provider: KeyTestProvider;
+  groq_api_key?: string;
+  groq_model?: string;
+  apify_api_token?: string;
+  tavily_api_key?: string;
+  voyage_api_key?: string;
+  upstash_vector_rest_url?: string;
+  upstash_vector_rest_token?: string;
+  resend_api_key?: string;
+  from_email?: string;
+  test_to_email?: string;
+  s3_endpoint_url?: string;
+  s3_bucket?: string;
+  s3_region?: string;
+  s3_access_key_id?: string;
+  s3_secret_access_key?: string;
+}
+
+export interface KeyTestResponse {
+  ok: boolean;
+  provider: string;
+  message: string;
+  models?: GroqModelOption[];
+  recommended_model?: string;
+}
+
+export async function testUserKey(payload: KeyTestPayload): Promise<KeyTestResponse> {
+  try {
+    return await apiFetch("/api/keys/test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    // Graceful direct Groq fallback if backend lacks /api/keys/test
+    if (payload.provider === "groq" && payload.groq_api_key?.trim()) {
+      const cleanKey = payload.groq_api_key.trim();
+      const info = await _fetchGroqModelsDirect(cleanKey);
+      const selected = payload.groq_model?.trim() || info.recommended_model;
+      const chatResp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cleanKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: selected,
+          messages: [{ role: "user", content: "Reply with OK" }],
+          max_tokens: 4,
+          temperature: 0,
+        }),
+      });
+      if (!chatResp.ok) {
+        const text = await chatResp.text().catch(() => "");
+        return {
+          ok: false,
+          provider: "groq",
+          message: _extractErrorMessage(text, chatResp.status),
+          models: info.models,
+          recommended_model: info.recommended_model,
+        };
+      }
+      return {
+        ok: true,
+        provider: "groq",
+        message: `Working! Verified Groq key and tested ${selected} (${info.models.length} models ready).`,
+        models: info.models,
+        recommended_model: info.recommended_model,
+      };
+    }
+    throw err;
+  }
 }

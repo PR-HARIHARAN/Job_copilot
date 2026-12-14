@@ -1,14 +1,12 @@
 import voyageai
-from app.config import get_settings
 
 VOYAGE_MODEL = "voyage-3-lite"
 
 
 def _get_client(api_key: str | None = None) -> voyageai.Client:
-    settings = get_settings()
-    key = (api_key or "").strip() or settings.VOYAGE_API_KEY
+    key = (api_key or "").strip()
     if not key:
-        raise RuntimeError("VOYAGE_API_KEY is not configured")
+        raise RuntimeError("Voyage AI API key is required. Add your key in Onboarding or Settings.")
     return voyageai.Client(api_key=key)
 
 

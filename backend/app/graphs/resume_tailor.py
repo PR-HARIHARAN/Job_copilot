@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.db import get_supabase
 from app.services.embeddings import embed_query
+from app.services.object_storage import create_resume_signed_url, upload_resume_object
 from app.services.rendercv_builder import (
     CleanSchemaModel,
     StructuredProject,
@@ -830,25 +831,21 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
 
     typst_src = state.get("typst_source") or ""
     if typst_src:
-        tex_path = f"{user_id}/{resume_id}.typ"
-        try:
-            supabase.storage.from_("resumes").upload(
-                tex_path, typst_src.encode("utf-8"), {"content-type": "text/plain; charset=utf-8"}
-            )
-        except Exception as exc:
-            logger.warning("Storage .typ upload failed: %s", exc)
-            tex_path = None
+        tex_path = upload_resume_object(
+            user_id,
+            f"{user_id}/{resume_id}.typ",
+            typst_src.encode("utf-8"),
+            "text/plain; charset=utf-8",
+        )
 
     pdf_bytes = state.get("pdf_bytes")
     if pdf_bytes:
-        pdf_path = f"{user_id}/{resume_id}.pdf"
-        try:
-            supabase.storage.from_("resumes").upload(
-                pdf_path, pdf_bytes, {"content-type": "application/pdf"}
-            )
-        except Exception as exc:
-            logger.warning("Storage .pdf upload failed: %s", exc)
-            pdf_path = None
+        pdf_path = upload_resume_object(
+            user_id,
+            f"{user_id}/{resume_id}.pdf",
+            pdf_bytes,
+            "application/pdf",
+        )
 
     parsed = StructuredResumeData.model_validate(state["structured_cv"])
     extracted_text = structured_cv_to_text(parsed)
@@ -873,13 +870,7 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
     )
 
     row = saved_res.data[0]
-    row["pdf_url"] = None
-    if pdf_path:
-        try:
-            signed = supabase.storage.from_("resumes").create_signed_url(pdf_path, 3600)
-            row["pdf_url"] = signed.get("signedURL") or signed.get("signedUrl")
-        except Exception as exc:
-            logger.warning("Signed URL error: %s", exc)
+    row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
 
     _emit(config, {
         "step": "store",
