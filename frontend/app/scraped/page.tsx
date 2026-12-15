@@ -237,7 +237,7 @@ export default function ScrapedPage() {
                     label="Extracting & Matching Opportunity"
                   />
                   <span className="text-[11px] font-medium">
-                    Preparing your application workspace…
+                    Preparing your application workspaceâ€¦
                   </span>
                 </div>
               )}
