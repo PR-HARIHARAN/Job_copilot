@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import {
   Plus,
   Trash2,
@@ -37,6 +38,10 @@ const CATEGORIES: KnowledgeBaseItem["category"][] = [
 
 export default function KnowledgePage() {
   const [items, setItems] = useState<KnowledgeBaseItem[]>([]);
+  useEffect(() => {
+    const anchor = window.location.hash.slice(1);
+    if (anchor.startsWith("entry-")) document.getElementById(anchor)?.scrollIntoView();
+  }, [items]);
   const [vectorConfigured, setVectorConfigured] = useState(true);
   const [kbError, setKbError] = useState<string | null>(null);
   const [title, setTitle] = useState("");
@@ -505,6 +510,11 @@ export default function KnowledgePage() {
                 </span>
               </div>
             ))}
+            {ghEvents.some(evt => evt.item) && (
+              <Link href="/resume#kb-projects" className="inline-block pt-2 font-semibold text-originDeep underline">
+                Choose projects for your master resume
+              </Link>
+            )}
           </div>
         )}
       </section>
@@ -555,7 +565,7 @@ export default function KnowledgePage() {
 
       <div className="grid gap-5 md:grid-cols-2">
         {items.map((item) => (
-          <div key={item.id} className="origin-card space-y-3 p-5 sm:p-6">
+          <div id={`entry-${item.id}`} key={item.id} className="origin-card scroll-mt-24 space-y-3 p-5 target:ring-2 target:ring-originCerulean sm:p-6">
             <div className="flex items-center justify-between">
               <span className="origin-btn-mono rounded-full bg-originMist/45 px-3 py-1 text-originDeep">
                 {item.category}

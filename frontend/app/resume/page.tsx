@@ -285,6 +285,12 @@ export default function ResumePage() {
     }
   }
 
+  useEffect(() => {
+    if (!loading && window.location.hash === "#kb-projects") {
+      document.getElementById("kb-projects")?.scrollIntoView();
+    }
+  }, [loading]);
+
   function addRawKbProject(item: KBProjectItem) {
     const ghUrl = extractGithubFromKb(item);
     const stackMatch = item.content.match(/Tech Stack:\s*([^\n]+)/i);
@@ -639,7 +645,7 @@ export default function ResumePage() {
           </div>
 
           {/* Knowledge Base Projects & AI Suggestions Helper */}
-          <div className="origin-card space-y-3 p-5">
+          <div id="kb-projects" className="origin-card scroll-mt-24 space-y-3 p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="flex items-center gap-1.5 text-sm font-semibold text-originInk">
                 <FolderGit2 className="h-4 w-4 text-originCerulean" />

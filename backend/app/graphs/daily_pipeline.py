@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Type, TypeVar, TypedDict
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -67,13 +68,12 @@ class PipelineState(TypedDict, total=False):
     search_queries: list[str]
     social_queries: list[str]
     search_urls: list[str]
-    manual_submission: bool
     manual_application_url: str
     manual_jd_url: str
     manual_jd_text: str
     social_posts: list[dict]
     extracted_jobs: list[dict]
-    filtered_jobs: list[dict]
+    jobs_to_analyze: list[dict]
     analyzed_jobs: list[dict]
     email_status: str
 
@@ -459,13 +459,13 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     jobs = state.get("extracted_jobs") or []
     if not jobs:
         _emit(config, {"step": "filter", "status": "done", "message": "No extracted jobs to verify."})
-        return {"filtered_jobs": []}
+        return {"jobs_to_analyze": []}
 
     profile = state["user_profile"]
     user_id = profile["user_id"]
     keys = get_effective_keys(user_id)
     if not keys.groq_api_key:
-        return {"filtered_jobs": jobs}
+        return {"jobs_to_analyze": jobs}
 
     _emit(config, {
         "step": "filter",
@@ -559,7 +559,7 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
                     f"Year: {decision.posting_year} · Exp Match: {'Yes' if decision.experience_matches else 'No'}) — {decision.reason}"
                 ),
             })
-            if decision.keep or state.get("manual_submission"):
+            if decision.keep:
                 if inferred_title:
                     seen_roles.add(role_key)
                 job["location"] = decision.location
@@ -580,7 +580,7 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
         "status": "done",
         "message": f"{len(surviving)} of {len(jobs)} posting(s) verified open and ranked by priority.",
     })
-    return {"filtered_jobs": surviving[:5]}
+    return {"jobs_to_analyze": surviving[:5]}
 
 
 _TRIVIAL_FIELD_RE = re.compile(
@@ -639,10 +639,8 @@ def _filter_grounded_questions(
 
 def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
     """Node 4: RAG + Groq 120b analysis & answer drafting with 12s rate-limit sleep."""
-    jobs = state.get("filtered_jobs") or []
+    jobs = state.get("jobs_to_analyze") or []
     if not jobs:
-        if state.get("analyzed_jobs"):
-            return {"analyzed_jobs": state["analyzed_jobs"]}
         _emit(config, {"step": "analyze", "status": "done", "message": "No verified jobs to analyze."})
         return {"analyzed_jobs": []}
 
@@ -775,8 +773,8 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
         try:
             job_res = supabase.table("job_matches").insert(insert_payload).execute()
             saved_job = job_res.data[0]
-            saved_job["location"] = job.get("location", "Remote / India")
-            saved_job["posting_year"] = job.get("posting_year", "Recent")
+            saved_job["location"] = job.get("location", "Not listed")
+            saved_job["posting_year"] = job.get("posting_year", "Not listed")
             job_match_id = saved_job["id"]
 
             grounded_pairs = _filter_grounded_questions(
@@ -799,6 +797,7 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
             _emit(config, {
                 "step": "analyze",
                 "status": "done",
+                "job_id": job_match_id,
                 "message": (
                     f"Saved {analysis.company} — {analysis.title} "
                     f"({analysis.match_score}% match, {len(grounded_pairs)} draft answer(s))."
@@ -896,30 +895,29 @@ def extract_manual_job(state: PipelineState, config: RunnableConfig) -> dict:
     app_url = (state.get("manual_application_url") or "").strip()
     jd_url = (state.get("manual_jd_url") or "").strip()
     pasted_text = (state.get("manual_jd_text") or "").strip()
-    primary_url = app_url or jd_url or f"manual://{user_id}/{int(time.time())}"
+    primary_url = app_url or jd_url or f"manual://{user_id}/{uuid.uuid5(uuid.NAMESPACE_URL, pasted_text)}"
 
     if not app_url and not jd_url and not pasted_text:
         _emit(config, {"step": "extract", "status": "error", "message": "Provide an Application Form link, a Job Description link, or pasted JD text."})
-        return {"extracted_jobs": [], "analyzed_jobs": []}
+        return {"jobs_to_analyze": [], "analyzed_jobs": []}
 
     supabase = get_supabase()
-    if app_url or jd_url:
-        existing = (
-            supabase.table("job_matches")
-            .select("*")
-            .eq("user_id", user_id)
-            .eq("url", primary_url)
-            .limit(1)
-            .execute()
-        )
-        if existing.data:
-            row = existing.data[0]
-            _emit(config, {
-                "step": "extract",
-                "status": "done",
-                "message": f"Already analyzed: {row.get('company', 'Company')} — {row.get('title', 'Role')} ({row.get('match_score', 0)}% match).",
-            })
-            return {"extracted_jobs": [], "analyzed_jobs": [row]}
+    existing = (
+        supabase.table("job_matches")
+        .select("*")
+        .eq("user_id", user_id)
+        .eq("url", primary_url)
+        .limit(1)
+        .execute()
+    )
+    if existing.data:
+        row = existing.data[0]
+        _emit(config, {
+            "step": "extract",
+            "status": "done",
+            "message": f"Already analyzed: {row.get('company', 'Company')} — {row.get('title', 'Role')} ({row.get('match_score', 0)}% match).",
+        })
+        return {"jobs_to_analyze": [], "analyzed_jobs": [row]}
 
     urls_to_extract = []
     for u in (jd_url, app_url):
@@ -978,15 +976,20 @@ def extract_manual_job(state: PipelineState, config: RunnableConfig) -> dict:
             "status": "error",
             "message": "Could not extract readable text from the link(s) (login-walled or JS-blocked). Paste the JD/questions text in the optional box below and retry.",
         })
-        return {"extracted_jobs": [], "analyzed_jobs": []}
+        return {"jobs_to_analyze": [], "analyzed_jobs": []}
+
+    if len(combined_md.strip()) < 120 or (_is_generic_listing_url(primary_url) and not pasted_text):
+        _emit(config, {"step": "extract", "status": "warning",
+                       "message": "Paste the full description for a specific role so it can be matched."})
+        return {"jobs_to_analyze": [], "analyzed_jobs": []}
 
     _emit(config, {
         "step": "extract",
         "status": "done",
-        "message": f"Extracted {len(combined_md):,} chars. Verifying details...",
+        "message": f"Extracted {len(combined_md):,} chars. Comparing this role with your profile...",
     })
     return {
-        "extracted_jobs": [
+        "jobs_to_analyze": [
             {
                 "url": primary_url,
                 "source_ats": _detect_ats(primary_url),
@@ -1021,12 +1024,14 @@ def build_manual_job_graph():
     """Compile and return the LangGraph manual opportunity analysis pipeline."""
     graph = StateGraph(PipelineState)
     graph.add_node("extract_manual_job", extract_manual_job)
-    graph.add_node("filter_jobs", filter_jobs)
     graph.add_node("analyze_and_draft", analyze_and_draft)
 
     graph.set_entry_point("extract_manual_job")
-    graph.add_edge("extract_manual_job", "filter_jobs")
-    graph.add_edge("filter_jobs", "analyze_and_draft")
+    graph.add_conditional_edges(
+        "extract_manual_job",
+        lambda state: "analyze_and_draft" if state.get("jobs_to_analyze") else END,
+        {"analyze_and_draft": "analyze_and_draft", END: END},
+    )
     graph.add_edge("analyze_and_draft", END)
     return graph.compile()
 

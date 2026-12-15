@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { Play, Save, Sparkles, CheckCircle2, XCircle, Loader2, ShieldCheck, Plus, X, MapPin, Briefcase, KeyRound, Mail, Clock, Trash2, HardDrive } from "lucide-react";
 import { Button, SegmentedControl, Switch } from "glisse";
 import { WaveBars, type WaveBarsAnimation } from "@/components/ui/wave-bars";
@@ -386,7 +387,7 @@ export default function SettingsPage() {
                 <Sparkles className="h-4 w-4 text-originSuccess" />
               )}
               <h2 className="font-serif text-xl font-normal text-originInk">
-                Live Agent Thinking &amp; Verification Stream
+                Discovery progress
               </h2>
             </div>
             <span className="origin-btn-mono rounded-full border border-originMist bg-originCanvas px-3 py-1 text-originDeep">
@@ -440,6 +441,9 @@ export default function SettingsPage() {
                     )}
                   </div>
                   <p className="leading-relaxed text-originSubtle">{evt.message}</p>
+                  {evt.job_id && <Link href={`/jobs/${evt.job_id}`} className="inline-block font-semibold text-originDeep underline">
+                    Open application workspace
+                  </Link>}
                 </div>
               </div>
             ))}

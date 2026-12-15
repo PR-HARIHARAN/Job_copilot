@@ -715,7 +715,7 @@ def groundedness_verifier_node(state: TailorState, config: RunnableConfig) -> di
     })
 
     if not keys.groq_api_key:
-        return {"grounded_score": "pass", "critique": "Skipped verifier (no Groq key)."}
+        raise ValueError("Add your Groq key in Settings to verify the resume.")
 
     llm = ChatGroq(
         api_key=keys.groq_api_key,
@@ -765,15 +765,6 @@ def compile_and_check_a4_node(state: TailorState, config: RunnableConfig) -> dic
         res = render_rendercv_pdf_tool.invoke(
             {"structured_cv": state["structured_cv"], "theme": theme, "compact": False}
         )
-        if res["page_count"] > 1:
-            _emit(config, {
-                "step": "compile_a4",
-                "status": "thinking",
-                "message": f"First render was {res['page_count']} pages; auto-compacting RenderCV spacing...",
-            })
-            res = render_rendercv_pdf_tool.invoke(
-                {"structured_cv": state["structured_cv"], "theme": theme, "compact": True}
-            )
     except Exception as exc:
         logger.error("RenderCV compilation failed: %s", exc)
         _emit(config, {
@@ -781,13 +772,7 @@ def compile_and_check_a4_node(state: TailorState, config: RunnableConfig) -> dic
             "status": "warning",
             "message": f"RenderCV layout validation note: {exc}",
         })
-        return {
-            "a4_fit": False,
-            "page_count": 0,
-            "pdf_bytes": None,
-            "typst_source": "",
-            "critique": f"Fix schema/content issue for RenderCV: {exc}",
-        }
+        raise ValueError("PDF rendering failed. Check the resume preview in Resume Studio and retry.") from exc
 
     pages = res["page_count"]
     fits = res["a4_fit"]
@@ -827,7 +812,14 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
 
     resume_id = str(uuid.uuid4())
     tex_path: str | None = None
-    pdf_path: str | None = None
+    pdf_bytes = state["pdf_bytes"]
+    if not pdf_bytes or not state["a4_fit"] or state["grounded_score"] != "pass":
+        raise ValueError("The resume must pass review and fit one page before saving.")
+    pdf_path = upload_resume_object(
+        user_id, f"{user_id}/{resume_id}.pdf", pdf_bytes, "application/pdf"
+    )
+    if not pdf_path:
+        raise RuntimeError("Could not store the PDF. Check resume storage in Settings and retry.")
 
     typst_src = state.get("typst_source") or ""
     if typst_src:
@@ -836,15 +828,6 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
             f"{user_id}/{resume_id}.typ",
             typst_src.encode("utf-8"),
             "text/plain; charset=utf-8",
-        )
-
-    pdf_bytes = state.get("pdf_bytes")
-    if pdf_bytes:
-        pdf_path = upload_resume_object(
-            user_id,
-            f"{user_id}/{resume_id}.pdf",
-            pdf_bytes,
-            "application/pdf",
         )
 
     parsed = StructuredResumeData.model_validate(state["structured_cv"])
@@ -881,15 +864,15 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
 
 
 def _route_groundedness(state: TailorState) -> str:
-    if state.get("revision_count", 0) >= 2:
+    if state.get("grounded_score") == "pass":
         return "compile"
-    return "compile" if state.get("grounded_score") == "pass" else "revise"
+    return "stop" if state["revision_count"] >= 3 else "revise"
 
 
 def _route_a4_fit(state: TailorState) -> str:
-    if state.get("a4_fit") or state.get("revision_count", 0) >= 3:
+    if state.get("a4_fit"):
         return "store"
-    return "revise"
+    return "stop" if state["revision_count"] >= 3 else "revise"
 
 
 def build_resume_tailor_graph():
@@ -907,12 +890,12 @@ def build_resume_tailor_graph():
     graph.add_conditional_edges(
         "verify_groundedness",
         _route_groundedness,
-        {"revise": "edit", "compile": "compile_a4"},
+        {"revise": "edit", "compile": "compile_a4", "stop": END},
     )
     graph.add_conditional_edges(
         "compile_a4",
         _route_a4_fit,
-        {"revise": "edit", "store": "store"},
+        {"revise": "edit", "store": "store", "stop": END},
     )
     graph.add_edge("store", END)
     return graph.compile()

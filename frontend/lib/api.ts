@@ -48,9 +48,11 @@ export interface ChatToolEvent {
   tool: string;
   status: "running" | "done" | "error";
   detail: string;
+  sources?: { id: string; title: string }[];
 }
 
 interface ChatStreamPacket {
+  sources?: ChatToolEvent["sources"];
   type?: "tool" | "token" | "done" | "error";
   tool?: string;
   status?: "running" | "done" | "error";
@@ -78,7 +80,9 @@ export async function streamJobChat(
     throw new Error(`Chat request failed (${res.status})`);
   }
 
+  let completed = false;
   await _readSseEvents<ChatStreamPacket>(res, (parsed) => {
+    if (parsed.type === "done") completed = true;
     if (parsed.error) {
       throw new Error(parsed.error);
     }
@@ -87,12 +91,14 @@ export async function streamJobChat(
         tool: parsed.tool,
         status: parsed.status || "running",
         detail: parsed.detail || "",
+        sources: parsed.sources,
       });
     }
     if (parsed.token) {
       onToken(parsed.token);
     }
   });
+  if (!completed) throw new Error("Connection interrupted. Reload the workspace to check your saved reply.");
 }
 
 export interface PipelineEvent {

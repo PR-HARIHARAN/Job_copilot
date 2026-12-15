@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
   Send,
@@ -35,15 +36,15 @@ import type {
 } from "@/lib/supabase";
 import { PdfViewerModal, type PdfViewerTarget } from "@/components/PdfViewerModal";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
-import { SegmentedControl } from "glisse";
+import { ReviewAnswerModal, type AnswerReview } from "@/components/ReviewAnswerModal";
+import { Button, SegmentedControl } from "glisse";
 import { WaveBars, type WaveBarsAnimation } from "@/components/ui/wave-bars";
 
-type UiChatMessage = ChatMessage & { tools?: ChatToolEvent[] };
+type UiChatMessage = ChatMessage & { tools?: ChatToolEvent[]; question?: string; failed?: boolean };
 
 function mapChatToolToWave(tools?: ChatToolEvent[]): WaveBarsAnimation {
   const running = tools?.find((t) => t.status === "running")?.tool;
   if (running === "search_knowledge_base") return "search";
-  if (running === "summarize_context") return "reason";
   if (running === "groq_generate") return "write";
   if (running?.startsWith("load_")) return "read";
   return "think";
@@ -61,6 +62,10 @@ function mapTailorStepToWave(events: TailorEvent[]): WaveBarsAnimation {
 
 export default function JobCopilotPage() {
   const { id } = useParams<{ id: string }>();
+  return <JobWorkspace key={id} id={id} />;
+}
+
+function JobWorkspace({ id }: { id: string }) {
   const router = useRouter();
   const [job, setJob] = useState<JobMatch | null>(null);
   const [answers, setAnswers] = useState<ApplicationAnswer[]>([]);
@@ -68,6 +73,13 @@ export default function JobCopilotPage() {
   const [mappedResume, setMappedResume] = useState<ResumeVersion | null>(null);
   const [mobilePane, setMobilePane] = useState<"workspace" | "chat">("workspace");
 
+  const [section, setSection] = useState("brief");
+  const [review, setReview] = useState<AnswerReview | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [marking, setMarking] = useState(false);
+  const [suggestionError, setSuggestionError] = useState("");
+  const [suggestionsLoaded, setSuggestionsLoaded] = useState(false);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [skillsToAdd, setSkillsToAdd] = useState<string[]>([]);
   const [lowWeightSkills, setLowWeightSkills] = useState<string[]>([]);
@@ -100,25 +112,34 @@ export default function JobCopilotPage() {
       setMappedResume(res.mapped_resume);
       const cached = res.job.resume_suggestions;
       if (Array.isArray(cached) && cached.length > 0) {
+        setSuggestionsLoaded(true);
         setSuggestions(cached);
-      } else if (cached && !Array.isArray(cached) && cached.suggestions?.length) {
-        setSuggestions(cached.suggestions);
+      } else if (cached && !Array.isArray(cached)) {
+        setSuggestions(cached.suggestions || []);
         setLowWeightSkills(cached.low_weight_skills || []);
-      } else {
-        setLoadingSuggestions(true);
-        fetchJobResumeSuggestions(id)
-          .then((data) => {
-            setSuggestions(data.suggestions);
-            setLowWeightSkills(data.low_weight_skills);
-          })
-          .catch(() => {})
-          .finally(() => setLoadingSuggestions(false));
+        setSuggestionsLoaded(true);
       }
-    });
+    }).catch(err => setLoadError((err as Error).message));
   }, [id]);
 
+  async function loadSuggestions() {
+    setLoadingSuggestions(true);
+    setSuggestionError("");
+    try {
+      const result = await fetchJobResumeSuggestions(id);
+      setSuggestions(result.suggestions);
+      setLowWeightSkills(result.low_weight_skills);
+      setSuggestionsLoaded(true);
+    } catch (err) {
+      setSuggestionError((err as Error).message);
+    } finally {
+      setLoadingSuggestions(false);
+    }
+  }
+
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    const pane = chatEndRef.current?.parentElement;
+    if (pane) pane.scrollTop = pane.scrollHeight;
   }, [messages]);
 
   async function handleSend(promptText: string, customQ?: string) {
@@ -144,6 +165,7 @@ export default function JobCopilotPage() {
       role: "assistant",
       content: "",
       tools: [],
+      question: customQ,
       created_at: new Date().toISOString(),
     };
 
@@ -188,13 +210,21 @@ export default function JobCopilotPage() {
       setMessages((prev) =>
         prev.map((m) =>
           m.id === tempAssistantId
-            ? { ...m, content: `Error: ${(err as Error).message}` }
+            ? { ...m, content: `Error: ${(err as Error).message}`, failed: true }
             : m
         )
       );
     } finally {
       setStreaming(false);
     }
+  }
+
+  function reviewReply(msg: UiChatMessage, previous?: UiChatMessage) {
+    const prefix = "[Custom Question] ";
+    const userText = previous?.role === "user" ? previous.content : "";
+    const question = msg.question || (userText.startsWith(prefix) ? userText.slice(prefix.length).split("\n")[0] : "");
+    const match = answers.find(a => a.question === question || userText.startsWith(`${prefix}${a.question}\n`));
+    setReview({ question: match?.question || question, answerId: match?.id, text: msg.content });
   }
 
   async function handleMakeResumeChanges() {
@@ -241,23 +271,37 @@ export default function JobCopilotPage() {
     }
   }
 
-  async function saveAnswer(answerId: string, text: string) {
-    await apiFetch(`/api/answers/${answerId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ final_answer: text }),
-    });
+  async function markApplied() {
+    setMarking(true);
+    setNotice("");
+    try {
+      const res = await apiFetch<{ job: JobMatch }>(`/api/jobs/${id}`, {
+        method: "PATCH", body: JSON.stringify({status: "applied"}),
+      });
+      setJob(res.job);
+      setNotice("Application tracker updated.");
+    } catch (err) {
+      setNotice((err as Error).message);
+    } finally {
+      setMarking(false);
+    }
   }
 
-  function copyText(key: string, text: string) {
-    navigator.clipboard.writeText(text);
-    setCopiedId(key);
-    setTimeout(() => setCopiedId(null), 1500);
+  async function copyText(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(key);
+      setTimeout(() => setCopiedId(null), 1500);
+    } catch {
+      setNotice("Copy unavailable. Open Edit answer to select and copy the text.");
+    }
   }
 
   if (!job) {
     return (
       <div className="origin-card p-10 text-center text-sm text-originSubtle">
-        Loading Job Copilot workspace...
+        {loadError || "Loading application workspace…"}
+        {loadError && <Link className="ml-2 underline" href="/scraped">Back to matches</Link>}
       </div>
     );
   }
@@ -303,14 +347,16 @@ export default function JobCopilotPage() {
           </p>
           <p className="mt-3 text-sm leading-relaxed text-originSubtle">{job.summary}</p>
           <div className="mt-5 flex flex-wrap items-center gap-2">
-            <a
+            {/^https?:\/\//i.test(job.url) && <a
               href={job.url}
               target="_blank"
               rel="noreferrer"
               className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean"
             >
               Apply on {job.source_ats} <ExternalLink className="h-3.5 w-3.5" />
-            </a>
+            </a>}
+            {["new", "saved"].includes(job.status) && <Button size="sm" loading={marking} onClick={markApplied}>Mark applied</Button>}
+            <Link className="text-xs font-semibold text-originDeep underline" href="/applications">Tracker · {job.status}</Link>
             <button
               onClick={handleRejectAndDeleteSession}
               disabled={deleting}
@@ -322,10 +368,17 @@ export default function JobCopilotPage() {
           </div>
         </div>
 
+        {notice && <p role="status" className="origin-surface p-3 text-sm">{notice}</p>}
+        <SegmentedControl aria-label="Application materials" value={section} onValueChange={setSection}
+          items={[{value: "brief", label: "Job brief"}, {value: "answers", label: `Answers (${answers.length})`}, {value: "resume", label: "Resume"}]} />
+        {section === "brief" && <>
+        <details className="origin-card p-5"><summary className="cursor-pointer text-sm font-semibold">Read the job description</summary>
+          <div className="mt-3"><MarkdownRenderer content={job.jd_markdown || job.summary} /></div>
+        </details>
         {/* Missing ATS Keyword Pills */}
         <div className="origin-card p-6">
           <h2 className="mb-3 text-sm font-semibold text-originInk">
-            Missing ATS Keywords (click to weave into answer)
+            Explore missing keywords
           </h2>
           <div className="flex flex-wrap gap-2">
             {(job.missing_keywords || []).map((kw) => (
@@ -347,16 +400,18 @@ export default function JobCopilotPage() {
           </div>
         </div>
 
+        </>}
+        {section === "resume" && <>
         {/* Resume Suggestions & RenderCV FAANG ATS A4 Resume Builder */}
         <div className="origin-card space-y-4 p-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="flex items-center gap-1.5 text-sm font-semibold text-originInk">
                 <FileText className="h-4 w-4 text-originCerulean" />
-                FAANG ATS Resume Builder (RenderCV + KB Projects)
+                Tailor your resume
               </h2>
               <p className="text-xs text-originSubtle">
-                Locks your Master Resume &amp; swaps JD-matched KB Projects (with links) &amp; Skills · 1-page A4 PDF.
+                Choose skills to highlight alongside projects from your knowledge base.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -382,14 +437,18 @@ export default function JobCopilotPage() {
                 ) : (
                   <Wand2 className="h-3.5 w-3.5" />
                 )}
-                {tailoring ? "Building FAANG PDF..." : "Build Tailored A4 PDF"}
+                {tailoring ? "Building PDF…" : "Build Tailored A4 PDF"}
               </button>
             </div>
           </div>
 
+          {!suggestionsLoaded && !loadingSuggestions && <Button size="sm" onClick={loadSuggestions}>Suggest skill changes</Button>}
+          {suggestionError && <p role="alert" className="text-xs text-originDanger">{suggestionError}</p>}
+          <div className="flex gap-3 text-xs text-originDeep underline"><Link href="/resume">Edit master resume</Link><Link href="/knowledge">Manage project evidence</Link></div>
+          {suggestionsLoaded && !suggestions.length && !lowWeightSkills.length && <p className="text-xs text-originSubtle">No skill suggestions returned.</p>}
           {loadingSuggestions ? (
             <p className="text-xs text-originSubtle">Analyzing grounded resume improvements...</p>
-          ) : suggestions.length > 0 ? (
+          ) : suggestions.length + lowWeightSkills.length > 0 ? (
             <div className="space-y-3">
               <div className="origin-surface space-y-2 p-4">
                 <div className="origin-btn-mono text-originDeep">
@@ -401,6 +460,7 @@ export default function JobCopilotPage() {
                     return (
                       <button
                         key={skill}
+                          aria-pressed={selected}
                         type="button"
                         onClick={() =>
                           setSkillsToAdd((prev) =>
@@ -433,6 +493,7 @@ export default function JobCopilotPage() {
                       return (
                         <button
                           key={skill}
+                        aria-pressed={selected}
                           type="button"
                           onClick={() =>
                             setSkillsToRemove((prev) =>
@@ -498,8 +559,9 @@ export default function JobCopilotPage() {
             <div className="space-y-3 pt-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="rounded-full bg-teal-50 px-3 py-1 text-[11px] font-semibold text-originSuccess">
-                  Tailored Resume Mapped: {mappedResume.name}
+                  {mappedResume.name}
                 </span>
+                <Button size="sm" disabled={streaming} onClick={() => handleSend("Review my tailored resume for this role. Identify the strongest evidence and one remaining gap.")}>Review in chat</Button>
                 {mappedResume.pdf_url && (
                   <a
                     href={mappedResume.pdf_url}
@@ -535,6 +597,8 @@ export default function JobCopilotPage() {
           )}
         </div>
 
+        </>}
+        {section === "answers" && <>
         {/* Paste Custom Question */}
         <div className="origin-card p-6">
           <h2 className="mb-1.5 flex items-center gap-1.5 text-sm font-semibold text-originInk">
@@ -546,13 +610,15 @@ export default function JobCopilotPage() {
           </p>
           <div className="flex gap-2">
             <input
+              aria-label="Custom application question"
+              maxLength={7400}
               value={customQuestion}
               onChange={(e) => setCustomQuestion(e.target.value)}
               placeholder="e.g., Describe a time an AI system failed in production..."
               className="flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
             />
             <button
-              onClick={() => handleSend("", customQuestion)}
+              onClick={() => handleSend("", customQuestion.trim())}
               disabled={!customQuestion.trim() || streaming}
               className="origin-pill origin-btn-mono rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean disabled:opacity-50"
             >
@@ -584,23 +650,15 @@ export default function JobCopilotPage() {
                   )}
                 </button>
               </div>
-              <textarea
-                rows={4}
-                value={ans.final_answer}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setAnswers((prev) =>
-                    prev.map((a) =>
-                      a.id === ans.id ? { ...a, final_answer: val } : a
-                    )
-                  );
-                }}
-                onBlur={(e) => saveAnswer(ans.id, e.target.value)}
-                className="w-full rounded-xl border border-originSlate/20 bg-originCanvas p-3.5 text-xs leading-relaxed text-originInk outline-none focus:border-originDeep"
-              />
+              <p className="whitespace-pre-wrap text-sm leading-relaxed text-originSubtle">{ans.final_answer || ans.draft_answer}</p>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" onClick={() => setReview({answerId: ans.id, question: ans.question, text: ans.final_answer || ans.draft_answer})}>Edit answer</Button>
+                <Button size="sm" disabled={streaming} onClick={() => handleSend("Refine my current answer using specific evidence from my resume and projects.", ans.question)}>Refine in chat</Button>
+              </div>
             </div>
           ))}
         </div>
+        </>}
       </div>
 
       {/* Right Pane: Cerulean-Header Streaming Chat */}
@@ -630,19 +688,20 @@ export default function JobCopilotPage() {
           ) : (
             <Sparkles className="h-4 w-4 text-originMist" />
           )}
-          <span className="font-serif text-lg font-normal">LangGraph Job Copilot</span>
-          <span className="origin-btn-mono ml-auto rounded-full border border-white/25 bg-white/15 px-3 py-0.5 text-[10px] text-white sm:text-xs">
-            RAG · Global KB
-          </span>
+          <span className="font-serif text-lg font-normal">Application copilot</span>
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
           {messages.length === 0 && (
             <div className="rounded-xl border border-originMist bg-originMist/25 p-4 text-xs font-medium text-originDeep">
-              Ask me to refine any draft answer, tailor a cover note, or click a missing keyword pill on the left.
+              <p className="mb-3">What would you like to prepare for {job.company}?</p>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" onClick={() => handleSend("Which of my projects best supports my application for this role? Explain the match.")}>Find a relevant project</Button>
+                <Button size="sm" onClick={() => handleSend("Which requirements do I meet, and where is my evidence weakest?")}>Assess my fit</Button>
+              </div>
             </div>
           )}
-          {messages.map((msg) => (
+          {messages.map((msg, index) => (
             <div
               key={msg.id}
               className={`flex flex-col ${
@@ -655,7 +714,7 @@ export default function JobCopilotPage() {
                     <span
                       key={t.tool}
                       title={t.detail}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] ${
+                      className={`inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-xl border px-2.5 py-1 text-xs ${
                         t.status === "done"
                           ? "border-teal-200 bg-teal-50 text-originSuccess"
                           : "border-originMist bg-originCanvas text-originDeep"
@@ -663,13 +722,15 @@ export default function JobCopilotPage() {
                     >
                       {t.status === "running" ? (
                         <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                      ) : (
+                      ) : t.status === "error" ? <AlertTriangle className="h-2.5 w-2.5" /> : (
                         <CheckCircle2 className="h-2.5 w-2.5" />
                       )}
-                      <span>{t.tool}</span>
-                      {t.detail && (
-                        <span className="hidden opacity-75 sm:inline">· {t.detail}</span>
-                      )}
+                      <span>{t.detail}</span>
+                      {t.sources?.map(source => (
+                        <Link key={source.id} href={`/knowledge#entry-${encodeURIComponent(source.id)}`}
+                          target="_blank" rel="noreferrer" className="underline">{source.title}</Link>
+                      ))}
+
                     </span>
                   ))}
                 </div>
@@ -704,6 +765,9 @@ export default function JobCopilotPage() {
                   </span>
                 ) : null}
               </div>
+              {msg.role === "assistant" && msg.content && !msg.failed && !(streaming && index === messages.length - 1) &&
+                <button className="mt-2 text-xs font-semibold text-originDeep underline"
+                  onClick={() => reviewReply(msg, messages[index - 1])}>Use as application answer</button>}
             </div>
           ))}
           <div ref={chatEndRef} />
@@ -717,12 +781,15 @@ export default function JobCopilotPage() {
           className="flex items-center gap-2 border-t border-originMist/60 p-3 sm:p-4"
         >
           <input
+            aria-label="Message the application copilot"
+            maxLength={8000}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Refine an answer or ask about this role..."
             className="min-w-0 flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2.5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
           />
           <button
+            aria-label="Send message"
             type="submit"
             disabled={streaming || !input.trim()}
             className="origin-pill flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-originDeep text-white hover:bg-originCerulean disabled:opacity-50"
@@ -733,6 +800,13 @@ export default function JobCopilotPage() {
       </div>
       </div>
 
+      {review && <ReviewAnswerModal jobId={id} answers={answers} review={review} onClose={() => setReview(null)} onSaved={(answer) => {
+        setAnswers(prev => prev.some(a => a.id === answer.id) ? prev.map(a => a.id === answer.id ? answer : a) : [...prev, answer]);
+        setReview(null);
+        setSection("answers");
+        setMobilePane("workspace");
+        setNotice("Answer saved to this application.");
+      }} />}
       <PdfViewerModal target={popupTarget} onClose={() => setPopupTarget(null)} />
     </div>
   );

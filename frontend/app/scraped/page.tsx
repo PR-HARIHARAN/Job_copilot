@@ -157,7 +157,7 @@ export default function ScrapedPage() {
                 Found an Opportunity Yourself?
               </h2>
               <p className="mt-0.5 text-xs text-originSubtle">
-                Paste the Application Form link, the Job Description link, or both. The agent extracts, verifies, scores against your Resume &amp; Knowledge Base, and drafts answers.
+                Paste the Application Form link, the Job Description link, or both. Compare the role with your resume and projects, then review the match and its application questions.
               </p>
             </div>
           </div>
@@ -237,7 +237,7 @@ export default function ScrapedPage() {
                     label="Extracting & Matching Opportunity"
                   />
                   <span className="text-[11px] font-medium">
-                    Extracting &amp; verifying link...
+                    Preparing your application workspace…
                   </span>
                 </div>
               )}

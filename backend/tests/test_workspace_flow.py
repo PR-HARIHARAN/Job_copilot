@@ -1,0 +1,124 @@
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
+
+import pytest
+from fastapi import HTTPException
+
+from app import main
+from app.graphs import job_chat
+from app.graphs.resume_tailor import _route_a4_fit, _route_groundedness
+
+
+def test_chat_graph_streams_sources_and_persists_one_completed_turn():
+    tables = {}
+    for name, rows in {
+        "job_matches": {"title": "Engineer", "company": "Example", "jd_markdown": "Build a search service"},
+        "resumes": [{"name": "Job-specific resume", "extracted_text": "Built catalog search."}],
+        "application_answers": [{"question": "Describe your project", "final_answer": "Catalog search"}],
+        "chat_messages": [{"role": "user", "content": "My most recent correction"}],
+    }.items():
+        query = MagicMock()
+        for method in ("select", "eq", "neq", "order", "limit", "single", "insert"):
+            getattr(query, method).return_value = query
+        query.execute.return_value.data = rows
+        tables[name] = query
+    db = MagicMock()
+    db.table.side_effect = tables.__getitem__
+    keys = SimpleNamespace(groq_api_key="fixture", groq_model="fixture", voyage_api_key="fixture",
+                           upstash_vector_rest_url="fixture", upstash_vector_rest_token="fixture")
+
+    async def model_stream(messages):
+        prompt = "\n".join(m.content for m in messages)
+        assert "Built catalog search" in prompt and "My most recent correction" in prompt
+        assert "Search project" in prompt and "Describe your project" in messages[-1].content
+        yield SimpleNamespace(content="My answer")
+
+    async def run():
+        return [event async for event in job_chat.stream_job_chat("user", "job", "Make it concise", "Describe your project")]
+
+    with patch.object(job_chat, "get_supabase", return_value=db), patch.object(job_chat, "get_effective_keys", return_value=keys), patch.object(
+        job_chat, "embed_query", return_value=[0.1]
+    ), patch.object(job_chat, "query_kb_vectors", return_value=[{"id": "p", "title": "Search project", "content": "Built an index"}]), patch.object(
+        job_chat, "ChatGroq"
+    ) as model:
+        model.return_value.astream = model_stream
+        events = asyncio.run(run())
+
+    assert any(e.get("sources") == [{"id": "p", "title": "Search project"}] for e in events)
+    assert {"type": "token", "token": "My answer"} in events
+    assert events[-1]["detail"] == "Reply saved"
+    turns = tables["chat_messages"].insert.call_args.args[0]
+    assert [t["role"] for t in turns] == ["user", "assistant"]
+    assert all(t["job_match_id"] == "job" and t["user_id"] == "user" for t in turns)
+    tables["resumes"].eq.assert_any_call("job_match_id", "job")
+    tables["chat_messages"].order.assert_any_call("created_at", desc=True)
+
+
+def test_exhausted_resume_cannot_publish():
+    assert _route_groundedness({"revision_count": 3, "grounded_score": "fail"}) == "stop"
+    assert _route_a4_fit({"revision_count": 3, "a4_fit": False}) == "stop"
+    assert _route_a4_fit({"revision_count": 3, "a4_fit": True}) == "store"
+
+
+def test_save_review_checks_job_ownership_and_recovers_a_retried_insert():
+    db = MagicMock()
+    scope = db.table.return_value.select.return_value.eq.return_value
+    owned = scope.eq.return_value.limit.return_value.execute.return_value
+    payload = main.NewAnswer(id=uuid4(), question="A project?", final_answer="My answer")
+    with patch.object(main, "get_supabase", return_value=db):
+        owned.data = []
+        with pytest.raises(HTTPException) as exc:
+            main.add_reviewed_answer("job", payload, "user")
+        assert exc.value.status_code == 404
+        db.table.return_value.upsert.assert_not_called()
+
+        owned.data = [{"id": "job"}]
+        db.table.return_value.upsert.return_value.execute.return_value.data = []
+        existing = {"id": str(payload.id), "question": payload.question, "final_answer": payload.final_answer}
+        scope.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [existing]
+        assert main.add_reviewed_answer("job", payload, "user") == {"answer": existing}
+        record = db.table.return_value.upsert.call_args.args[0]
+        assert record["job_match_id"] == "job" and record["user_id"] == "user"
+
+def test_manual_graph_opens_existing_match_without_calling_a_model():
+    from app.graphs import daily_pipeline
+
+    db = MagicMock()
+    saved_job = {"id": "existing-job", "company": "Example", "title": "Search Engineer"}
+    query = db.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value
+    query.execute.return_value.data = [saved_job]
+    with patch.object(daily_pipeline, "get_supabase", return_value=db), patch.object(daily_pipeline, "ChatGroq") as model:
+        result = daily_pipeline.manual_job_graph.invoke({
+            "user_profile": {"user_id": "user"}, "manual_application_url": "https://example.test/search",
+        })
+    assert result["analyzed_jobs"] == [saved_job]
+    model.assert_not_called()
+
+
+def test_pasted_job_reaches_shared_analysis_without_discovery_filter():
+    from app.graphs import daily_pipeline
+
+    db = MagicMock()
+    jobs = db.table.return_value
+    jobs.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = []
+    jobs.select.return_value.eq.return_value.execute.return_value.data = []
+    jobs.insert.return_value.execute.return_value.data = [{"id": "new-job"}]
+    analysis = daily_pipeline.JobAnalysisResult(company="Example", title="Engineer", compensation="Paid",
+                                                match_score=86, missing_keywords=[], summary="Relevant project experience.")
+    keys = SimpleNamespace(groq_api_key="fixture", groq_model="fixture", voyage_api_key="")
+    events = []
+    with patch.object(daily_pipeline, "get_supabase", return_value=db), patch.object(
+        daily_pipeline, "get_effective_keys", return_value=keys
+    ), patch.object(daily_pipeline, "ChatGroq"), patch.object(
+        daily_pipeline, "_invoke_json_model", return_value=analysis
+    ) as invoke_model:
+        result = daily_pipeline.manual_job_graph.invoke({
+            "user_profile": {"user_id": "user"},
+            "manual_jd_text": "Search Engineer. Build an index over product descriptions. " * 3,
+        }, config={"configurable": {"emit": events.append}})
+    invoke_model.assert_called_once()
+    assert invoke_model.call_args.args[1] is daily_pipeline.JobAnalysisResult
+    assert result["analyzed_jobs"][0]["id"] == "new-job"
+    assert any(e.get("job_id") == "new-job" for e in events)

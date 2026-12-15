@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.db import get_current_user_id, get_supabase
@@ -99,6 +99,12 @@ class JobUpdate(BaseModel):
 
 class AnswerUpdate(BaseModel):
     final_answer: str
+
+
+class NewAnswer(BaseModel):
+    id: uuid.UUID
+    question: str = Field(min_length=1, max_length=8000)
+    final_answer: str = Field(min_length=1)
 
 
 class ManualJobRequest(BaseModel):
@@ -214,7 +220,7 @@ def _run_pipeline_for_profile(profile: dict, channels: list[str] | None = None) 
             "search_urls": [],
             "social_posts": [],
             "extracted_jobs": [],
-            "filtered_jobs": [],
+            "jobs_to_analyze": [],
             "analyzed_jobs": [],
             "email_status": "pending",
         }
@@ -321,7 +327,7 @@ async def stream_user_pipeline(
                     "search_urls": [],
                     "social_posts": [],
                     "extracted_jobs": [],
-                    "filtered_jobs": [],
+                    "jobs_to_analyze": [],
                     "analyzed_jobs": [],
                     "email_status": "pending",
                 },
@@ -353,7 +359,7 @@ async def stream_manual_job_submission(
     payload: ManualJobRequest,
     user_id: str = Depends(get_current_user_id),
 ):
-    """Extract user-provided Application Form and/or JD link, verify, score against Resume+KB, and save."""
+    """Extract user-provided Application Form and/or JD link, score against Resume+KB, and save."""
     app_url = (payload.application_url or "").strip()
     jd_url = (payload.jd_url or "").strip()
     jd_text = (payload.jd_text or "").strip()
@@ -386,12 +392,11 @@ async def stream_manual_job_submission(
             res = manual_job_graph.invoke(
                 {
                     "user_profile": profile,
-                    "manual_submission": True,
                     "manual_application_url": app_url,
                     "manual_jd_url": jd_url,
                     "manual_jd_text": jd_text,
                     "extracted_jobs": [],
-                    "filtered_jobs": [],
+                    "jobs_to_analyze": [],
                     "analyzed_jobs": [],
                 },
                 config={"configurable": {"emit": emit}},
@@ -795,10 +800,12 @@ async def stream_tailor_resume_for_job(
                 },
                 config={"configurable": {"emit": emit}},
             )
+            if not res.get("saved_resume"):
+                raise ValueError(f"Resume needs revision. {res.get('critique') or 'Review your master resume and selected skills.'}")
             emit({
                 "step": "complete",
                 "status": "done",
-                "message": "FAANG ATS A4 resume built from your KB projects, verified, and mapped to this job!",
+                "message": "Your tailored PDF is saved to this application.",
                 "saved_resume": res.get("saved_resume"),
             })
         except Exception as exc:
@@ -885,6 +892,28 @@ def update_answer(answer_id: str, payload: AnswerUpdate, user_id: str = Depends(
     if not resp.data:
         raise HTTPException(status_code=404, detail="Answer not found")
     return {"answer": resp.data[0]}
+
+
+@app.post("/api/jobs/{job_id}/answers")
+def add_reviewed_answer(job_id: str, payload: NewAnswer, user_id: str = Depends(get_current_user_id)):
+    db = get_supabase()
+    job = db.table("job_matches").select("id").eq("id", job_id).eq("user_id", user_id).limit(1).execute()
+    if not job.data:
+        raise HTTPException(status_code=404, detail="Job match not found")
+    question, answer = payload.question.strip(), payload.final_answer.strip()
+    if not question or not answer:
+        raise HTTPException(status_code=422, detail="Enter a question and answer.")
+    # The browser keeps the same id when retrying a save after a lost response.
+    table = db.table("application_answers")
+    row = {"id": str(payload.id), "user_id": user_id, "job_match_id": job_id,
+           "question": question, "draft_answer": answer, "final_answer": answer}
+    saved = table.upsert(row, on_conflict="id", ignore_duplicates=True).execute()
+    if saved.data:
+        return {"answer": saved.data[0]}
+    existing = table.select("*").eq("id", str(payload.id)).eq("user_id", user_id).eq("job_match_id", job_id).limit(1).execute()
+    if existing.data and all(existing.data[0][k] == row[k] for k in ("question", "final_answer")):
+        return {"answer": existing.data[0]}
+    raise HTTPException(status_code=409, detail="This answer has changed. Reopen the saved answers.")
 
 
 # --- Global Knowledge Base (Upstash Vector BYOK) ---

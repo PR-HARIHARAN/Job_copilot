@@ -49,12 +49,15 @@ flowchart LR
     Extract --> Verify["Node 3: Verify Company, Open Status & Exp"]
     Verify --> Analyze["Node 4: Voyage KB RAG + Groq 120B Match"]
     Analyze --> Email["Node 5: Resend HTML Digest"]
-    Analyze --> DB[("Supabase PostgreSQL + pgvector + Storage")]
+    Analyze --> DB[("Supabase records + resume storage")]
 
-    Manual["User-Submitted Links"] --> MGraph["Agent 2: Manual Job Graph"] --> Verify
-    GH["GitHub OAuth Repos + User Notes"] --> GHGraph["Agent 5: GitHub KB Graph"] --> DB
-    Workspace["/jobs/[id] Copilot UI"] --> ChatGraph["Agent 4: Job Chat + Summariser"] <--> DB
-    Workspace --> TailorGraph["Agent 3: A4 LaTeX Tailor DAG"] <--> DB
+    Manual["User-Submitted Links"] --> MGraph["Agent 2: Manual Job Graph"] --> Analyze
+    GH["GitHub OAuth Repos + User Notes"] --> GHGraph["Agent 5: GitHub KB Graph"] --> KB[(Upstash Vector)]
+    KB --> Analyze
+    KB --> ChatGraph
+    KB --> TailorGraph
+    Workspace["/jobs/[id] Copilot UI"] --> ChatGraph["Agent 4: Job Chat + Answer Review"] <--> DB
+    Workspace --> TailorGraph["Agent 3: RenderCV A4 Tailoring"] <--> DB
 ```
 
 ### 1. Daily Opportunity Discovery Agent (`backend/app/graphs/daily_pipeline.py`)
@@ -76,18 +79,14 @@ flowchart LR
 - Accepts an **Application Form link**, a **Job Description link**, or **both** (plus an optional pasted-text fallback for login-walled portals).
 - **`extract_manual_job`** runs `tavily.extract(..., extract_depth="advanced")` with a direct `httpx` HTML-to-text fallback, merges JD + form questions, then runs **`filter_jobs` → `analyze_and_draft`** so user-found jobs get the exact same match score, ATS gaps, and Copilot workspace.
 
-### 3. Grounded 1-Page A4 LaTeX Resume Tailor Agent (`backend/app/graphs/resume_tailor.py`)
-- Self-correcting 5-node DAG triggered from `/jobs/[id]`:
-  1. **`retrieve_grounding_context_node`**: Loads all saved resumes, base `.tex` template, and your Global Knowledge Base.
-  2. **`edit_latex_resume_node`**: Incorporates only the **user-selected skills to add** and removes **user-selected low-weight skills**, preserving existing sections without spilling onto page 2.
-  3. **`groundedness_verifier_node`**: Verifies all edits against your saved resumes & KB so no fake companies, degrees, or metrics are introduced (loops back to `edit` on failure, up to 3 revisions).
-  4. **`compile_and_check_a4_node`**: Compiles `.tex` via `pdflatex` and checks PDF page count (`pypdf`), tightening wording automatically if > 1 page.
-  5. **`store_and_map_resume_node`**: Uploads the verified 1-page A4 PDF & `.tex` to Supabase Storage (`resumes` bucket) and maps it to that specific `job_match_id`.
+### 3. Job-specific resume tailoring (`backend/app/graphs/resume_tailor.py`)
 
-### 4. Interactive RAG Job Copilot Chat + Context Summariser (`backend/app/graphs/job_chat.py`)
-- **`retrieve_context`**: Loads the job JD, your tailored/master resume, draft answers, chat history, and top 3 Voyage AI `pgvector` KB matches.
-- **`summarize_context`**: Monitors estimated prompt tokens; when context exceeds the safe budget (`MAX_PROMPT_TOKENS = 4500`), uses `openai/gpt-oss-20b` to summarize older chat turns (keeping the last 4 verbatim) and distill long JDs so `openai/gpt-oss-120b` never hits Groq's 8,000 TPM `413` limit.
-- **`prepare_messages` + Streaming Generation**: Streams **live tool-call status pills** (`load_job_context`, `load_resumes`, `load_application_answers`, `search_knowledge_base`, `summarize_context`, `prepare_prompt`, `groq_generate`) alongside token-by-token **Markdown** output.
+The Resume tab retrieves the candidate's master resume and relevant KB projects. The editor applies selected skill changes, the verifier checks the resulting claims, and RenderCV renders the document through Typst. The graph retries revisions up to three times. The workspace receives a new resume only after verification, one-page fit, and PDF upload succeed. **Review in chat** uses the resume linked to that job.
+
+### 4. Interactive application copilot (`backend/app/graphs/job_chat.py`)
+
+- `retrieve_context` assembles a bounded prompt from the job description, job-specific or master resume, application answers, recent conversation, and matching Voyage/Upstash KB entries. The UI links to the retrieved entries.
+- `generate_reply` streams the selected Groq model's response and persists the completed conversation turn. **Use as application answer** lets the applicant review and edit a reply before saving it to an existing or new question. Saved answers are available to subsequent turns.
 
 ### 5. GitHub Project → Knowledge Base Agent (`backend/app/graphs/github_kb_agent.py`)
 - Connects via **Direct GitHub OAuth** (`read:user repo` scope, working independently of Supabase's Manual Linking setting) or Supabase OAuth.
@@ -149,7 +148,7 @@ Designed with the **Origin (`useorigin-com`)** cerulean-sky & editorial serif de
 │   │   ├── graphs/
 │   │   │   ├── daily_pipeline.py   # daily_pipeline_graph & manual_job_graph
 │   │   │   ├── github_kb_agent.py  # github_kb_graph (README + user notes -> KB)
-│   │   │   ├── job_chat.py         # job_chat_graph (RAG + summarize_context + stream)
+│   │   │   ├── job_chat.py         # job_chat_graph (retrieve context → stream and save reply)
 │   │   │   └── resume_tailor.py    # resume_tailor_graph (grounded 1-page A4 LaTeX)
 │   │   ├── services/
 │   │   │   ├── apify_search.py     # Cookie-less Apify LinkedIn & X.com wrappers
