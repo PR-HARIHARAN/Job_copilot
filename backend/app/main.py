@@ -1362,7 +1362,7 @@ def list_conversation_messages(conversation_id: uuid.UUID, user_id: str = Depend
            .eq("id", str(conversation_id)).limit(1).execute().data or [])
     if not own:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    rows = (db.table("copilot_messages").select("role,content,proposal_id,activity")
+    rows = (db.table("copilot_messages").select("role,content,proposal_id,activity,job_match_id")
             .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
             .order("created_at", desc=False).limit(100).execute().data or [])
     proposals = (db.table("copilot_proposals").select("id,job_match_id,action,payload,status,expires_at")

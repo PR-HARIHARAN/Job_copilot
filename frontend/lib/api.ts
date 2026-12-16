@@ -60,7 +60,10 @@ export interface CopilotProposal {
 }
 
 export interface CopilotEvent {
-  type: "node" | "tool" | "token" | "proposal" | "done" | "error";
+  type: "node" | "tool" | "focus" | "token" | "proposal" | "done" | "error";
+  job_match_id?: string;
+  company?: string;
+  title?: string;
   node?: string;
   tool?: string;
   status?: string;

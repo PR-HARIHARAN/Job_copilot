@@ -110,7 +110,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <div className="relative z-10">
         <Sidebar onOpenCommand={() => setCommandOpen(true)} />
         <CommandBar open={commandOpen} setOpen={setCommandOpen} />
-        <main className="origin-enter mx-auto max-w-[1200px] px-3.5 sm:px-6">
+        <main className={pathname === "/copilot" ? "origin-enter mx-auto w-full px-0" : "origin-enter mx-auto max-w-[1200px] px-3.5 sm:px-6"}>
           {children}
         </main>
       </div>

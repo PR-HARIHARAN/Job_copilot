@@ -36,6 +36,15 @@ The full backend test suite returned 24 passes and one PDF rendering failure bec
 
 ## Remaining gaps
 
-The new conversation reads all recent jobs, the selected job description and answers, master resume text, and relevant knowledge entries. It can propose status changes and saving an answer. Search, PDF tailoring, and knowledge editing still use their existing dedicated screens. The copilot directs users there when asked. A later phase can add those long running operations as resumable jobs after durable graph checkpointing and a job queue are in place.
+The conversation reads recent jobs, resolves a referenced application from the user's words and chat history, then loads its job description and answers when relevant. It can propose status changes and saving an answer. Search, PDF tailoring, and knowledge editing still use their existing dedicated screens. The copilot directs users there when asked. A later phase can add those long running operations as resumable jobs after durable graph checkpointing and a job queue are in place.
 
 The migration and external model calls have not been exercised against a live Supabase or Groq project. The build and tests use local fixtures. Browser interaction was verified for the existing job workspace in the prior development pass. The new global Copilot page passed production compilation and TypeScript checks, with live browser interactions pending deployment of the migration.
+
+## Agent-led chat refinement
+
+The application picker in the chat header puts routing work on the user. The framed, full-height card also makes the conversation feel like a dashboard widget. The next iteration makes the conversation the primary page and lets the agent resolve application references from the user's message, recent chat, and their jobs. A deep link from a job remains a context hint.
+
+- [x] Phase 9. Load a bounded set of owned job candidates and recent conversation before routing. Have the fast routing model return an owned job ID and confidence. Validate the ID on the server; ask a clarifying question before proposing a write when the target is unclear. Route write proposals directly after target resolution without unnecessary resume and knowledge retrieval.
+- [x] Phase 10. Remove the application dropdown. Show the agent's resolved application as contextual information within the conversation, with a link to its workspace. Keep New chat and recent history.
+- [x] Phase 11. Replace the inset dashboard card with a page-level chat canvas, quieter sidebar, wider message rhythm, and a floating composer. Preserve the Origin cerulean palette, serif headings, and solid readable messages.
+- [x] Phase 12. Verify target resolution and ambiguous-write guardrails with focused tests, production frontend build, and structural responsive classes. Live browser interaction remains for a configured deployment.

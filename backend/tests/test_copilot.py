@@ -1,7 +1,15 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from app.graphs.copilot import next_step, propose
+from app.graphs.copilot import Decision, next_step, propose, resolve_target
+
+
+def test_target_resolution_requires_confident_owned_match():
+    jobs = [{"id": "owned", "company": "Acme", "title": "Engineer"}]
+    assert resolve_target(Decision(job_match_id="owned", target_confident=True), jobs) == "owned"
+    assert resolve_target(Decision(job_match_id="owned", target_confident=False), jobs) is None
+    assert resolve_target(Decision(job_match_id="other", target_confident=True), jobs) is None
+    assert resolve_target(Decision(job_match_id="", target_confident=True), jobs) is None
 
 
 def test_proposal_requires_selected_owned_job_and_never_applies_it():
