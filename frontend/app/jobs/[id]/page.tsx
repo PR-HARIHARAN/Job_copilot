@@ -347,6 +347,9 @@ function JobWorkspace({ id }: { id: string }) {
           </p>
           <p className="mt-3 text-sm leading-relaxed text-originSubtle">{job.summary}</p>
           <div className="mt-5 flex flex-wrap items-center gap-2">
+            <Link href={`/copilot?job=${id}`} className="rounded-full bg-originDeep px-5 py-2 text-xs font-semibold text-white">
+              Ask workspace copilot
+            </Link>
             {/^https?:\/\//i.test(job.url) && <a
               href={job.url}
               target="_blank"

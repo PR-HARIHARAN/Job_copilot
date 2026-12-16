@@ -16,6 +16,7 @@ from app.db import get_current_user_id, get_supabase
 from app.graphs.daily_pipeline import daily_pipeline_graph, manual_job_graph
 from app.graphs.github_kb_agent import github_kb_graph, list_github_repos
 from app.graphs.job_chat import stream_job_chat
+from app.graphs.copilot import stream_copilot
 from app.graphs.resume_tailor import (
     generate_resume_suggestions,
     load_master_resume_record,
@@ -163,6 +164,15 @@ class ChatRequest(BaseModel):
     job_match_id: str
     message: str
     custom_question: str | None = None
+
+
+class CopilotRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=8000)
+    job_match_id: str | None = None
+
+
+class ProposalDecision(BaseModel):
+    approve: bool
 
 
 _LANGGRAPH_EXECUTOR = ThreadPoolExecutor(max_workers=6)
@@ -1315,6 +1325,53 @@ async def stream_github_project_import(
     loop.run_in_executor(_LANGGRAPH_EXECUTOR, run_sync)
 
     return _sse_response(queue)
+
+
+# --- Workspace copilot ---
+@app.post("/api/copilot/stream")
+async def stream_workspace_copilot(payload: CopilotRequest, user_id: str = Depends(get_current_user_id)):
+    async def events():
+        try:
+            async for event in stream_copilot(user_id, payload.message, payload.job_match_id):
+                yield f"data: {json.dumps(event)}\n\n"
+            yield 'data: {"type":"done"}\n\n'
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Workspace copilot failed: %s", exc)
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+
+@app.post("/api/copilot/proposals/{proposal_id}/resolve")
+def resolve_copilot_proposal(
+    proposal_id: uuid.UUID, payload: ProposalDecision, user_id: str = Depends(get_current_user_id),
+):
+    try:
+        result = get_supabase().rpc("resolve_copilot_proposal", {
+            "proposal_id": str(proposal_id), "owner_id": user_id, "approve": payload.approve,
+        }).execute()
+    except Exception as exc:
+        logger.warning("Could not resolve copilot proposal %s: %s", proposal_id, exc)
+        raise HTTPException(status_code=409, detail="Proposal expired, already resolved, or unavailable.") from exc
+    return {"result": result.data}
+
+
+@app.get("/api/copilot/proposals")
+def list_copilot_proposals(user_id: str = Depends(get_current_user_id)):
+    rows = (get_supabase().table("copilot_proposals").select("id,job_match_id,action,payload,created_at")
+            .eq("user_id", user_id).eq("status", "pending")
+            .gt("expires_at", datetime.now(timezone.utc).isoformat())
+            .order("created_at", desc=True).limit(20).execute().data or [])
+    return {"proposals": rows}
+
+
+@app.get("/api/copilot/messages")
+def list_copilot_messages(user_id: str = Depends(get_current_user_id)):
+    rows = (get_supabase().table("copilot_messages").select("role,content,proposal_id")
+            .eq("user_id", user_id).order("created_at", desc=True).limit(40).execute().data or [])
+    return {"messages": list(reversed(rows))}
 
 
 # --- Streaming LangGraph Job Chat ---

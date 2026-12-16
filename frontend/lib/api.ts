@@ -51,6 +51,47 @@ export interface ChatToolEvent {
   sources?: { id: string; title: string }[];
 }
 
+export interface CopilotProposal {
+  id: string;
+  job_match_id: string;
+  action: "set_status" | "save_answer";
+  detail: string;
+  payload: { status?: string; question?: string; answer?: string };
+}
+
+export interface CopilotEvent {
+  type: "tool" | "token" | "proposal" | "done" | "error";
+  tool?: string;
+  status?: string;
+  detail?: string;
+  token?: string;
+  proposal?: CopilotProposal;
+  error?: string;
+}
+
+export async function streamWorkspaceCopilot(
+  message: string, jobId: string | null, onEvent: (event: CopilotEvent) => void
+): Promise<void> {
+  const headers = await getAuthHeaders();
+  const response = await fetch(`${BACKEND_URL}/api/copilot/stream`, {
+    method: "POST", headers, body: JSON.stringify({message, job_match_id: jobId}),
+  });
+  if (!response.ok) throw new Error(_extractErrorMessage(await response.text(), response.status));
+  let completed = false;
+  await _readSseEvents<CopilotEvent>(response, event => {
+    if (event.type === "error") throw new Error(event.error || "Copilot request failed");
+    if (event.type === "done") completed = true;
+    onEvent(event);
+  });
+  if (!completed) throw new Error("The connection ended before the copilot finished.");
+}
+
+export async function resolveCopilotProposal(id: string, approve: boolean): Promise<void> {
+  await apiFetch(`/api/copilot/proposals/${encodeURIComponent(id)}/resolve`, {
+    method: "POST", body: JSON.stringify({approve}),
+  });
+}
+
 interface ChatStreamPacket {
   sources?: ChatToolEvent["sources"];
   type?: "tool" | "token" | "done" | "error";

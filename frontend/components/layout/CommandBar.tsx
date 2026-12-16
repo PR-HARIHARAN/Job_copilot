@@ -6,6 +6,7 @@ import { Modal, SearchField } from "glisse";
 
 const QUICK_ROUTES = [
   { label: "Overview", href: "/" },
+  { label: "Copilot", href: "/copilot" },
   { label: "Discover Opportunities", href: "/scraped" },
   { label: "Application Tracker", href: "/applications" },
   { label: "Global Knowledge Base", href: "/knowledge" },

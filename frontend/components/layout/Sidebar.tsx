@@ -10,6 +10,7 @@ import {
   Kanban,
   BookOpen,
   FileText,
+  Sparkles,
   Settings,
 } from "lucide-react";
 import { Glass, TabBar, Toolbar } from "glisse";
@@ -17,6 +18,7 @@ import { supabase } from "@/lib/supabase";
 
 const NAV_ITEMS = [
   { href: "/", label: "Overview", mobileLabel: "Home", icon: <LayoutDashboard className="h-4 w-4" /> },
+  { href: "/copilot", label: "Copilot", mobileLabel: "Chat", icon: <Sparkles className="h-4 w-4" /> },
   { href: "/scraped", label: "Discover", mobileLabel: "Discover", icon: <Radar className="h-4 w-4" /> },
   { href: "/applications", label: "Tracker", mobileLabel: "Tracker", icon: <Kanban className="h-4 w-4" /> },
   { href: "/knowledge", label: "Knowledge", mobileLabel: "KB", icon: <BookOpen className="h-4 w-4" /> },
