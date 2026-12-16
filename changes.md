@@ -21,7 +21,18 @@ Persistent graph checkpoints and automatic resume across server restarts require
 
 ## Deployment requirement
 
-Run `supabase/migration_v5_copilot_proposals.sql` before deploying the updated backend. It creates the proposal and conversation tables and the atomic approval function.
+Run `supabase/migration_v5_copilot_proposals.sql` before deploying the updated backend. It creates the proposal and message tables and the atomic approval function.
+
+## Chat interface follow-up
+
+- [x] Phase 5. Replaced the empty Copilot panel with a focused conversation layout, a New chat control, recent chats, a mobile history drawer, and a bottom composer. Kept the Origin palette, serif headings, and existing controls.
+- [x] Phase 6. Added user-scoped conversation records and message history. Backfilled prior messages into an earlier conversation. New replies save node and tool activity so a reopened chat retains the run trace.
+- [x] Phase 7. Streamed explicit start and completion events for each Copilot graph node alongside model routing, workspace, and knowledge tool events. The UI displays each event as it arrives inside the corresponding reply.
+- [x] Phase 8. Verified the production Next.js build, Copilot proposal test, and Git whitespace check.
+
+Run `supabase/migration_v6_copilot_conversations.sql` after v5 before deploying this follow-up. Live Supabase and Groq interaction still requires a configured environment.
+
+The full backend test suite returned 24 passes and one PDF rendering failure because Typst could not resolve `packages.typst.org` to download Font Awesome. The failure is outside the Copilot changes.
 
 ## Remaining gaps
 

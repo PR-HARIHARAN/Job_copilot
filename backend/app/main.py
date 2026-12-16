@@ -169,6 +169,11 @@ class ChatRequest(BaseModel):
 class CopilotRequest(BaseModel):
     message: str = Field(min_length=1, max_length=8000)
     job_match_id: str | None = None
+    conversation_id: uuid.UUID
+
+
+class CopilotConversationRequest(BaseModel):
+    job_match_id: uuid.UUID | None = None
 
 
 class ProposalDecision(BaseModel):
@@ -1328,11 +1333,54 @@ async def stream_github_project_import(
 
 
 # --- Workspace copilot ---
+@app.get("/api/copilot/conversations")
+def list_copilot_conversations(user_id: str = Depends(get_current_user_id)):
+    rows = (get_supabase().table("copilot_conversations")
+            .select("id,title,job_match_id,created_at,updated_at")
+            .eq("user_id", user_id).order("updated_at", desc=True).limit(100).execute().data or [])
+    return {"conversations": rows}
+
+
+@app.post("/api/copilot/conversations")
+def create_copilot_conversation(payload: CopilotConversationRequest, user_id: str = Depends(get_current_user_id)):
+    db = get_supabase()
+    job_id = str(payload.job_match_id) if payload.job_match_id else None
+    if job_id:
+        jobs = (db.table("job_matches").select("id").eq("user_id", user_id)
+                .eq("id", job_id).limit(1).execute().data or [])
+        if not jobs:
+            raise HTTPException(status_code=404, detail="Application not found.")
+    row = (db.table("copilot_conversations").insert({"user_id": user_id, "job_match_id": job_id})
+           .execute().data[0])
+    return {"conversation": row}
+
+
+@app.get("/api/copilot/conversations/{conversation_id}/messages")
+def list_conversation_messages(conversation_id: uuid.UUID, user_id: str = Depends(get_current_user_id)):
+    db = get_supabase()
+    own = (db.table("copilot_conversations").select("id").eq("user_id", user_id)
+           .eq("id", str(conversation_id)).limit(1).execute().data or [])
+    if not own:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    rows = (db.table("copilot_messages").select("role,content,proposal_id,activity")
+            .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
+            .order("created_at", desc=False).limit(100).execute().data or [])
+    proposals = (db.table("copilot_proposals").select("id,job_match_id,action,payload,status,expires_at")
+                 .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
+                 .limit(100).execute().data or [])
+    by_id = {row["id"]: row for row in proposals}
+    for row in rows:
+        if row.get("proposal_id") in by_id:
+            row["proposal"] = by_id[row["proposal_id"]]
+    return {"messages": rows}
+
+
 @app.post("/api/copilot/stream")
 async def stream_workspace_copilot(payload: CopilotRequest, user_id: str = Depends(get_current_user_id)):
     async def events():
         try:
-            async for event in stream_copilot(user_id, payload.message, payload.job_match_id):
+            async for event in stream_copilot(user_id, payload.message, payload.job_match_id,
+                                              str(payload.conversation_id)):
                 yield f"data: {json.dumps(event)}\n\n"
             yield 'data: {"type":"done"}\n\n'
         except asyncio.CancelledError:
@@ -1365,13 +1413,6 @@ def list_copilot_proposals(user_id: str = Depends(get_current_user_id)):
             .gt("expires_at", datetime.now(timezone.utc).isoformat())
             .order("created_at", desc=True).limit(20).execute().data or [])
     return {"proposals": rows}
-
-
-@app.get("/api/copilot/messages")
-def list_copilot_messages(user_id: str = Depends(get_current_user_id)):
-    rows = (get_supabase().table("copilot_messages").select("role,content,proposal_id")
-            .eq("user_id", user_id).order("created_at", desc=True).limit(40).execute().data or [])
-    return {"messages": list(reversed(rows))}
 
 
 # --- Streaming LangGraph Job Chat ---

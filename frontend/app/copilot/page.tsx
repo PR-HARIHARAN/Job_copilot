@@ -1,68 +1,134 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Button } from "glisse";
-import { Sparkles, Send, CheckCircle2 } from "lucide-react";
-import { apiFetch, resolveCopilotProposal, streamWorkspaceCopilot, type CopilotProposal } from "@/lib/api";
+import { CheckCircle2, ChevronDown, Menu, MessageSquare, Plus, Send, Sparkles, X } from "lucide-react";
+import { apiFetch, resolveCopilotProposal, streamWorkspaceCopilot, type CopilotEvent, type CopilotProposal } from "@/lib/api";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
 import type { JobMatch } from "@/lib/supabase";
 
-type Turn = { role: "user" | "assistant"; text: string; proposal?: CopilotProposal; outcome?: string };
+type Conversation = { id: string; title: string; job_match_id: string | null; updated_at: string };
+type Activity = Pick<CopilotEvent, "type" | "node" | "tool" | "status" | "detail" | "sources">;
+type Turn = { role: "user" | "assistant"; text: string; activity?: Activity[]; proposal?: CopilotProposal; outcome?: string };
+type StoredMessage = { role: "user" | "assistant"; content: string; activity?: Activity[];
+  proposal?: CopilotProposal & { status?: string; expires_at?: string } };
+
+function ActivityLog({ activity, live }: { activity: Activity[]; live: boolean }) {
+  const [open, setOpen] = useState(true);
+  if (!activity.length) return null;
+  return <div className="mb-4 overflow-hidden rounded-2xl border border-originMist bg-white/80 text-sm">
+    <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex w-full items-center gap-2 px-3 py-2.5 text-left font-medium text-originDeep">
+      <Sparkles className="h-4 w-4" /><span className="flex-1">{live ? "Working through your request" : "How this answer was made"}</span>
+      <ChevronDown className={`h-4 w-4 transition-transform ${open ? "rotate-180" : ""}`} />
+    </button>
+    {open && <ol className="space-y-1 border-t border-originMist px-3 py-2">
+      {activity.map((step, index) => <li key={index} className="flex items-start gap-2 py-1 text-originSubtle">
+        <span aria-hidden="true" className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${step.status === "error" ? "bg-originDanger" : step.status === "running" ? `bg-originCerulean ${live && !activity.slice(index + 1).some(next => next.type === step.type && next.node === step.node && next.tool === step.tool) ? "animate-pulse" : ""}` : "bg-originSuccess"}`} />
+        <span><span className="font-medium capitalize text-originInk">{step.type === "node" ? `${step.node} node` : `${step.tool} tool`}</span>{step.detail ? ` · ${step.detail}` : ""}
+          {step.sources?.length ? <span className="block text-xs">Sources: {step.sources.map(source => source.title).join(", ")}</span> : null}</span>
+      </li>)}
+    </ol>}
+  </div>;
+}
 
 export default function CopilotPage() {
   const params = useSearchParams();
+  const initialJob = params.get("job");
   const [jobs, setJobs] = useState<JobMatch[]>([]);
-  const [jobId, setJobId] = useState<string | null>(params.get("job"));
+  const [jobId, setJobId] = useState<string | null>(initialJob);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [conversationId, setConversationId] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [progress, setProgress] = useState("");
   const [resolving, setResolving] = useState<string | null>(null);
-  const [pending, setPending] = useState<CopilotProposal[]>([]);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const activeRef = useRef<string | null>(null);
+
+  async function refreshConversations() {
+    const result = await apiFetch<{ conversations: Conversation[] }>("/api/copilot/conversations");
+    setConversations(result.conversations || []);
+    return result.conversations || [];
+  }
 
   useEffect(() => {
-    apiFetch<{ jobs: JobMatch[] }>("/api/jobs").then(res => setJobs(res.jobs || []))
+    apiFetch<{ jobs: JobMatch[] }>("/api/jobs").then(result => setJobs(result.jobs || []))
       .catch(err => setError((err as Error).message));
+    apiFetch<{ conversations: Conversation[] }>("/api/copilot/conversations").then(result => {
+      const items = result.conversations || [];
+      setConversations(items);
+      if (!initialJob && items.length) void openConversation(items[0]);
+    }).catch(err => setError((err as Error).message));
+    // Initial history loads once when entering the page.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    Promise.all([
-      apiFetch<{ proposals: CopilotProposal[] }>("/api/copilot/proposals"),
-      apiFetch<{ messages: {role: "user" | "assistant"; content: string}[] }>("/api/copilot/messages"),
-    ]).then(([proposalData, messageData]) => {
-      setPending(proposalData.proposals || []);
-      setTurns((messageData.messages || []).map(item => ({role: item.role, text: item.content})));
-    })
-      .catch(err => setError((err as Error).message));
-  }, []);
+  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [turns]);
+
+  async function openConversation(conversation: Conversation) {
+    if (busy) return;
+    activeRef.current = conversation.id;
+    setConversationId(conversation.id);
+    setJobId(conversation.job_match_id);
+    setTurns([]);
+    setDrawerOpen(false);
+    setError("");
+    try {
+      const result = await apiFetch<{ messages: StoredMessage[] }>(`/api/copilot/conversations/${conversation.id}/messages`);
+      if (activeRef.current !== conversation.id) return;
+      setTurns((result.messages || []).map(row => ({role: row.role, text: row.content, activity: row.activity || [],
+        proposal: row.proposal, outcome: row.proposal?.status && row.proposal.status !== "pending" ? row.proposal.status
+          : row.proposal?.expires_at && Date.parse(row.proposal.expires_at) <= Date.now() ? "Expired" : undefined})));
+    } catch (err) { setError((err as Error).message); }
+  }
+
+  function newChat() {
+    if (busy) return;
+    activeRef.current = null;
+    setConversationId(null);
+    setJobId(null);
+    setTurns([]);
+    setInput("");
+    setError("");
+    setDrawerOpen(false);
+  }
 
   async function send(message: string) {
     if (busy || !message.trim()) return;
     setBusy(true);
     setError("");
     setInput("");
-    const next = turns.length + 1;
-    setTurns(previous => [...previous, {role: "user", text: message}, {role: "assistant", text: ""}]);
+    let currentId = conversationId;
     try {
-      await streamWorkspaceCopilot(message, jobId, event => {
-        if (event.type === "tool") setProgress(event.detail || "Working…");
-        if (event.type === "token") setTurns(previous => previous.map((turn, index) =>
-          index === next ? {...turn, text: turn.text + (event.token || "")} : turn));
-        if (event.type === "proposal") setTurns(previous => previous.map((turn, index) =>
-          index === next ? {...turn, proposal: event.proposal,
-            text: "Review this change before applying it."} : turn));
+      if (!currentId) {
+        const created = await apiFetch<{ conversation: Conversation }>("/api/copilot/conversations", {
+          method: "POST", body: JSON.stringify({job_match_id: jobId}),
+        });
+        currentId = created.conversation.id;
+        activeRef.current = currentId;
+        setConversationId(currentId);
+        setConversations(previous => [created.conversation, ...previous]);
+      }
+      const index = turns.length + 1;
+      setTurns(previous => [...previous, {role: "user", text: message}, {role: "assistant", text: "", activity: []}]);
+      await streamWorkspaceCopilot(message, jobId, currentId, event => {
+        if (["token", "node", "tool", "proposal"].includes(event.type)) setTurns(previous => previous.map((turn, i) => i !== index ? turn : {
+          ...turn,
+          text: event.type === "token" ? turn.text + (event.token || "") : turn.text,
+          activity: event.type === "node" || event.type === "tool" ? [...(turn.activity || []), event] : turn.activity,
+          proposal: event.type === "proposal" ? event.proposal : turn.proposal,
+        }));
       });
+      await refreshConversations();
     } catch (err) {
       setError((err as Error).message);
-      setTurns(previous => previous.map((turn, index) => index === next && !turn.text
+      setTurns(previous => previous.map((turn, i) => i === previous.length - 1 && turn.role === "assistant" && !turn.text
         ? {...turn, text: "The request could not be completed."} : turn));
-    } finally {
-      setBusy(false);
-      setProgress("");
-    }
+    } finally { setBusy(false); }
   }
 
   async function resolve(proposal: CopilotProposal, approve: boolean) {
@@ -70,73 +136,75 @@ export default function CopilotPage() {
     setError("");
     try {
       await resolveCopilotProposal(proposal.id, approve);
-      setPending(previous => previous.filter(item => item.id !== proposal.id));
       setTurns(previous => previous.map(turn => turn.proposal?.id === proposal.id
         ? {...turn, outcome: approve ? "Applied to this workspace" : "Declined"} : turn));
       if (approve) {
         const refreshed = await apiFetch<{ jobs: JobMatch[] }>("/api/jobs");
         setJobs(refreshed.jobs || []);
       }
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setResolving(null);
-    }
+    } catch (err) { setError((err as Error).message); }
+    finally { setResolving(null); }
   }
 
-  return <div className="mx-auto max-w-5xl space-y-5 pb-8">
-    <header className="origin-card flex flex-wrap items-center gap-4 p-5 sm:p-7">
-      <Sparkles className="h-6 w-6 text-originDeep" />
-      <div className="flex-1"><h1 className="font-serif text-3xl text-originInk">Your application copilot</h1>
-        <p className="text-sm text-originSubtle">Explore your matches and prepare applications in one conversation.</p></div>
-      <label className="text-sm font-medium text-originInk">Application
-        <select className="ml-2 max-w-[270px] rounded-xl border border-originMist bg-white p-2" value={jobId || ""}
-          onChange={event => setJobId(event.target.value || null)}>
-          <option value="">All applications</option>
-          {jobs.map(job => <option key={job.id} value={job.id}>{job.company} · {job.title}</option>)}
+  return <div className="origin-card mx-auto flex h-[calc(100dvh-11rem)] min-h-[540px] max-w-[1200px] overflow-hidden p-0 lg:h-[calc(100dvh-9rem)]">
+    {drawerOpen && <button type="button" aria-label="Close chat history" className="fixed inset-0 z-30 bg-originInk/25 lg:hidden" onClick={() => setDrawerOpen(false)} />}
+    <aside aria-label="Chat history" className={`${drawerOpen ? "fixed inset-y-0 left-0 z-40 flex w-[280px]" : "hidden"} shrink-0 flex-col border-r border-originMist bg-originCanvas/95 p-4 lg:flex lg:w-[245px]`}>
+      <div className="mb-5 flex items-center justify-between gap-2"><span className="font-serif text-2xl text-originInk">Copilot</span>
+        <button type="button" className="rounded-lg p-2 text-originSubtle hover:bg-white lg:hidden" aria-label="Close sidebar" onClick={() => setDrawerOpen(false)}><X className="h-5 w-5" /></button></div>
+      <Button onClick={newChat} disabled={busy} icon={<Plus className="h-4 w-4" />} className="w-full">New chat</Button>
+      <p className="mb-2 mt-7 px-2 text-xs font-semibold uppercase tracking-wider text-originSubtle">Recent chats</p>
+      <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto" aria-label="Recent chats">
+        {conversations.length === 0 && <p className="px-2 text-sm text-originSubtle">Your chats will appear here.</p>}
+        {conversations.map(conversation => <button key={conversation.id} type="button" disabled={busy} onClick={() => void openConversation(conversation)}
+          aria-current={conversationId === conversation.id ? "page" : undefined}
+          className={`flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${conversationId === conversation.id ? "bg-white font-semibold text-originDeep shadow-sm" : "text-originInk hover:bg-white/70"}`}>
+          <MessageSquare className="h-4 w-4 shrink-0 text-originSubtle" /><span className="truncate">{conversation.title}</span></button>)}
+      </nav>
+      <div className="border-t border-originMist pt-3 text-xs text-originSubtle">Your application workspace</div>
+    </aside>
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <header className="flex min-h-16 items-center gap-3 border-b border-originMist px-4 sm:px-6">
+        <button type="button" aria-label="Open chat history" className="rounded-lg p-2 text-originDeep lg:hidden" onClick={() => setDrawerOpen(true)}><Menu className="h-5 w-5" /></button>
+        <div className="min-w-0 flex-1"><h1 className="truncate font-serif text-xl text-originInk sm:text-2xl">{conversations.find(item => item.id === conversationId)?.title || "New chat"}</h1>
+          <p className="text-xs text-originSubtle">Application copilot</p></div>
+        <select aria-label="Application context" className="max-w-[135px] rounded-xl border border-originMist bg-white px-2 py-2 text-xs text-originInk sm:max-w-[225px] sm:text-sm"
+          value={jobId || ""} onChange={event => setJobId(event.target.value || null)} disabled={busy}>
+          <option value="">All applications</option>{jobs.map(job => <option key={job.id} value={job.id}>{job.company} · {job.title}</option>)}
         </select>
-      </label>
-    </header>
-    <main className="origin-card min-h-[58vh] space-y-5 p-5 sm:p-7" aria-live="polite">
-      {pending.length > 0 && <section className="space-y-3 rounded-xl border border-originMist bg-white p-4">
-        <h2 className="font-semibold">Awaiting your review</h2>
-        {pending.map(proposal => <div key={proposal.id} className="space-y-2 border-t border-originMist pt-3 text-sm">
-          <p>{proposal.detail || (proposal.action === "set_status" ? `Set application status to ${proposal.payload.status}` : `Save answer to application`)}</p>
-          {proposal.action === "save_answer" && <p className="whitespace-pre-wrap">{proposal.payload.question}<br />{proposal.payload.answer}</p>}
-          <div className="flex gap-2"><Button size="sm" loading={resolving === proposal.id} onClick={() => resolve(proposal, true)}>Approve</Button>
-            <Button size="sm" disabled={Boolean(resolving)} onClick={() => resolve(proposal, false)}>Decline</Button></div>
+      </header>
+      <main className="min-h-[45vh] flex-1 overflow-y-auto px-4 py-6 sm:px-8" aria-live="polite"><div className="mx-auto max-w-[780px] space-y-6">
+        {turns.length === 0 && <div className="mx-auto flex min-h-[42vh] max-w-xl flex-col items-center justify-center text-center">
+          <span className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-originSky/60 text-originDeep"><Sparkles className="h-6 w-6" /></span>
+          <h2 className="font-serif text-3xl text-originInk">What can I help you with?</h2>
+          <p className="mt-2 text-sm text-originSubtle">Explore matches, strengthen answers, or update an application together.</p>
+          <div className="mt-6 flex flex-wrap justify-center gap-2">
+            <Button size="sm" onClick={() => void send("Which of my recent matches should I prioritize, and why?")}>Prioritize matches</Button>
+            <Button size="sm" onClick={() => void send("What evidence in my resume is strongest for my recent roles?")}>Review my resume</Button>
+            <Link href="/scraped" className="rounded-xl border border-originMist px-3 py-2 text-sm text-originDeep">Find a role</Link>
+          </div></div>}
+        {turns.map((turn, index) => <div key={index} className={turn.role === "user" ? "ml-auto max-w-[85%] rounded-2xl bg-originDeep px-4 py-3 text-white" : "max-w-full text-originInk"}>
+          {turn.role === "assistant" && <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-originDeep"><Sparkles className="h-4 w-4" />Copilot</div>}
+          {turn.role === "assistant" && <ActivityLog activity={turn.activity || []} live={busy && index === turns.length - 1} />}
+          {turn.text ? <MarkdownRenderer content={turn.text} inverted={turn.role === "user"} /> : busy && index === turns.length - 1 ? <p className="animate-pulse text-sm text-originSubtle">Working…</p> : null}
+          {turn.proposal && <div className="mt-4 space-y-3 rounded-2xl border border-originMist bg-white p-4 text-sm">
+            <p className="font-semibold">{turn.proposal.detail || (turn.proposal.action === "set_status" ? `Set application status to ${turn.proposal.payload.status}` : "Save answer to application")}</p>
+            {turn.proposal.action === "save_answer" && <><p>{turn.proposal.payload.question}</p><p className="whitespace-pre-wrap rounded-xl bg-originCanvas p-3">{turn.proposal.payload.answer}</p></>}
+            {turn.outcome ? <p className="flex items-center gap-2 text-originSuccess"><CheckCircle2 className="h-4 w-4" />{turn.outcome}</p> : <div className="flex gap-2">
+              <Button variant="filled" loading={resolving === turn.proposal.id} onClick={() => resolve(turn.proposal!, true)}>Approve</Button>
+              <Button disabled={Boolean(resolving)} onClick={() => resolve(turn.proposal!, false)}>Decline</Button></div>}
+            <Link className="text-originDeep underline" href={`/jobs/${turn.proposal.job_match_id}`}>Open application</Link></div>}
         </div>)}
-      </section>}
-      {turns.length === 0 && <div className="space-y-4">
-        <p className="font-serif text-xl">What would you like to work on?</p>
-        <div className="flex flex-wrap gap-2">
-          <Button onClick={() => send("Which of my recent matches should I prioritize, and why?")}>Prioritize matches</Button>
-          <Button onClick={() => send("What evidence in my resume is strongest for my recent roles?")}>Review my resume</Button>
-          <Link href="/scraped" className="rounded-xl border border-originMist px-4 py-2 text-sm text-originDeep">Find or add a role</Link>
-          <Link href="/resume" className="rounded-xl border border-originMist px-4 py-2 text-sm text-originDeep">Open Resume Studio</Link>
-          <Link href="/knowledge" className="rounded-xl border border-originMist px-4 py-2 text-sm text-originDeep">Manage knowledge</Link>
-        </div>
-      </div>}
-      {turns.map((turn, index) => <div key={index} className={turn.role === "user" ? "ml-auto max-w-[85%] rounded-2xl bg-originDeep p-4 text-white" : "max-w-[90%] rounded-2xl border border-originMist bg-originCanvas p-4 text-originInk"}>
-        <MarkdownRenderer content={turn.text || (busy ? "Working…" : "")} inverted={turn.role === "user"} />
-        {turn.proposal && <div className="mt-4 space-y-3 border-t border-originMist pt-4 text-sm">
-          <p className="font-semibold">{turn.proposal.detail}</p>
-          {turn.proposal.action === "save_answer" && <><p>{turn.proposal.payload.question}</p>
-            <p className="whitespace-pre-wrap rounded-xl bg-white p-3">{turn.proposal.payload.answer}</p></>}
-          {turn.outcome ? <p className="flex items-center gap-2 text-originSuccess"><CheckCircle2 className="h-4 w-4" />{turn.outcome}</p> : <div className="flex gap-2">
-            <Button variant="filled" loading={resolving === turn.proposal.id} onClick={() => resolve(turn.proposal!, true)}>Approve</Button>
-            <Button disabled={Boolean(resolving)} onClick={() => resolve(turn.proposal!, false)}>Decline</Button>
-          </div>}
-          <Link className="text-originDeep underline" href={`/jobs/${turn.proposal.job_match_id}`}>Open application</Link>
-        </div>}
-      </div>)}
-      {progress && <p className="text-sm text-originDeep" role="status">{progress}</p>}
-      {error && <p className="text-sm text-originDanger" role="alert">{error}</p>}
-    </main>
-    <form className="origin-card flex gap-3 p-3" onSubmit={event => {event.preventDefault(); send(input);}}>
-      <input aria-label="Ask your copilot" className="min-w-0 flex-1 rounded-xl bg-originCanvas px-4 py-3 text-sm" value={input}
-        onChange={event => setInput(event.target.value)} maxLength={8000} placeholder="Ask about a role, answer, resume, or application status…" />
-      <Button variant="filled" loading={busy} disabled={!input.trim()} icon={<Send />} aria-label="Send request" type="submit" />
-    </form>
+        {error && <p className="rounded-xl bg-white p-3 text-sm text-originDanger" role="alert">{error}</p>}
+        <div ref={bottomRef} />
+      </div></main>
+      <div className="border-t border-originMist bg-white/90 px-4 py-3 sm:px-8">
+        <form className="mx-auto flex max-w-[780px] items-end gap-2 rounded-2xl border border-originMist bg-originCanvas p-2 shadow-sm" onSubmit={event => { event.preventDefault(); void send(input); }}>
+          <textarea aria-label="Ask your copilot" rows={2} className="max-h-36 min-h-12 min-w-0 flex-1 resize-none bg-transparent px-3 py-2 text-sm outline-none" value={input}
+            onChange={event => setInput(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(input); } }}
+            maxLength={8000} placeholder="Ask about a role, answer, resume, or application status…" />
+          <Button variant="filled" loading={busy} disabled={!input.trim()} icon={<Send className="h-4 w-4" />} aria-label="Send request" type="submit" />
+        </form><p className="mx-auto mt-2 max-w-[780px] text-center text-xs text-originSubtle">Review proposed workspace changes before they are applied.</p>
+      </div>
+    </section>
   </div>;
 }

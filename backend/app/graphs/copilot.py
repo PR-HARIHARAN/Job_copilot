@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import AsyncIterator, Literal, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -26,6 +27,7 @@ class Decision(BaseModel):
 
 class CopilotState(TypedDict, total=False):
     user_id: str
+    conversation_id: str
     message: str
     job_match_id: str | None
     decision: dict
@@ -34,6 +36,7 @@ class CopilotState(TypedDict, total=False):
 
 
 def route_request(state: CopilotState, writer: StreamWriter) -> dict:
+    writer({"type": "node", "node": "route", "status": "running", "detail": "Understanding request"})
     keys = get_effective_keys(state["user_id"])
     if not keys.groq_api_key:
         raise ValueError("Add a Groq key in Settings before using the copilot.")
@@ -49,10 +52,12 @@ def route_request(state: CopilotState, writer: StreamWriter) -> dict:
         HumanMessage(content=f"Selected job ID: {state.get('job_match_id') or 'none'}\nRequest: {state['message']}"),
     ])
     writer({"type": "tool", "tool": "route", "status": "done", "detail": "Request understood"})
+    writer({"type": "node", "node": "route", "status": "done", "detail": "Request understood"})
     return {"decision": decision.model_dump()}
 
 
 def load_context(state: CopilotState, writer: StreamWriter) -> dict:
+    writer({"type": "node", "node": "context", "status": "running", "detail": "Gathering workspace context"})
     db = get_supabase()
     uid = state["user_id"]
     writer({"type": "tool", "tool": "workspace", "status": "running", "detail": "Reading your workspace"})
@@ -73,6 +78,7 @@ def load_context(state: CopilotState, writer: StreamWriter) -> dict:
     kb_evidence = []
     keys = get_effective_keys(uid)
     if keys.voyage_api_key and is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
+        writer({"type": "tool", "tool": "knowledge", "status": "running", "detail": "Searching knowledge base"})
         try:
             vector = embed_query(state["message"], api_key=keys.voyage_api_key)
             matches = query_kb_vectors(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token,
@@ -103,9 +109,11 @@ def load_context(state: CopilotState, writer: StreamWriter) -> dict:
         f"Recent jobs: {jobs}\nSelected job: {selected or 'none'}\n{selected_detail}"
     )
     prior = (db.table("copilot_messages").select("role,content").eq("user_id", uid)
+             .eq("conversation_id", state["conversation_id"])
              .order("created_at", desc=True).limit(6).execute().data or [])
     context += "\nRecent conversation: " + str(list(reversed(prior)))[:1800]
     writer({"type": "tool", "tool": "workspace", "status": "done", "detail": f"Read {len(jobs)} recent jobs"})
+    writer({"type": "node", "node": "context", "status": "done", "detail": "Context ready"})
     return {"context": context[:9000]}
 
 
@@ -114,12 +122,14 @@ def next_step(state: CopilotState) -> str:
 
 
 def propose(state: CopilotState, writer: StreamWriter) -> dict:
+    writer({"type": "node", "node": "propose", "status": "running", "detail": "Preparing a change for review"})
     choice = Decision.model_validate(state["decision"])
     uid = state["user_id"]
     job_id = state.get("job_match_id")
     if not job_id:
         result = "Select an application first so I know which one to update."
         writer({"type": "token", "token": result})
+        writer({"type": "node", "node": "propose", "status": "done", "detail": "Needs an application"})
         return {"result": result}
     db = get_supabase()
     rows = (db.table("job_matches").select("id,company,title,status").eq("user_id", uid)
@@ -127,12 +137,14 @@ def propose(state: CopilotState, writer: StreamWriter) -> dict:
     if not rows:
         result = "I could not find that application in your workspace."
         writer({"type": "token", "token": result})
+        writer({"type": "node", "node": "propose", "status": "done", "detail": "Application unavailable"})
         return {"result": result}
     job = rows[0]
     if choice.intent == "set_status":
         if not choice.status:
             result = "Which stage should I set for this application?"
             writer({"type": "token", "token": result})
+            writer({"type": "node", "node": "propose", "status": "done", "detail": "Needs a stage"})
             return {"result": result}
         payload = {"status": choice.status}
         detail = f"Change {job['company']} — {job['title']} from {job['status']} to {choice.status}"
@@ -140,17 +152,21 @@ def propose(state: CopilotState, writer: StreamWriter) -> dict:
         if not choice.question.strip() or not choice.answer.strip():
             result = "Send the question and exact answer you want to save. I will show them for review."
             writer({"type": "token", "token": result})
+            writer({"type": "node", "node": "propose", "status": "done", "detail": "Needs an exact answer"})
             return {"result": result}
         payload = {"question": choice.question.strip()[:8000], "answer": choice.answer.strip()[:12000]}
         detail = f"Save an answer for {job['company']} — {job['title']}"
-    record = {"user_id": uid, "job_match_id": job_id, "action": choice.intent, "payload": payload}
+    record = {"user_id": uid, "job_match_id": job_id, "conversation_id": state["conversation_id"],
+              "action": choice.intent, "payload": payload}
     saved = db.table("copilot_proposals").insert(record).execute().data[0]
     writer({"type": "proposal", "proposal": {"id": saved["id"], "job_match_id": job_id,
             "action": choice.intent, "payload": payload, "detail": detail}})
+    writer({"type": "node", "node": "propose", "status": "done", "detail": "Change ready for review"})
     return {"result": "Review the proposed change below. I will apply it only after you approve."}
 
 
 async def respond(state: CopilotState, writer: StreamWriter) -> dict:
+    writer({"type": "node", "node": "respond", "status": "running", "detail": "Writing response"})
     keys = await asyncio.to_thread(get_effective_keys, state["user_id"])
     model = ChatGroq(api_key=keys.groq_api_key, model=keys.groq_model or "openai/gpt-oss-120b",
                      temperature=0.2, streaming=True)
@@ -169,6 +185,7 @@ async def respond(state: CopilotState, writer: StreamWriter) -> dict:
         if isinstance(token.content, str) and token.content:
             parts.append(token.content)
             writer({"type": "token", "token": token.content})
+    writer({"type": "node", "node": "respond", "status": "done", "detail": "Response complete"})
     return {"result": "".join(parts)}
 
 
@@ -189,22 +206,53 @@ def build_copilot_graph():
 copilot_graph = build_copilot_graph()
 
 
-async def stream_copilot(user_id: str, message: str, job_match_id: str | None) -> AsyncIterator[dict]:
+async def stream_copilot(user_id: str, message: str, job_match_id: str | None,
+                         conversation_id: str) -> AsyncIterator[dict]:
     if not message.strip() or len(message) > 8000:
         raise ValueError("Enter a request of up to 8,000 characters.")
-    state = CopilotState(user_id=user_id, message=message.strip(), job_match_id=job_match_id)
+    db = get_supabase()
+    owned = (db.table("copilot_conversations").select("id,title,job_match_id")
+             .eq("user_id", user_id).eq("id", conversation_id).limit(1).execute().data or [])
+    if not owned:
+        raise ValueError("Conversation not found.")
+    if job_match_id:
+        jobs = (db.table("job_matches").select("id").eq("user_id", user_id)
+                .eq("id", job_match_id).limit(1).execute().data or [])
+        if not jobs:
+            raise ValueError("Application not found.")
+    state = CopilotState(user_id=user_id, message=message.strip(), job_match_id=job_match_id,
+                         conversation_id=conversation_id)
     result = ""
     proposal_id = None
-    async for mode, event in copilot_graph.astream(state, stream_mode=["custom", "values"]):
-        if mode == "custom":
-            if event.get("type") == "proposal":
-                proposal_id = event["proposal"]["id"]
-            yield event
-        else:
-            result = event.get("result") or result
+    activity = []
+    active_node = None
+    try:
+        async for mode, event in copilot_graph.astream(state, stream_mode=["custom", "values"]):
+            if mode == "custom":
+                if event.get("type") == "proposal":
+                    proposal_id = event["proposal"]["id"]
+                if event.get("type") in {"node", "tool"}:
+                    activity.append(event)
+                if event.get("type") == "node":
+                    active_node = event.get("node") if event.get("status") == "running" else None
+                yield event
+            else:
+                result = event.get("result") or result
+    except Exception:
+        if active_node:
+            yield {"type": "node", "node": active_node, "status": "error", "detail": "Step failed"}
+        raise
     rows = [
-        {"user_id": user_id, "job_match_id": job_match_id, "role": "user", "content": message.strip()},
-        {"user_id": user_id, "job_match_id": job_match_id, "role": "assistant",
-         "content": result or "Review the proposed change.", "proposal_id": proposal_id},
+        {"user_id": user_id, "job_match_id": job_match_id, "conversation_id": conversation_id,
+         "role": "user", "content": message.strip()},
+        {"user_id": user_id, "job_match_id": job_match_id, "conversation_id": conversation_id,
+         "role": "assistant", "content": result or "Review the proposed change.",
+         "proposal_id": proposal_id, "activity": activity},
     ]
-    await asyncio.to_thread(lambda: get_supabase().table("copilot_messages").insert(rows).execute())
+    await asyncio.to_thread(lambda: db.table("copilot_messages").insert(rows).execute())
+    update = {"updated_at": datetime.now(timezone.utc).isoformat(),
+              "job_match_id": job_match_id}
+    if owned[0]["title"] == "New chat":
+        update["title"] = message.strip().splitlines()[0][:72]
+    await asyncio.to_thread(lambda: db.table("copilot_conversations").update(update)
+                            .eq("id", conversation_id).eq("user_id", user_id).execute())
