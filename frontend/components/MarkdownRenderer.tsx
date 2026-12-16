@@ -10,6 +10,11 @@ export function MarkdownRenderer({
   content: string;
   inverted?: boolean;
 }) {
+  const normalizedContent = content
+    .split("\n")
+    .map((line) => (line.trimStart().startsWith("|") ? line.replace(/<br\s*\/?>/gi, " · ") : line))
+    .join("\n");
+
   return (
     <div
       className={`text-sm leading-relaxed break-words ${
@@ -105,7 +110,7 @@ export function MarkdownRenderer({
           ),
         }}
       >
-        {content}
+        {normalizedContent}
       </ReactMarkdown>
     </div>
   );

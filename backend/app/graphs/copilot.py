@@ -288,7 +288,7 @@ async def stream_copilot(user_id: str, message: str, job_match_id: str | None,
         raise
     rows = [
         {"user_id": user_id, "job_match_id": final_job_id, "conversation_id": conversation_id,
-         "role": "user", "content": message.strip()},
+         "role": "user", "content": message.strip(), "proposal_id": None, "activity": []},
         {"user_id": user_id, "job_match_id": final_job_id, "conversation_id": conversation_id,
          "role": "assistant", "content": result or "Review the proposed change.",
          "proposal_id": proposal_id, "activity": activity},

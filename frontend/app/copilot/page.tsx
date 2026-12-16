@@ -358,14 +358,14 @@ function CopilotWorkspace() {
 
   useEffect(() => {
     if (!scrollRef.current) return;
-    if (turns.length === 0) {
+    if (turns.length === 0 && !error) {
       scrollRef.current.scrollTop = 0;
       return;
     }
     if (stickToBottom.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [turns]);
+  }, [turns, error]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -434,6 +434,12 @@ function CopilotWorkspace() {
     const assistantTurnId = crypto.randomUUID();
     const userTurnId = crypto.randomUUID();
 
+    setTurns((previous) => [
+      ...previous,
+      { id: userTurnId, role: "user", text: trimmed },
+      { id: assistantTurnId, role: "assistant", text: "", activity: [] },
+    ]);
+
     try {
       if (!currentId) {
         const created = await apiFetch<{ conversation: Conversation }>(
@@ -448,12 +454,6 @@ function CopilotWorkspace() {
         setConversationId(currentId);
         setConversations((previous) => [created.conversation, ...previous]);
       }
-
-      setTurns((previous) => [
-        ...previous,
-        { id: userTurnId, role: "user", text: trimmed },
-        { id: assistantTurnId, role: "assistant", text: "", activity: [] },
-      ]);
 
       await streamWorkspaceCopilot(trimmed, jobId, currentId, (event) => {
         if (event.type === "focus" && event.job_match_id) {
@@ -592,6 +592,8 @@ function CopilotWorkspace() {
         <div className="relative mt-3">
           <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-originSlate" />
           <input
+            id="copilot-thread-filter"
+            name="threadFilter"
             type="search"
             aria-label="Filter conversations"
             value={threadFilter}
@@ -1031,20 +1033,30 @@ function CopilotWorkspace() {
               );
             })}
 
-            {error && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-2xl border border-red-200 bg-red-50/90 px-4 py-3 text-xs font-medium text-originDanger"
-              >
-                <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{error}</span>
-              </div>
-            )}
           </div>
         </div>
 
         {/* Floating Two-Zone Executive Composer */}
         <div className="shrink-0 bg-gradient-to-t from-white via-white/95 to-transparent px-4 pb-4 pt-2 sm:px-8 sm:pb-5">
+          {error && (
+            <div
+              role="alert"
+              className="mx-auto mb-2.5 flex max-w-[740px] items-start justify-between gap-2 rounded-2xl border border-red-200 bg-red-50/95 px-4 py-2.5 text-xs font-medium text-originDanger"
+            >
+              <span className="flex items-start gap-2">
+                <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{error}</span>
+              </span>
+              <button
+                type="button"
+                aria-label="Dismiss error"
+                onClick={() => setError("")}
+                className="rounded-lg p-0.5 text-originDanger/70 hover:bg-red-100 hover:text-originDanger"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           <form
             className="mx-auto max-w-[740px] rounded-[20px] border border-originMist bg-white shadow-[0_10px_34px_-14px_rgba(4,89,145,0.22)] transition-shadow focus-within:border-originDeep/50 focus-within:ring-2 focus-within:ring-originDeep/10"
             onSubmit={(event) => {
@@ -1053,6 +1065,8 @@ function CopilotWorkspace() {
             }}
           >
             <textarea
+              id="copilot-composer-input"
+              name="message"
               ref={textareaRef}
               aria-label="Ask your copilot"
               rows={1}
