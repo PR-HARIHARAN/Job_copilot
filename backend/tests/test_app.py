@@ -596,3 +596,95 @@ def test_resend_sending_access_key_verification():
             },
         )
     assert bad_result["ok"] is False
+
+
+def test_upstash_422_raises_actionable_message_and_rejects_hybrid_index():
+    import httpx
+    import pytest
+
+    req = httpx.Request("POST", "https://vec.upstash.io/upsert/u1")
+    err_resp = httpx.Response(
+        422,
+        request=req,
+        json={"error": "Invalid vector dimension: 512, expected: 1536", "status": 422},
+    )
+    with patch("app.services.vector_store.httpx.post", return_value=err_resp):
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            upsert_kb_vector(
+                "https://vec.upstash.io",
+                "tok",
+                "u1",
+                "id-1",
+                [0.1] * 512,
+                {"title": "Story", "category": "story", "content": "Details"},
+            )
+    assert "Invalid vector dimension: 512, expected: 1536" in str(exc_info.value)
+    assert "512 dimensions" in str(exc_info.value)
+
+    from app.services.user_keys import test_provider_key
+
+    hybrid_resp = MagicMock(status_code=200)
+    hybrid_resp.json.return_value = {
+        "result": {
+            "dimension": 512,
+            "indexType": "HYBRID",
+            "sparseIndex": {"embeddingModel": "BM25"},
+            "similarityFunction": "COSINE",
+        }
+    }
+    mock_http = MagicMock()
+    mock_http.__enter__.return_value = mock_http
+    mock_http.get.return_value = hybrid_resp
+    with patch("app.services.user_keys._fetch_raw_row", return_value={}), patch(
+        "app.services.user_keys.httpx.Client", return_value=mock_http
+    ):
+        hybrid_check = test_provider_key(
+            "u1",
+            "upstash",
+            {"upstash_vector_rest_url": "https://vec.upstash.io", "upstash_vector_rest_token": "tok"},
+        )
+    assert hybrid_check["ok"] is False
+    assert "Hybrid/Sparse" in hybrid_check["message"]
+
+
+def test_auth_retries_transient_eagain_and_coalesces():
+    import asyncio
+    import errno
+    import httpx
+    from app import db
+
+    db._token_cache.clear()
+    db._token_locks.clear()
+
+    calls = 0
+
+    async def fake_get(_url, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+        return httpx.Response(
+            200,
+            request=httpx.Request("GET", "https://example.supabase.co/auth/v1/user"),
+            json={"id": "user-123"},
+        )
+
+    fake_client = MagicMock()
+    fake_client.get = fake_get
+    fake_settings = MagicMock(SUPABASE_URL="https://example.supabase.co", SUPABASE_SERVICE_ROLE_KEY="srv")
+
+    async def run():
+        with patch.object(db, "get_settings", return_value=fake_settings), patch.object(
+            db, "_get_auth_async_client", return_value=fake_client
+        ):
+            r1, r2 = await asyncio.gather(
+                db.get_current_user_id("Bearer test-jwt-eagain"),
+                db.get_current_user_id("Bearer test-jwt-eagain"),
+            )
+            return r1, r2
+
+    u1, u2 = asyncio.run(run())
+    assert u1 == "user-123"
+    assert u2 == "user-123"
+    # First request retried once (2 attempts); concurrent caller reused cached result (0 extra HTTP calls)
+    assert calls == 2

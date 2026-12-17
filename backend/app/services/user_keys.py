@@ -581,14 +581,30 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
         if resp.status_code >= 400:
             return {"ok": False, "provider": "upstash", "message": f"Could not reach Upstash Vector index (HTTP {resp.status_code}). Check URL."}
         info = (resp.json() or {}).get("result") or {}
-        dims = int(info.get("dimension") or 0)
-        sim = str(info.get("similarityFunction") or "")
+        dense_info = info.get("denseIndex") if isinstance(info.get("denseIndex"), dict) else {}
+        dims = int(info.get("dimension") or dense_info.get("dimension") or 0)
+        sim = str(info.get("similarityFunction") or dense_info.get("similarityFunction") or "")
         vecs = int(info.get("vectorCount") or 0)
+        index_type = str(info.get("indexType") or "").upper()
+        has_sparse = bool(info.get("sparseIndex")) or "SPARSE" in index_type or index_type == "HYBRID"
+        embedding_model = str(info.get("embeddingModel") or dense_info.get("embeddingModel") or "").strip()
+        if has_sparse:
+            return {
+                "ok": False,
+                "provider": "upstash",
+                "message": "This Upstash index is Hybrid/Sparse. Create a Dense Custom index with 512 dimensions (Cosine, No embedding model) for Voyage embeddings.",
+            }
         if dims and dims != 512:
             return {
                 "ok": False,
                 "provider": "upstash",
                 "message": f"Connected, but your index has {dims} dimensions. Create an index with 512 dimensions (Cosine) for Voyage embeddings.",
+            }
+        if embedding_model:
+            return {
+                "ok": False,
+                "provider": "upstash",
+                "message": f"Your Upstash index uses built-in embedding model '{embedding_model}'. Create a Custom index (512 dimensions, Cosine, No embedding model) for Voyage embeddings.",
             }
         return {
             "ok": True,

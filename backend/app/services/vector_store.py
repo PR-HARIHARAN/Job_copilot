@@ -26,6 +26,39 @@ def is_vector_configured(url: str, token: str) -> bool:
     return bool((url or "").strip() and (token or "").strip())
 
 
+def _raise_for_upstash(resp: httpx.Response, operation: str) -> None:
+    status_code = getattr(resp, "status_code", None)
+    if not isinstance(status_code, int):
+        resp.raise_for_status()
+        return
+    if status_code < 400:
+        return
+    detail = ""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            detail = str(body.get("error") or body.get("message") or "").strip()
+    except Exception:
+        detail = (resp.text or "").strip()[:240]
+    if not detail:
+        detail = f"HTTP {status_code}"
+
+    if status_code == 422:
+        lowered = detail.lower()
+        if any(k in lowered for k in ("dimension", "sparse", "hybrid", "embedding", "vector")):
+            msg = (
+                f"Upstash Vector rejected {operation} ({detail}). "
+                "Create a Dense Custom index with 512 dimensions (Cosine, No embedding model) for Voyage AI, "
+                "then update your Upstash URL and Token in Settings."
+            )
+        else:
+            msg = f"Upstash Vector rejected {operation} (HTTP 422): {detail}"
+    else:
+        msg = f"Upstash Vector {operation} failed (HTTP {status_code}): {detail}"
+
+    raise httpx.HTTPStatusError(msg, request=resp.request, response=resp)
+
+
 def upsert_kb_vector(
     url: str,
     token: str,
@@ -38,13 +71,13 @@ def upsert_kb_vector(
     base_url, clean_token = _normalize_creds(url, token)
     payload = {
         "id": item_id,
-        "vector": vector,
+        "vector": [float(x) for x in vector],
         "metadata": {
             "user_id": user_id,
-            "title": metadata.get("title", ""),
-            "category": metadata.get("category", "project"),
-            "content": metadata.get("content", ""),
-            "created_at": metadata.get("created_at", ""),
+            "title": str(metadata.get("title", ""))[:400],
+            "category": str(metadata.get("category", "project"))[:64],
+            "content": str(metadata.get("content", ""))[:24000],
+            "created_at": str(metadata.get("created_at", ""))[:64],
         },
     }
     resp = httpx.post(
@@ -53,7 +86,7 @@ def upsert_kb_vector(
         json=payload,
         timeout=20.0,
     )
-    resp.raise_for_status()
+    _raise_for_upstash(resp, "upsert")
 
 
 def fetch_kb_vector(
@@ -70,7 +103,7 @@ def fetch_kb_vector(
         json={"ids": [item_id], "includeMetadata": True, "includeVectors": False},
         timeout=20.0,
     )
-    resp.raise_for_status()
+    _raise_for_upstash(resp, "fetch")
     result = resp.json().get("result") or []
     for entry in result:
         if entry and entry.get("id") == item_id:
@@ -104,7 +137,7 @@ def list_kb_vectors(
             json={"cursor": cursor, "limit": 100, "includeMetadata": True, "includeVectors": False},
             timeout=20.0,
         )
-        resp.raise_for_status()
+        _raise_for_upstash(resp, "list")
         result = resp.json().get("result") or {}
         for vec in result.get("vectors") or []:
             meta = vec.get("metadata") or {}
@@ -155,7 +188,7 @@ def query_kb_vectors(
         },
         timeout=20.0,
     )
-    resp.raise_for_status()
+    _raise_for_upstash(resp, "query")
     matches: list[dict[str, Any]] = []
     for entry in resp.json().get("result") or []:
         meta = entry.get("metadata") or {}
@@ -193,4 +226,4 @@ def delete_kb_vectors(
         json={"ids": item_ids},
         timeout=20.0,
     )
-    resp.raise_for_status()
+    _raise_for_upstash(resp, "delete")

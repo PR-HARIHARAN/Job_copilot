@@ -175,7 +175,7 @@ const KEY_STEP_GUIDES: Record<number, SimpleStepGuide> = {
     freeTier: "Free serverless tier with your own private isolated database.",
     howTo: [
       "Open Upstash Console and click Create Index.",
-      "Pick 512 Dimensions and Cosine distance metric (important so it matches Voyage).",
+      "Choose Custom (Dense) with 512 Dimensions, Cosine distance, and No built-in embedding model.",
       "Copy both the REST URL and REST Token below.",
     ],
     linkLabel: "Create Free Upstash DB",

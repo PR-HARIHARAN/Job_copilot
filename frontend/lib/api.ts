@@ -29,19 +29,32 @@ export async function apiFetch<T = unknown>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`${BACKEND_URL}${path}`, {
-    ...options,
-    headers: {
-      ...headers,
-      ...(options.headers || {}),
-    },
-  });
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(_extractErrorMessage(errText, res.status));
+  const method = (options.method || "GET").toUpperCase();
+  const maxAttempts = method === "GET" ? 2 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const headers = await getAuthHeaders();
+    const res = await fetch(`${BACKEND_URL}${path}`, {
+      ...options,
+      headers: {
+        ...headers,
+        ...(options.headers || {}),
+      },
+    });
+    if (res.ok) {
+      return res.json() as Promise<T>;
+    }
+    const errText = await res.text().catch(() => "");
+    const message = _extractErrorMessage(errText, res.status);
+    const isTransient =
+      res.status === 503 ||
+      (res.status === 401 && /Errno 11|temporarily unavailable/i.test(message));
+    if (isTransient && attempt < maxAttempts - 1) {
+      await new Promise((r) => setTimeout(r, 350));
+      continue;
+    }
+    throw new Error(message);
   }
-  return res.json() as Promise<T>;
+  throw new Error("Request failed");
 }
 
 export interface ChatToolEvent {
@@ -203,7 +216,7 @@ export async function streamPipelineRun(
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(errText || `Pipeline stream failed (${res.status})`);
+    throw new Error(_extractErrorMessage(errText, res.status));
   }
   await _readSseEvents<PipelineEvent>(res, onEvent);
 }
@@ -277,7 +290,7 @@ export async function createResumeVersion(payload: {
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(errText || `Failed to save resume (${res.status})`);
+    throw new Error(_extractErrorMessage(errText, res.status));
   }
   const json = (await res.json()) as { resume: ResumeVersion };
   return json.resume;
@@ -406,7 +419,7 @@ export async function renderRendercvPreview(payload: {
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(errText || `RenderCV preview failed (${res.status})`);
+    throw new Error(_extractErrorMessage(errText, res.status));
   }
   const pageCount = Number(res.headers.get("X-Page-Count") || "1") || 1;
   return { blob: await res.blob(), pageCount };
@@ -426,7 +439,7 @@ export async function prefillMasterResume(
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(errText || `Auto-fill failed (${res.status})`);
+    throw new Error(_extractErrorMessage(errText, res.status));
   }
   return res.json();
 }
@@ -479,7 +492,7 @@ export async function streamTailorResume(
   });
   if (!res.ok || !res.body) {
     const errText = await res.text().catch(() => "");
-    throw new Error(errText || `Tailor stream failed (${res.status})`);
+    throw new Error(_extractErrorMessage(errText, res.status));
   }
 
   await _readSseEvents<TailorEvent>(res, onEvent);
@@ -579,9 +592,14 @@ export async function streamGitHubImport(
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(errText || `GitHub import failed (${res.status})`);
+    throw new Error(_extractErrorMessage(errText, res.status));
   }
-  await _readSseEvents<GitHubImportEvent>(res, onEvent);
+  await _readSseEvents<GitHubImportEvent>(res, (evt) => {
+    onEvent(evt);
+    if (evt.step === "error" || evt.status === "error") {
+      throw new Error(evt.message || "GitHub project import failed");
+    }
+  });
 }
 
 export interface KeyFieldStatus {
