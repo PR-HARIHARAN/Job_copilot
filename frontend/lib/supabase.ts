@@ -18,9 +18,12 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
 export type JobStatus =
   | "new"
   | "saved"
+  | "ready_to_apply"
   | "applied"
   | "shortlisted"
   | "interview"
+  | "offer"
+  | "closed"
   | "rejected";
 
 export interface JobMatch {
@@ -31,6 +34,9 @@ export interface JobMatch {
   company: string;
   title: string;
   compensation: string;
+  compensation_confidence?: "verified" | "estimated" | "unknown";
+  why_match?: string;
+  dealbreaker_reasons?: string[];
   jd_markdown: string;
   match_score: number;
   missing_keywords: string[];
@@ -87,6 +93,10 @@ export interface ResumeVersion {
   id: string;
   user_id: string;
   job_match_id?: string | null;
+  source_resume_id?: string | null;
+  review_status?: "draft" | "needs_review" | "approved" | "rejected";
+  change_set?: Array<{ section: string; before: string; after: string; evidence: string; confidence: string }>;
+  approved_at?: string | null;
   name: string;
   pdf_storage_path: string | null;
   tex_storage_path: string | null;

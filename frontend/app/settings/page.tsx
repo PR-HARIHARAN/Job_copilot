@@ -75,6 +75,11 @@ export default function SettingsPage() {
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [channels, setChannels] = useState<string[]>(["tavily", "linkedin", "x"]);
   const [streamEvents, setStreamEvents] = useState<PipelineEvent[]>([]);
+  const [jobTypes, setJobTypes] = useState<string[]>(["Full-time", "Internship"]);
+  const [workplaceTypes, setWorkplaceTypes] = useState<string[]>(["Remote", "Hybrid", "On-site"]);
+  const [noticePeriod, setNoticePeriod] = useState<string>("Immediately");
+  const [companySizes, setCompanySizes] = useState<string[]>(["Startup", "Small"]);
+  const [settingsTab, setSettingsTab] = useState<"search" | "discovery" | "keys">("search");
   const streamContainerRef = useRef<HTMLDivElement>(null);
   const reconnectingRef = useRef(false);
 
@@ -322,6 +327,7 @@ export default function SettingsPage() {
 
   async function handleRunScraper() {
     if (channels.length === 0) return;
+    setSettingsTab("discovery");
     setRunning(true);
     setActiveRunId(null);
     setStreamEvents([]);
@@ -349,21 +355,22 @@ export default function SettingsPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="font-serif text-3xl font-light tracking-tight text-originInk sm:text-4xl">
-            Settings &amp; Digest Logs
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#2b2835] pb-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="text-2xl font-bold tracking-tight text-[#f5f3fa] sm:text-3xl">
+            Your search
           </h1>
-          <p className="mt-1 text-sm text-originSubtle">
-            Configure search criteria, daily email schedule, or stream a live scrape.
-          </p>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#344637] bg-[#1a2920] px-3 py-1 text-xs font-semibold text-[#9fe6bc]">
+            <span className="h-2 w-2 rounded-full bg-[#9fe6bc]" />
+            Actively looking
+          </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {running && activeRunId && (
             <button
               type="button"
               onClick={handleCancelRun}
-              className="origin-pill origin-btn-mono flex items-center gap-1.5 rounded-full border border-originDanger/30 bg-rose-50 px-4 py-2 text-xs text-originDanger hover:bg-rose-100"
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#5d2d37] bg-[#2a1a1f] px-4 py-2 text-xs font-semibold text-[#ffb4be]"
             >
               <XCircle className="h-3.5 w-3.5" />
               Cancel
@@ -372,14 +379,164 @@ export default function SettingsPage() {
           <button
             onClick={handleRunScraper}
             disabled={running || channels.length === 0}
-            className="origin-pill origin-btn-mono flex items-center gap-2 rounded-full bg-originDeep px-6 py-2.5 text-white hover:bg-originCerulean disabled:opacity-50"
+            className="inline-flex items-center gap-2 rounded-full bg-[#c7f322] px-5 py-2 text-xs font-bold text-[#151515] hover:bg-[#dcff63] disabled:opacity-50"
           >
             <Play className="h-3.5 w-3.5 fill-current" />
             {running ? "Streaming Agent..." : "Run Scraper Now"}
           </button>
+          <Link
+            href="/copilot"
+            aria-label="Back to Chat"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#363244] bg-[#211f2a] text-[#a9a6b5] hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </Link>
         </div>
       </div>
 
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-full border border-white/10 bg-[#121218] p-0.5 text-xs">
+          {[
+            { id: "search" as const, label: "Search profile" },
+            { id: "discovery" as const, label: "Discovery & Logs" },
+            { id: "keys" as const, label: "API Keys" },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSettingsTab(tab.id)}
+              className={`rounded-full px-4 py-1.5 font-semibold transition-colors ${
+                settingsTab === tab.id
+                  ? "bg-[#242432] text-[#f4f4f8]"
+                  : "text-[#8e8ea0] hover:text-[#d7d2dc]"
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {settingsTab === "search" && (
+      <div className="grid gap-4 md:grid-cols-2">
+        <div className="origin-card space-y-4 p-5">
+          <div className="text-sm font-bold text-[#f5f3fa]">The work</div>
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-[#8d8998]">Job type</div>
+            <div className="flex flex-wrap gap-1.5">
+              {["Full-time", "Internship", "Part-time", "Freelance"].map((jt) => {
+                const selected = jobTypes.includes(jt);
+                return (
+                  <button
+                    key={jt}
+                    type="button"
+                    onClick={() =>
+                      setJobTypes((prev) =>
+                        selected ? prev.filter((x) => x !== jt) : [...prev, jt]
+                      )
+                    }
+                    className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                      selected
+                        ? "border-[#c7f322]/60 bg-[#2c3221] text-[#c7f322]"
+                        : "border-[#363244] bg-[#211f2a] text-[#a9a6b5] hover:text-white"
+                    }`}
+                  >
+                    {selected ? "✓ " : "+ "}
+                    {jt}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-[#8d8998]">Can join (Notice period)</div>
+            <div className="flex flex-wrap gap-1.5">
+              {["Immediately", "15 days", "1 month", "2 months"].map((np) => {
+                const selected = noticePeriod === np;
+                return (
+                  <button
+                    key={np}
+                    type="button"
+                    onClick={() => setNoticePeriod(np)}
+                    className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                      selected
+                        ? "border-[#a78bfa]/70 bg-[#2a223d] text-[#d2b8ff]"
+                        : "border-[#363244] bg-[#211f2a] text-[#a9a6b5] hover:text-white"
+                    }`}
+                  >
+                    {selected ? "✓ " : "+ "}
+                    {np}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="origin-card space-y-4 p-5">
+          <div className="text-sm font-bold text-[#f5f3fa]">Where &amp; Companies</div>
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-[#8d8998]">Workplace</div>
+            <div className="flex flex-wrap gap-1.5">
+              {["Remote", "Hybrid", "On-site"].map((wp) => {
+                const selected = workplaceTypes.includes(wp);
+                return (
+                  <button
+                    key={wp}
+                    type="button"
+                    onClick={() =>
+                      setWorkplaceTypes((prev) =>
+                        selected ? prev.filter((x) => x !== wp) : [...prev, wp]
+                      )
+                    }
+                    className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                      selected
+                        ? "border-[#c7f322]/60 bg-[#2c3221] text-[#c7f322]"
+                        : "border-[#363244] bg-[#211f2a] text-[#a9a6b5] hover:text-white"
+                    }`}
+                  >
+                    {selected ? "✓ " : "+ "}
+                    {wp}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-[#8d8998]">Company size</div>
+            <div className="flex flex-wrap gap-1.5">
+              {["Startup", "Small", "Mid-size", "Large"].map((sz) => {
+                const selected = companySizes.includes(sz);
+                return (
+                  <button
+                    key={sz}
+                    type="button"
+                    onClick={() =>
+                      setCompanySizes((prev) =>
+                        selected ? prev.filter((x) => x !== sz) : [...prev, sz]
+                      )
+                    }
+                    className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                      selected
+                        ? "border-[#a78bfa]/70 bg-[#2a223d] text-[#d2b8ff]"
+                        : "border-[#363244] bg-[#211f2a] text-[#a9a6b5] hover:text-white"
+                    }`}
+                  >
+                    {selected ? "✓ " : "+ "}
+                    {sz}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+      )}
+
+      {settingsTab === "discovery" && (
+      <>
       {/* Manual Run Channel Toggles */}
       <div className="origin-card flex flex-wrap items-center justify-between gap-3 px-6 py-4">
         <div className="text-xs font-medium text-originInk">
@@ -500,9 +657,15 @@ export default function SettingsPage() {
           </div>
         </div>
       )}
+      </>
+      )}
 
+      {settingsTab === "search" && (
       <div className="origin-card space-y-5 p-6">
-        <h2 className="font-serif text-2xl font-normal text-originInk">Search Preferences</h2>
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-bold text-[#f4f4f8]">Roles, Locations &amp; Pay</h2>
+          <span className="text-xs text-[#8e8ea0]">Used by Discovery &amp; Copilot</span>
+        </div>
         <div className="grid gap-5 sm:grid-cols-2">
           {/* Multiple Target Roles */}
           <div className="space-y-2 sm:col-span-2">
@@ -658,8 +821,9 @@ export default function SettingsPage() {
           </button>
         </div>
       </div>
+      )}
 
-      {/* Encrypted BYOK API Keys & Email Delivery */}
+      {settingsTab === "keys" && (
       <form onSubmit={handleSaveKeys} className="origin-card space-y-5 p-6">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -1219,7 +1383,10 @@ export default function SettingsPage() {
           </Button>
         </div>
       </form>
+      )}
 
+      {settingsTab === "discovery" && (
+      <>
       <div className="origin-card p-6">
         <h2 className="mb-4 font-serif text-2xl font-normal text-originInk">
           Digest Run History
@@ -1260,6 +1427,8 @@ export default function SettingsPage() {
           </table>
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 }

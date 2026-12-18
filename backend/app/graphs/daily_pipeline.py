@@ -149,7 +149,12 @@ class JobAnalysisResult(BaseModel):
     company: str = Field(description="Company name extracted from the JD or URL.")
     title: str = Field(description="Exact job title.")
     compensation: str = Field(description="Salary/stipend/compensation range if disclosed, else 'Not disclosed'.")
+    compensation_confidence: str = Field(
+        default="unknown",
+        description="One of 'verified', 'estimated', or 'unknown'.",
+    )
     match_score: int = Field(ge=0, le=100, description="0-100 fit score comparing JD to resume and KB.")
+    why_match: str = Field(default="", description="Plain-language explanation of why this role fits.")
     missing_keywords: list[str] = Field(description="Important ATS keywords/skills in the JD missing from the resume.")
     summary: str = Field(description="Concise 2-3 sentence summary of the role and why the candidate's profile is a good fit.")
     extracted_questions: list[str] = Field(
@@ -783,6 +788,7 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
             continue
         seen_roles.add(role_key)
 
+        comp_conf = analysis.compensation_confidence if analysis.compensation_confidence in ("verified", "estimated", "unknown") else "unknown"
         insert_payload = {
             "user_id": user_id,
             "url": job["url"],
@@ -790,6 +796,8 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
             "company": analysis.company,
             "title": analysis.title,
             "compensation": analysis.compensation,
+            "compensation_confidence": comp_conf,
+            "why_match": analysis.why_match or analysis.summary,
             "jd_markdown": job["jd_markdown"],
             "match_score": analysis.match_score,
             "missing_keywords": analysis.missing_keywords,

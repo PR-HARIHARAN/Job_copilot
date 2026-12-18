@@ -106,27 +106,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const isCopilot = pathname === "/copilot";
 
-  if (isCopilot) {
-    return (
-      <div className="relative h-dvh w-full overflow-hidden">
-        <div data-glisse-backdrop="" aria-hidden="true" className="origin-ambient-backdrop" />
-        <CommandBar open={commandOpen} setOpen={setCommandOpen} />
-        <main className="relative z-10 h-dvh w-full overflow-hidden">
-          {children}
-        </main>
-      </div>
-    );
-  }
-
   return (
-    <div className="relative min-h-dvh overflow-x-hidden pb-[max(6.5rem,calc(env(safe-area-inset-bottom)+5.25rem))] lg:pb-14">
+    <div className="relative h-dvh w-full overflow-hidden">
       <div data-glisse-backdrop="" aria-hidden="true" className="origin-ambient-backdrop" />
-      <div className="relative z-10">
+      <div className="relative z-10 h-full">
         <Sidebar onOpenCommand={() => setCommandOpen(true)} />
         <CommandBar open={commandOpen} setOpen={setCommandOpen} />
-        <main className="origin-enter mx-auto max-w-[1200px] px-3.5 sm:px-6">
-          {children}
-        </main>
+        {isCopilot ? (
+          <main className="origin-enter night-main-chat">{children}</main>
+        ) : (
+          <main className="origin-enter night-main-panel">
+            <div className="night-panel-shell">
+              <div className="night-panel-scroll">{children}</div>
+            </div>
+          </main>
+        )}
       </div>
     </div>
   );

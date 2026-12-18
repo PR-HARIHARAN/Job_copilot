@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
   Check,
   CheckCircle2,
@@ -18,6 +19,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { Button } from "glisse";
 import { supabase, type ResumeVersion } from "@/lib/supabase";
@@ -29,6 +31,7 @@ import {
   listResumes,
   prefillMasterResume,
   renderRendercvPreview,
+  reviewTailoredResume,
   saveMasterResume,
   type KBProjectItem,
   type KBResumeAdvice,
@@ -133,8 +136,33 @@ export default function ResumePage() {
   const [prefilling, setPrefilling] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [resumeTab, setResumeTab] = useState<"original" | "tailored">("original");
+  const [reviewingResume, setReviewingResume] = useState<ResumeVersion | null>(null);
+  const [reviewViewTab, setReviewViewTab] = useState<"changes" | "original">("changes");
+  const [reviewingBusy, setReviewingBusy] = useState(false);
 
   const pdfInputRef = useRef<HTMLInputElement>(null);
+
+  const originalResumes = resumes.filter((r) => !r.job_match_id && !r.source_resume_id);
+  const tailoredResumes = resumes.filter((r) => Boolean(r.job_match_id || r.source_resume_id));
+
+  async function handleReviewDecision(resumeId: string, decision: "approve" | "reject") {
+    setReviewingBusy(true);
+    try {
+      const res = await reviewTailoredResume(resumeId, decision);
+      setResumes((prev) =>
+        prev.map((r) => (r.id === resumeId ? { ...r, ...res.resume } : r))
+      );
+      if (reviewingResume?.id === resumeId) {
+        setReviewingResume((prev) => (prev ? { ...prev, ...res.resume } : null));
+      }
+      notify(`Resume ${decision === "approve" ? "approved" : "rejected"}.`);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setReviewingBusy(false);
+    }
+  }
 
   function notify(msg: string) {
     setErrorMsg(null);
@@ -422,16 +450,320 @@ export default function ResumePage() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="font-serif text-3xl font-light tracking-tight text-originInk sm:text-4xl">
-            Formal Master Resume Builder
+      {/* Reference-aligned Resumes Header & Original | Tailored Tabs */}
+      <div className="space-y-4 border-b border-[#2b2835] pb-4">
+        <div className="flex items-center justify-between gap-3">
+          <h1 className="text-2xl font-bold tracking-tight text-[#f5f3fa] sm:text-3xl">
+            Resumes
           </h1>
-          <p className="mt-1 text-sm text-originSubtle">
-            Powered by <strong>RenderCV + Typst</strong> formal ATS templates. Fill your Master Resume once — job tailoring swaps only Knowledge Base Projects &amp; Skills.
-          </p>
+          <Link
+            href="/copilot"
+            aria-label="Back to Chat"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#363244] bg-[#211f2a] text-[#a9a6b5] hover:text-white"
+          >
+            <X className="h-4 w-4" />
+          </Link>
         </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex rounded-full border border-[#363244] bg-[#1a1922] p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setResumeTab("original");
+                setReviewingResume(null);
+              }}
+              className={`rounded-full px-4 py-1.5 font-semibold transition-colors ${
+                resumeTab === "original"
+                  ? "bg-[#2b2836] text-[#f5f3fa]"
+                  : "text-[#8d8998] hover:text-[#d7d2dc]"
+              }`}
+            >
+              Original ({originalResumes.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setResumeTab("tailored")}
+              className={`rounded-full px-4 py-1.5 font-semibold transition-colors ${
+                resumeTab === "tailored"
+                  ? "bg-[#2b2836] text-[#f5f3fa]"
+                  : "text-[#8d8998] hover:text-[#d7d2dc]"
+              }`}
+            >
+              Tailored ({tailoredResumes.length})
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {resumeTab === "tailored" && (
+        <div className="space-y-4">
+          <div className="origin-card space-y-3 p-5">
+            <div className="text-xs font-semibold text-[#a9a6b5]">Needs you</div>
+            {tailoredResumes.length === 0 ? (
+              <p className="py-6 text-center text-xs text-[#8d8998]">
+                No tailored resumes yet. Open any job or ask Copilot to tailor your resume.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                {tailoredResumes.map((r) => (
+                  <div
+                    key={r.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#343040] bg-[#211f2a] p-3.5"
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#322c44] text-sm font-extrabold text-[#c7f322]">
+                        {(r.name || "T").charAt(0).toUpperCase()}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="truncate text-sm font-semibold text-[#f5f3fa]">
+                          {r.name}
+                        </div>
+                        <div className="text-xs text-[#8d8998]">
+                          Made {new Date(r.created_at).toLocaleDateString()} · From Master
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                          r.review_status === "approved"
+                            ? "text-[#9fe6bc]"
+                            : r.review_status === "rejected"
+                              ? "text-[#ffb4be]"
+                              : "text-[#a78bfa]"
+                        }`}
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                        {r.review_status === "approved"
+                          ? "Approved"
+                          : r.review_status === "rejected"
+                            ? "Rejected"
+                            : "Ready to review"}
+                      </span>
+
+                      {r.pdf_url && (
+                        <a
+                          href={r.pdf_url}
+                          download={`${r.name}.pdf`}
+                          className="inline-flex items-center gap-1 rounded-full border border-[#3a3647] bg-[#191820] px-3 py-1 text-xs font-medium text-[#d7d2dc] hover:text-white"
+                        >
+                          <Download className="h-3 w-3" /> PDF
+                        </a>
+                      )}
+                      {r.pdf_url && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPopupTarget({
+                              id: r.id,
+                              title: r.name,
+                              pdfUrl: r.pdf_url,
+                              latexContent: r.latex_content,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-full border border-[#3a3647] bg-[#191820] px-3 py-1 text-xs font-medium text-[#d7d2dc] hover:text-white"
+                        >
+                          Preview
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReviewingResume(r);
+                          setReviewViewTab("changes");
+                        }}
+                        className="rounded-full bg-[#c7f322] px-3.5 py-1 text-xs font-bold text-[#151515] hover:bg-[#dcff63]"
+                      >
+                        Review
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {reviewingResume && (
+            <div className="origin-card space-y-4 p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#2f2c3a] pb-3">
+                <div>
+                  <div className="text-xs text-[#8d8998]">Tailored resume</div>
+                  <h2 className="text-base font-bold text-[#f5f3fa]">
+                    {reviewingResume.name}
+                  </h2>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="inline-flex rounded-full border border-[#363244] bg-[#1a1922] p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setReviewViewTab("changes")}
+                      className={`rounded-full px-3 py-1 font-semibold ${
+                        reviewViewTab === "changes"
+                          ? "bg-[#2b2836] text-[#f5f3fa]"
+                          : "text-[#8d8998]"
+                      }`}
+                    >
+                      Changes
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReviewViewTab("original")}
+                      className={`rounded-full px-3 py-1 font-semibold ${
+                        reviewViewTab === "original"
+                          ? "bg-[#2b2836] text-[#f5f3fa]"
+                          : "text-[#8d8998]"
+                      }`}
+                    >
+                      Original
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setReviewingResume(null)}
+                    aria-label="Close review"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#363244] bg-[#211f2a] text-[#a9a6b5] hover:text-white"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+
+              {reviewViewTab === "changes" ? (
+                <div className="space-y-2.5">
+                  {Array.isArray(reviewingResume.change_set) &&
+                  reviewingResume.change_set.length > 0 ? (
+                    reviewingResume.change_set.map((chg, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-xl border border-[#343040] bg-[#211f2a] p-3 text-xs"
+                      >
+                        <div className="font-semibold text-[#c7f322]">
+                          {chg.section || "Tailored edit"}
+                        </div>
+                        {chg.before && (
+                          <div className="mt-1 text-[#8d8998] line-through">
+                            {chg.before}
+                          </div>
+                        )}
+                        <div className="mt-1 text-[#f5f3fa]">{chg.after}</div>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="text-xs text-[#a9a6b5]">
+                      Tailored from your Master Resume and Knowledge Base projects.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-[#a9a6b5]">
+                  Your original Master Resume remains untouched. Switch to the Original tab to edit or inspect it.
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#2f2c3a] pt-3">
+                <span className="text-xs text-[#8d8998]">
+                  Made from your original · 1 page
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={reviewingBusy}
+                    onClick={() => handleReviewDecision(reviewingResume.id, "approve")}
+                    className="rounded-full bg-[#c7f322] px-4 py-1.5 text-xs font-bold text-[#151515] hover:bg-[#dcff63] disabled:opacity-50"
+                  >
+                    Approve version
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reviewingBusy}
+                    onClick={() => handleReviewDecision(reviewingResume.id, "reject")}
+                    className="rounded-full border border-[#5d2d37] bg-[#2a1a1f] px-4 py-1.5 text-xs font-semibold text-[#ffb4be] disabled:opacity-50"
+                  >
+                    Reject
+                  </button>
+                  {reviewingResume.pdf_url && (
+                    <a
+                      href={reviewingResume.pdf_url}
+                      download={`${reviewingResume.name}.pdf`}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[#3a3647] bg-[#211f2a] px-4 py-1.5 text-xs font-semibold text-[#f5f3fa]"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download PDF
+                    </a>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {resumeTab === "original" && (
+      <div className="space-y-6">
+      {/* Reference 09: Clean "Your resume" group card */}
+      <div className="origin-card space-y-3 p-5">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-semibold text-[#a1a1b2]">Your resume</span>
+          <button
+            type="button"
+            onClick={() => pdfInputRef.current?.click()}
+            disabled={prefilling}
+            className="text-xs font-semibold text-[#f4f4f8] hover:text-[#c7f322] disabled:opacity-50"
+          >
+            {prefilling ? "Importing…" : "Replace"}
+          </button>
+        </div>
+        {originalResumes.length > 0 ? (
+          <div className="space-y-2">
+            {originalResumes.slice(0, 2).map((orig) => (
+              <div
+                key={orig.id}
+                className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#121218] p-3.5"
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#1b1b24] text-xs font-bold text-[#c7f322]">
+                    {(orig.name || "R").charAt(0).toUpperCase()}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold text-[#f4f4f8]">
+                      {orig.name}
+                    </div>
+                    <div className="text-xs text-[#8e8ea0]">
+                      uploaded {new Date(orig.created_at).toLocaleDateString()}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPopupTarget({
+                      id: orig.id,
+                      title: orig.name,
+                      pdfUrl: orig.pdf_url,
+                      latexContent: orig.latex_content,
+                    })
+                  }
+                  className="rounded-full border border-white/10 bg-[#1b1b24] px-4 py-1.5 text-xs font-medium text-[#f4f4f8] hover:border-[#c7f322]/60"
+                >
+                  Open
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="py-3 text-xs text-[#8e8ea0]">
+            No master resume saved yet. Import a PDF or fill the builder below.
+          </p>
+        )}
+      </div>
+
+      {/* Builder Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="text-sm font-semibold text-[#a1a1b2]">
+          Master Resume Editor
+        </h2>
 
         <div className="flex flex-wrap items-center gap-2">
           <input
@@ -1286,6 +1618,8 @@ export default function ResumePage() {
           )}
         </div>
       </div>
+      </div>
+      )}
 
       <PdfViewerModal
         target={popupTarget}

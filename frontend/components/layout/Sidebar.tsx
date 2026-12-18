@@ -1,138 +1,231 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
-  LogOut,
-  Search,
-  LayoutDashboard,
-  Radar,
-  Kanban,
+  BarChart2,
   BookOpen,
+  Command,
   FileText,
+  Inbox,
+  LayoutDashboard,
+  LogOut,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  SlidersHorizontal,
   Sparkles,
-  Settings,
 } from "lucide-react";
-import { Glass, TabBar, Toolbar } from "glisse";
 import { supabase } from "@/lib/supabase";
 
 const NAV_ITEMS = [
-  { href: "/", label: "Overview", mobileLabel: "Home", icon: <LayoutDashboard className="h-4 w-4" /> },
-  { href: "/copilot", label: "Copilot", mobileLabel: "Chat", icon: <Sparkles className="h-4 w-4" /> },
-  { href: "/scraped", label: "Discover", mobileLabel: "Discover", icon: <Radar className="h-4 w-4" /> },
-  { href: "/applications", label: "Tracker", mobileLabel: "Tracker", icon: <Kanban className="h-4 w-4" /> },
-  { href: "/knowledge", label: "Knowledge", mobileLabel: "KB", icon: <BookOpen className="h-4 w-4" /> },
-  { href: "/resume", label: "Resume", mobileLabel: "Resume", icon: <FileText className="h-4 w-4" /> },
-  { href: "/settings", label: "Settings", mobileLabel: "Settings", icon: <Settings className="h-4 w-4" /> },
+  { href: "/copilot", label: "Chat", icon: MessageSquare },
+  { href: "/scraped", label: "Picks", icon: Inbox },
+  { href: "/applications", label: "Tracker", icon: BarChart2 },
+  { href: "/resume", label: "Resumes", icon: FileText, hasBadge: true },
+  { href: "/settings", label: "Your search", icon: SlidersHorizontal },
 ];
+
+type RecentThread = {
+  id: string;
+  title: string;
+  company: string;
+};
 
 export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
   const pathname = usePathname();
   const router = useRouter();
+  const [collapsed, setCollapsed] = useState(false);
+  const [resumeReviewCount, setResumeReviewCount] = useState<number>(0);
+  const [recentJobs, setRecentJobs] = useState<RecentThread[]>([]);
+  const [userLabel, setUserLabel] = useState<string>("Account");
+  const [userInitial, setUserInitial] = useState<string>("N");
 
-  async function handleSignOut() {
+  const active =
+    pathname === "/"
+      ? "/"
+      : pathname.startsWith("/jobs/")
+      ? "/copilot"
+      : pathname;
+
+  useEffect(() => {
+    let mounted = true;
+    async function loadSidebarMeta() {
+      const { data: authData } = await supabase.auth.getUser();
+      const user = authData?.user;
+      if (!user || !mounted) return;
+
+      const metaName =
+        (user.user_metadata?.full_name as string | undefined) ||
+        (user.user_metadata?.name as string | undefined) ||
+        user.email?.split("@")[0] ||
+        "Account";
+      setUserLabel(metaName);
+      setUserInitial(metaName.charAt(0).toUpperCase() || "N");
+
+      const [{ data: jobsData }, { count }] = await Promise.all([
+        supabase
+          .from("job_matches")
+          .select("id, title, company")
+          .eq("user_id", user.id)
+          .order("created_at", { ascending: false })
+          .limit(4),
+        supabase
+          .from("resumes")
+          .select("id", { count: "exact", head: true })
+          .eq("user_id", user.id)
+          .not("job_match_id", "is", null),
+      ]);
+
+      if (!mounted) return;
+      setRecentJobs((jobsData as RecentThread[]) || []);
+      setResumeReviewCount(count || 0);
+    }
+
+    loadSidebarMeta();
+    return () => {
+      mounted = false;
+    };
+  }, [pathname]);
+
+  async function signOut() {
     await supabase.auth.signOut();
     router.push("/login");
   }
 
-  const activeHref =
-    NAV_ITEMS.find((item) =>
-      item.href === "/" ? pathname === "/" : pathname.startsWith(item.href)
-    )?.href || "/";
-
-  const toolbarActions = [
-    ...(onOpenCommand
-      ? [
-          {
-            label: "Search ⌘K",
-            icon: <Search />,
-            onSelect: onOpenCommand,
-          },
-        ]
-      : []),
-    {
-      label: "Sign Out",
-      icon: <LogOut />,
-      onSelect: handleSignOut,
-    },
-  ];
-
-  const compactMobileToolbarActions = [
-    ...(onOpenCommand
-      ? [
-          {
-            label: "⌘K",
-            icon: <Search />,
-            onSelect: onOpenCommand,
-          },
-        ]
-      : []),
-    {
-      label: "Exit",
-      icon: <LogOut />,
-      onSelect: handleSignOut,
-    },
-  ];
-
   return (
     <>
-      <header className="no-print sticky top-3 z-30 mx-auto mb-5 max-w-[1200px] px-3 sm:mb-6 sm:px-6">
-        <div className="flex items-center justify-between gap-2 sm:gap-3">
-          {/* Brand Pill (non-interactive Glass inside Link) */}
-          <Link href="/" className="shrink-0">
-            <Glass
-              style={{ borderRadius: 9999 }}
-              className="flex items-center gap-2 px-3 py-1.5 sm:gap-2.5 sm:px-4 sm:py-2"
-            >
-              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-originDeep font-serif text-xs font-medium text-white">
-                O
+      <aside className={`night-sidebar no-print ${collapsed ? "collapsed" : ""}`}>
+        <div className="night-sidebar-top">
+          <Link href="/copilot" className="night-brand">
+            <span className="night-brand-mark">
+              <Sparkles size={18} />
+            </span>
+            {!collapsed && (
+              <span>
+                Night Shift<span className="night-brand-dot">.</span>
               </span>
-              <span className="font-serif text-base font-normal tracking-tight text-originInk sm:text-lg">
-                Job Copilot
-              </span>
-            </Glass>
+            )}
           </Link>
+          <button
+            type="button"
+            onClick={() => setCollapsed((c) => !c)}
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="night-collapse-btn"
+          >
+            {collapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+          </button>
+        </div>
 
-          {/* Desktop Liquid Glass TabBar (springing & hovering lens) */}
-          <div className="hidden lg:block">
-            <TabBar
-              link={Link}
-              value={activeHref}
-              onValueChange={(val) => router.push(val)}
-              items={NAV_ITEMS.map((item) => ({
-                value: item.href,
-                label: item.label,
-                href: item.href,
-              }))}
-            />
+        <nav aria-label="Main navigation" className="night-nav">
+          {NAV_ITEMS.map(({ href, label, icon: Icon, hasBadge }) => {
+            const isActive = active === href;
+            return (
+              <Link
+                key={href}
+                href={href}
+                title={label}
+                className={`night-nav-link ${isActive ? "active" : ""}`}
+                aria-current={isActive ? "page" : undefined}
+              >
+                <Icon size={17} className="shrink-0" />
+                {!collapsed && <span className="flex-1 truncate">{label}</span>}
+                {!collapsed && hasBadge && resumeReviewCount > 0 && (
+                  <span className="night-nav-badge tabular-nums">
+                    {resumeReviewCount}
+                  </span>
+                )}
+              </Link>
+            );
+          })}
+        </nav>
+
+        {!collapsed && recentJobs.length > 0 && (
+          <div className="night-sidebar-threads">
+            <div className="night-sidebar-label">Today</div>
+            <div className="night-thread-list">
+              {recentJobs.map((job) => (
+                <Link
+                  key={job.id}
+                  href={`/copilot?job=${job.id}`}
+                  className="night-thread-item"
+                  title={`${job.company} — ${job.title}`}
+                >
+                  <span className="truncate">{job.title}</span>
+                </Link>
+              ))}
+            </div>
           </div>
+        )}
 
-          {/* Right Liquid Glass Toolbar */}
-          <div className="shrink-0">
-            <div className="hidden sm:block">
-              <Toolbar aria-label="Workspace actions" items={[toolbarActions]} />
+        <div className="night-sidebar-bottom">
+          {!collapsed && (
+            <div className="night-secondary-links">
+              <Link
+                href="/"
+                className={`night-side-action ${pathname === "/" ? "text-[#c7f322]" : ""}`}
+              >
+                <LayoutDashboard size={14} />
+                <span>Overview</span>
+              </Link>
+              <Link
+                href="/knowledge"
+                className={`night-side-action ${pathname === "/knowledge" ? "text-[#c7f322]" : ""}`}
+              >
+                <BookOpen size={14} />
+                <span>Knowledge Base</span>
+              </Link>
+              <button
+                type="button"
+                className="night-side-action"
+                onClick={onOpenCommand}
+              >
+                <Command size={14} />
+                <span>Quick search</span>
+                <kbd>⌘K</kbd>
+              </button>
             </div>
-            <div className="sm:hidden">
-              <Toolbar aria-label="Workspace actions" items={[compactMobileToolbarActions]} />
+          )}
+
+          <div className="night-user-card">
+            <div className="night-user-avatar" aria-hidden="true">
+              {userInitial}
             </div>
+            {!collapsed && (
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-xs font-medium text-[#f4f4f8]">
+                  {userLabel}
+                </div>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={signOut}
+              title="Sign out"
+              aria-label="Sign out"
+              className="rounded-lg p-1.5 text-[#a9a6b5] hover:bg-[#2a2735] hover:text-[#f5f3fa]"
+            >
+              <LogOut size={15} />
+            </button>
           </div>
         </div>
-      </header>
+      </aside>
 
-      {/* Mobile Liquid Glass Spring TabBar */}
-      <div className="mobile-glisse-tabbar no-print fixed inset-x-2 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-40 flex justify-center lg:hidden">
-        <TabBar
-          link={Link}
-          value={activeHref}
-          onValueChange={(val) => router.push(val)}
-          items={NAV_ITEMS.map((item) => ({
-            value: item.href,
-            label: item.mobileLabel,
-            icon: item.icon,
-            href: item.href,
-          }))}
-        />
-      </div>
+      <nav className="night-mobile-nav no-print" aria-label="Mobile navigation">
+        {NAV_ITEMS.map(({ href, label, icon: Icon }) => (
+          <Link
+            key={href}
+            href={href}
+            aria-label={label}
+            aria-current={active === href ? "page" : undefined}
+            className={active === href ? "active" : ""}
+          >
+            <Icon size={19} />
+            <span>{label}</span>
+          </Link>
+        ))}
+      </nav>
     </>
   );
 }

@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { Cormorant_Garamond, Plus_Jakarta_Sans, Roboto_Mono } from "next/font/google";
+import { Cormorant_Garamond, Inter, Roboto_Mono } from "next/font/google";
 import "glisse/styles.css";
 import "./globals.css";
 import { AppShell } from "@/components/layout/AppShell";
@@ -10,7 +10,7 @@ const cormorant = Cormorant_Garamond({
   variable: "--font-serif",
 });
 
-const jakarta = Plus_Jakarta_Sans({
+const inter = Inter({
   subsets: ["latin"],
   weight: ["400", "500", "600", "700"],
   variable: "--font-sans",
@@ -42,10 +42,10 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      data-theme="light"
-      className={`${cormorant.variable} ${jakarta.variable} ${robotoMono.variable}`}
+      data-theme="dark"
+      className={`${cormorant.variable} ${inter.variable} ${robotoMono.variable}`}
     >
-      <body className="min-h-screen bg-originCanvas text-originInk font-sans antialiased">
+      <body className="dark min-h-screen bg-originCanvas text-originInk font-sans antialiased">
         <AppShell>{children}</AppShell>
       </body>
     </html>

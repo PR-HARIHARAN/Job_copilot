@@ -32,6 +32,8 @@ REQUIRED_TABLES = [
     "workflow_runs",
     "workflow_run_events",
     "schema_migrations",
+    "application_packets",
+    "application_events",
 ]
 
 

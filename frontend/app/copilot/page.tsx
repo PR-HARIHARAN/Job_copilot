@@ -21,20 +21,25 @@ import {
   Loader2,
   Menu,
   MessageSquare,
+  Paperclip,
   PenLine,
   Plus,
   Radar,
   Search,
+  Send,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Target,
   X,
   XCircle,
+  Zap,
 } from "lucide-react";
 import { Button } from "glisse";
 import {
   apiFetch,
+  getCopilotWorkspace,
   resolveCopilotProposal,
   streamWorkspaceCopilot,
   type CopilotEvent,
@@ -42,7 +47,7 @@ import {
 } from "@/lib/api";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
 import { WaveBars, type WaveBarsAnimation } from "@/components/ui/wave-bars";
-import type { JobMatch } from "@/lib/supabase";
+import { supabase, type JobMatch } from "@/lib/supabase";
 
 type Conversation = {
   id: string;
@@ -182,12 +187,12 @@ function ReasoningTrace({
     : `Completed ${activity.length} context step${activity.length === 1 ? "" : "s"}`;
 
   return (
-    <div className="mb-3 overflow-hidden rounded-xl border border-originMist/60 bg-originCanvas/70 text-xs">
+    <div className="mb-3 overflow-hidden rounded-xl border border-[#353142] bg-[#211f2a] text-xs">
       <button
         type="button"
         aria-expanded={open}
         onClick={() => setUserToggled(!open)}
-        className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-white/75"
+        className="flex w-full items-center gap-2.5 px-3 py-2 text-left transition-colors hover:bg-[#2a2736]"
       >
         {live ? (
           <WaveBars
@@ -198,29 +203,29 @@ function ReasoningTrace({
             minHeight={4}
             maxHeight={12}
             size={16}
-            color="#045991"
+            color="#c7f322"
             label="Copilot working"
           />
         ) : (
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-originSuccess" />
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#9fe6bc]" />
         )}
-        <span className="min-w-0 flex-1 truncate font-medium text-originDeep">
+        <span className="min-w-0 flex-1 truncate font-medium text-[#f5f3fa]">
           {summaryLabel}
         </span>
         {uniqueSources.length > 0 && !open && (
-          <span className="hidden rounded-full bg-white px-2 py-0.5 text-[10px] font-medium text-originSubtle sm:inline">
+          <span className="hidden rounded-full bg-[#2b2836] px-2 py-0.5 text-[10px] font-medium text-[#a9a6b5] sm:inline">
             {uniqueSources.length} source{uniqueSources.length === 1 ? "" : "s"}
           </span>
         )}
         <ChevronDown
-          className={`h-3.5 w-3.5 shrink-0 text-originSubtle transition-transform ${
+          className={`h-3.5 w-3.5 shrink-0 text-[#a9a6b5] transition-transform ${
             open ? "rotate-180" : ""
           }`}
         />
       </button>
 
       {open && (
-        <div className="border-t border-originMist/50 bg-white/65 px-3 py-2.5">
+        <div className="border-t border-[#353142] bg-[#1a1922] px-3 py-2.5">
           <ol className="space-y-1.5">
             {activity.map((step, index) => {
               const isActive =
@@ -287,12 +292,18 @@ function CopilotWorkspace() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [threadFilter, setThreadFilter] = useState("");
-  const [input, setInput] = useState("");
+  const [input, setInput] = useState(() =>
+    typeof window !== "undefined" ? window.localStorage.getItem("nightshift-copilot-draft") || "" : ""
+  );
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [resolving, setResolving] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [attachUrl, setAttachUrl] = useState("");
+  const [searchSummary, setSearchSummary] = useState("Your search · Preferences");
   const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -339,21 +350,65 @@ function CopilotWorkspace() {
   }
 
   useEffect(() => {
+    getCopilotWorkspace()
+      .then((ws) => {
+        const items = ws.conversations || [];
+        setConversations(items);
+        if (!initialJob) {
+          const target = ws.default_conversation || items[0];
+          if (target) {
+            void openConversation(target);
+          }
+        }
+      })
+      .catch(() => {
+        apiFetch<{ conversations: Conversation[] }>("/api/copilot/conversations")
+          .then((result) => {
+            const items = result.conversations || [];
+            setConversations(items);
+            if (!initialJob && items.length) {
+              void openConversation(items[0]);
+            }
+          })
+          .catch((err) => setError((err as Error).message));
+      });
+
     apiFetch<{ jobs: JobMatch[] }>("/api/jobs")
       .then((result) => setJobs(result.jobs || []))
       .catch((err) => setError((err as Error).message));
-
-    apiFetch<{ conversations: Conversation[] }>("/api/copilot/conversations")
-      .then((result) => {
-        const items = result.conversations || [];
-        setConversations(items);
-        if (!initialJob && items.length) {
-          void openConversation(items[0]);
-        }
-      })
-      .catch((err) => setError((err as Error).message));
     // Initial workspace history loads once on mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("nightshift-copilot-draft", input);
+    }
+  }, [input]);
+
+  useEffect(() => {
+    supabase.auth.getUser().then(({ data }) => {
+      if (!data?.user) return;
+      supabase
+        .from("user_profiles")
+        .select("target_roles, preferred_locations")
+        .eq("user_id", data.user.id)
+        .maybeSingle()
+        .then(({ data: profile }) => {
+          if (!profile) return;
+          const roles = (profile.target_roles as string[]) || [];
+          const locs = (profile.preferred_locations as string[]) || [];
+          const rolePart =
+            roles.length > 1
+              ? `${roles[0]} +${roles.length - 1}`
+              : roles[0] || "Set target roles";
+          const locPart =
+            locs.length > 1
+              ? `${locs[0]} +${locs.length - 1} places`
+              : locs[0] || "Any location";
+          setSearchSummary(`${rolePart} · ${locPart}`);
+        });
+    });
   }, []);
 
   useEffect(() => {
@@ -708,79 +763,82 @@ function CopilotWorkspace() {
   );
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-white">
-      {/* Mobile History Drawer */}
-      {drawerOpen && (
-        <button
-          type="button"
-          aria-label="Close chat history"
-          className="fixed inset-0 z-30 bg-originInk/25 backdrop-blur-[2px] lg:hidden"
-          onClick={() => setDrawerOpen(false)}
-        />
-      )}
-      <aside
-        aria-label="Chat history"
-        className={`${
-          drawerOpen ? "fixed inset-y-0 left-0 z-40 flex w-[290px] max-w-[85vw] bg-[#eff6fc] shadow-2xl" : "hidden"
-        } shrink-0 flex-col border-r border-originMist/60 bg-[#eff6fc] p-4 lg:flex lg:w-[272px]`}
-      >
-        {sidebarBody}
-      </aside>
-
-      {/* Main Executive Chat Studio */}
-      <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-white">
-        {/* Clean Contextual Top Bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-originMist/50 bg-white/95 px-4 sm:px-6">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <button
-              type="button"
-              aria-label="Open chat history"
-              className="rounded-xl border border-originMist/70 bg-white p-2 text-originDeep hover:bg-originCanvas lg:hidden"
-              onClick={() => setDrawerOpen(true)}
-            >
-              <Menu className="h-4 w-4" />
-            </button>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="truncate font-serif text-lg font-normal text-originInk sm:text-xl">
-                  {activeConversation?.title || "Career Copilot"}
-                </h1>
-                {focusedJob && (
-                  <Link
-                    href={`/jobs/${focusedJob.id}`}
-                    className="hidden items-center gap-1.5 rounded-full border border-originMist bg-originCanvas px-2.5 py-0.5 text-[11px] font-medium text-originDeep transition-colors hover:border-originCerulean sm:inline-flex"
-                  >
-                    <Briefcase className="h-3 w-3 shrink-0" />
-                    <span className="max-w-[180px] truncate">
-                      {focusedJob.company}
-                    </span>
-                    <span className="tabular-nums text-originSuccess">
-                      {focusedJob.match_score}%
-                    </span>
-                  </Link>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            <span className="hidden items-center gap-1.5 rounded-full border border-originMist/60 bg-originCanvas/85 px-3 py-1 text-[11px] font-medium text-originSubtle md:inline-flex">
-              <ShieldCheck className="h-3.5 w-3.5 text-originCerulean" />
-              Approval-gated actions
+    <div className="night-panel-shell">
+      {/* Top Bar matching reference: Search summary pill on left, Tracker CTA on right */}
+      <header className="night-panel-header shrink-0">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <Link
+            href="/settings"
+            className="inline-flex min-w-0 items-center gap-2 rounded-full border border-[#363244] bg-[#22212b] px-3.5 py-1.5 text-xs font-medium text-[#e4e1ee] transition-colors hover:border-[#c7f322]/60 hover:text-white"
+          >
+            <Briefcase className="h-3.5 w-3.5 shrink-0 text-[#a78bfa]" />
+            <span className="truncate">
+              {focusedJob
+                ? `${focusedJob.company} · ${focusedJob.title}`
+                : searchSummary}
             </span>
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#8d8998]" />
+          </Link>
+
+          {conversations.length > 1 && (
             <button
               type="button"
-              onClick={newChat}
-              disabled={busy}
-              className="inline-flex items-center gap-1 rounded-full border border-originMist bg-white px-2.5 py-1.5 text-xs font-medium text-originDeep hover:bg-originCanvas disabled:opacity-50 lg:hidden"
+              onClick={() => setDrawerOpen((o) => !o)}
+              className="hidden items-center gap-1.5 rounded-full border border-[#363244] bg-[#22212b] px-3 py-1.5 text-xs font-medium text-[#a9a6b5] hover:text-white sm:inline-flex"
             >
-              <Plus className="h-3.5 w-3.5" />
-              New
+              <MessageSquare className="h-3 w-3" />
+              <span>Threads ({conversations.length})</span>
             </button>
-          </div>
-        </header>
+          )}
+        </div>
 
-        {/* Scrollable Message Viewport */}
+        <div className="flex shrink-0 items-center gap-2">
+          <button
+            type="button"
+            onClick={newChat}
+            disabled={busy}
+            className="inline-flex items-center gap-1 rounded-full border border-[#363244] bg-[#22212b] px-3 py-1.5 text-xs font-medium text-[#d7d2dc] hover:border-[#555068] hover:text-white disabled:opacity-50"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">New chat</span>
+          </button>
+          <Link
+            href="/applications"
+            className="inline-flex items-center gap-1.5 rounded-full bg-[#c7f322] px-3.5 py-1.5 text-xs font-bold text-[#151515] transition-colors hover:bg-[#dcff63]"
+          >
+            <Send className="h-3.5 w-3.5" />
+            <span>Tracker</span>
+          </Link>
+        </div>
+      </header>
+
+      {/* Optional compact thread switcher drawer when user has multiple conversations */}
+      {drawerOpen && (
+        <div className="border-b border-[#2b2835] bg-[#16151d] px-4 py-3">
+          <div className="mx-auto flex max-w-[740px] flex-wrap items-center gap-2">
+            {conversations.slice(0, 8).map((conv) => (
+              <button
+                key={conv.id}
+                type="button"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  void openConversation(conv);
+                }}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  conv.id === conversationId
+                    ? "bg-[#c7f322] text-[#151515] font-semibold"
+                    : "border border-[#363244] bg-[#22212b] text-[#b5b2bf] hover:text-white"
+                }`}
+              >
+                {conv.title || "Workspace chat"}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Main Master Chat Viewport */}
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col bg-[#15151c]">
         <div
           ref={scrollRef}
           onScroll={(event) => {
@@ -793,59 +851,43 @@ function CopilotWorkspace() {
         >
           <div className="mx-auto max-w-[740px] space-y-6">
             {turns.length === 0 && (
-              <div className="mx-auto flex w-full flex-col items-center py-3 text-center sm:py-10">
-                <div className="mb-3.5 flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-originDeep to-originCerulean text-white shadow-[0_10px_24px_-8px_rgba(4,89,145,0.55)] sm:mb-4 sm:h-12 sm:w-12">
-                  <Sparkles className="h-5 w-5" />
-                </div>
-
+              <div className="mx-auto flex w-full flex-col items-start py-12 sm:py-20">
                 {focusedJob && (
                   <Link
                     href={`/jobs/${focusedJob.id}`}
-                    className="mb-3 inline-flex max-w-full items-center gap-2 rounded-full border border-originCerulean/25 bg-originCanvas px-3.5 py-1 text-xs font-medium text-originDeep hover:border-originCerulean"
+                    className="mb-4 inline-flex max-w-full items-center gap-2 rounded-full border border-white/10 bg-[#1b1b24] px-3.5 py-1 text-xs font-medium text-[#e4e1ee] hover:border-[#c7f322]/60"
                   >
-                    <Briefcase className="h-3.5 w-3.5 shrink-0" />
+                    <Briefcase className="h-3.5 w-3.5 shrink-0 text-[#a78bfa]" />
                     <span className="truncate">
-                      Focused on {focusedJob.company} — {focusedJob.title} ({focusedJob.match_score}%)
+                      {focusedJob.company} — {focusedJob.title} ({focusedJob.match_score}%)
                     </span>
                     <ArrowRight className="h-3 w-3 shrink-0" />
                   </Link>
                 )}
 
-                <h2 className="font-serif text-2xl font-normal tracking-tight text-originInk sm:text-4xl">
-                  How can I help with your search?
+                <h2 className="text-xl font-semibold tracking-tight text-[#f4f4f8] sm:text-2xl">
+                  hi, i&apos;m your copilot.
                 </h2>
-                <p className="mt-1.5 max-w-lg text-xs leading-relaxed text-originSubtle sm:mt-2 sm:text-sm">
-                  Query across your matched applications, inspect resume alignment against your Knowledge Base, and prepare tailored responses.
+                <p className="mt-2 max-w-lg text-sm leading-relaxed text-[#a1a1b2]">
+                  i&apos;ll help you find roles, tailor your resume, and keep track of every application. ask naturally below or pick an action.
                 </p>
 
-                <div className="mt-5 grid w-full max-w-2xl gap-2.5 text-left sm:mt-7 sm:grid-cols-2">
-                  {STARTER_PROMPTS.map((item) => {
-                    const Icon = item.icon;
-                    return (
-                      <button
-                        key={item.title}
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void send(item.prompt)}
-                        className="group flex w-full items-start gap-3 rounded-2xl border border-originMist/75 bg-white p-3 text-left shadow-[0_2px_10px_-6px_rgba(11,25,38,0.08)] transition-all hover:-translate-y-0.5 hover:border-originCerulean/45 hover:bg-originCanvas/60 hover:shadow-[0_10px_24px_-14px_rgba(4,89,145,0.28)] disabled:opacity-50 sm:p-3.5"
-                      >
-                        <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-originCanvas text-originDeep ring-1 ring-originMist/60 group-hover:bg-originDeep group-hover:text-white">
-                          <Icon className="h-4 w-4" />
-                        </span>
-                        <div className="min-w-0 flex-1 text-left">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-[13px] font-semibold text-originInk">
-                              {item.title}
-                            </span>
-                            <ArrowRight className="h-3.5 w-3.5 shrink-0 text-originSlate opacity-0 transition-opacity group-hover:opacity-100" />
-                          </div>
-                          <p className="mt-0.5 text-xs leading-snug text-originSubtle">
-                            {item.description}
-                          </p>
-                        </div>
-                      </button>
-                    );
-                  })}
+                <div className="mt-5 flex flex-wrap gap-2">
+                  {[
+                    { label: "Find jobs", prompt: "Find new matching jobs for my search profile." },
+                    { label: "Review a resume", prompt: "Review my current master resume and highlight gaps." },
+                    { label: "Tailor to a job", prompt: focusedJob ? `Tailor my resume for ${focusedJob.company} — ${focusedJob.title}.` : "Tailor my resume for my top matched role." },
+                  ].map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void send(chip.prompt)}
+                      className="rounded-full border border-white/10 bg-[#1b1b24] px-3.5 py-1.5 text-xs font-medium text-[#d7d2dc] hover:border-[#c7f322]/60 hover:text-white disabled:opacity-50"
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
                 </div>
               </div>
             )}
@@ -863,60 +905,59 @@ function CopilotWorkspace() {
                   }
                 >
                   {turn.role === "user" ? (
-                    <div className="max-w-[82%] rounded-2xl rounded-br-md bg-originDeep px-4 py-3 text-white shadow-[0_4px_14px_-6px_rgba(4,89,145,0.45)] sm:max-w-[75%]">
+                    <div className="max-w-[82%] rounded-2xl rounded-br-md border border-[#3c384b] bg-[#2a2736] px-4 py-3 text-[#f5f3fa] sm:max-w-[75%]">
                       <MarkdownRenderer content={turn.text} inverted />
                     </div>
                   ) : (
-                    <div className="w-full">
-                      <div className="mb-2 flex flex-wrap items-center gap-2">
-                        <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-originDeep/10 text-originDeep">
-                          <Sparkles className="h-3.5 w-3.5" />
-                        </span>
-                        <span className="text-xs font-semibold text-originInk">
-                          Copilot
-                        </span>
-                        {turn.jobId && turn.jobId !== jobId && (
-                          <Link
-                            href={`/jobs/${turn.jobId}`}
-                            className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-originMist bg-originCanvas px-2.5 py-0.5 text-[11px] font-medium text-originDeep hover:border-originCerulean hover:underline"
-                          >
-                            <Briefcase className="h-3 w-3 shrink-0" />
-                            <span className="truncate">
-                              {turnJob
-                                ? `${turnJob.company} · ${turnJob.title}`
-                                : "Linked application"}
-                            </span>
-                            {turnJob && (
-                              <span className="tabular-nums text-originSuccess">
-                                {turnJob.match_score}%
+                    <div className="w-full space-y-3">
+                      {turnJob && (
+                        <Link
+                          href={`/jobs/${turnJob.id}`}
+                          className="inline-flex w-full max-w-md items-center gap-3 rounded-2xl border border-[#363244] bg-[#22212b] p-3.5 transition-colors hover:border-[#c7f322]/50"
+                        >
+                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#322c44] text-sm font-extrabold text-[#c7f322]">
+                            {(turnJob.company || "J").charAt(0).toUpperCase()}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2 text-xs text-[#a9a6b5]">
+                              <span className="truncate font-semibold text-[#f5f3fa]">
+                                {turnJob.company}
                               </span>
-                            )}
-                          </Link>
-                        )}
-                      </div>
+                              <span>·</span>
+                              <span className="truncate uppercase">{turnJob.source_ats}</span>
+                            </div>
+                            <div className="truncate text-sm font-semibold text-[#f5f3fa]">
+                              {turnJob.title}
+                            </div>
+                          </div>
+                          <span className="rounded-full bg-[#2c3221] px-2.5 py-0.5 text-[11px] font-bold tabular-nums text-[#c7f322]">
+                            {turnJob.match_score}%
+                          </span>
+                        </Link>
+                      )}
 
-                      <div className="pl-0 sm:pl-8">
+                      <div>
                         <ReasoningTrace
                           activity={turn.activity || []}
                           live={isStreamingTurn}
                         />
 
                         {turn.text ? (
-                          <div className="text-[15px] leading-relaxed text-originInk">
-                            <MarkdownRenderer content={turn.text} />
+                          <div className="text-[15px] leading-relaxed text-[#e8e5f2]">
+                            <MarkdownRenderer content={turn.text} inverted />
                           </div>
                         ) : isStreamingTurn ? (
-                          <div className="inline-flex items-center gap-2 text-xs font-medium text-originSubtle">
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-originCerulean" />
+                          <div className="inline-flex items-center gap-2 text-xs font-medium text-[#a9a6b5]">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#c7f322]" />
                             <span>Composing grounded response…</span>
                           </div>
                         ) : null}
 
                         {turn.proposal && (
-                          <div className="mt-4 overflow-hidden rounded-2xl border border-originCerulean/25 bg-[#f7fafd] text-sm shadow-sm">
-                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-originMist/60 bg-white/80 px-4 py-2.5">
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-originDeep">
-                                <ShieldCheck className="h-4 w-4 text-originCerulean" />
+                          <div className="mt-4 overflow-hidden rounded-2xl border border-[#3a3648] bg-[#211f2a] text-sm">
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#322f3f] bg-[#262331] px-4 py-2.5">
+                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#f5f3fa]">
+                                <ShieldCheck className="h-4 w-4 text-[#c7f322]" />
                                 {turn.proposal.detail ||
                                   (turn.proposal.action === "set_status"
                                     ? `Update stage to "${turn.proposal.payload.status}"`
@@ -925,10 +966,10 @@ function CopilotWorkspace() {
                               <span
                                 className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                                   turn.outcome === "Applied to workspace"
-                                    ? "bg-teal-50 text-originSuccess"
+                                    ? "bg-[#21332a] text-[#9fe6bc]"
                                     : turn.outcome
-                                      ? "bg-originCanvas text-originSubtle"
-                                      : "bg-amber-50 text-originWarn"
+                                      ? "bg-[#2b2836] text-[#a9a6b5]"
+                                      : "bg-[#352c22] text-[#ffd18d]"
                                 }`}
                               >
                                 {turn.outcome || "Pending approval"}
@@ -937,9 +978,9 @@ function CopilotWorkspace() {
 
                             <div className="space-y-3 p-4">
                               {turn.proposal.action === "set_status" && (
-                                <p className="text-xs text-originSubtle">
+                                <p className="text-xs text-[#a9a6b5]">
                                   Target status:{" "}
-                                  <span className="rounded-full bg-white px-2.5 py-0.5 font-semibold capitalize text-originInk ring-1 ring-originMist">
+                                  <span className="rounded-full border border-[#444054] bg-[#2a2736] px-2.5 py-0.5 font-semibold capitalize text-[#f5f3fa]">
                                     {turn.proposal.payload.status}
                                   </span>
                                 </p>
@@ -947,10 +988,10 @@ function CopilotWorkspace() {
 
                               {turn.proposal.action === "save_answer" && (
                                 <div className="space-y-2">
-                                  <p className="text-xs font-semibold text-originInk">
+                                  <p className="text-xs font-semibold text-[#f5f3fa]">
                                     {turn.proposal.payload.question}
                                   </p>
-                                  <div className="whitespace-pre-wrap rounded-xl border border-originMist/60 bg-white p-3 text-xs leading-relaxed text-originInk">
+                                  <div className="whitespace-pre-wrap rounded-xl border border-[#363244] bg-[#191820] p-3 text-xs leading-relaxed text-[#d7d2dc]">
                                     {turn.proposal.payload.answer}
                                   </div>
                                 </div>
@@ -958,39 +999,40 @@ function CopilotWorkspace() {
 
                               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                                 {turn.outcome ? (
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-originInk">
+                                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#f5f3fa]">
                                     {turn.outcome === "Applied to workspace" ? (
-                                      <CheckCircle2 className="h-4 w-4 text-originSuccess" />
+                                      <CheckCircle2 className="h-4 w-4 text-[#9fe6bc]" />
                                     ) : (
-                                      <XCircle className="h-4 w-4 text-originSubtle" />
+                                      <XCircle className="h-4 w-4 text-[#a9a6b5]" />
                                     )}
                                     {turn.outcome}
                                   </span>
                                 ) : (
                                   <div className="flex flex-wrap items-center gap-2">
-                                    <Button
-                                      size="sm"
-                                      variant="filled"
-                                      loading={resolving === turn.proposal.id}
+                                    <button
+                                      type="button"
+                                      disabled={resolving === turn.proposal.id}
                                       onClick={() => resolve(turn.proposal!, true)}
+                                      className="inline-flex items-center gap-1.5 rounded-xl bg-[#c7f322] px-3.5 py-1.5 text-xs font-bold text-[#151515] hover:bg-[#dcff63] disabled:opacity-50"
                                     >
-                                      Approve &amp; Apply
-                                    </Button>
-                                    <Button
-                                      size="sm"
+                                      {resolving === turn.proposal.id ? "Applying…" : "Approve & Apply"}
+                                    </button>
+                                    <button
+                                      type="button"
                                       disabled={Boolean(resolving)}
                                       onClick={() => resolve(turn.proposal!, false)}
+                                      className="inline-flex items-center gap-1.5 rounded-xl border border-[#3f3b4d] bg-[#2a2736] px-3.5 py-1.5 text-xs font-semibold text-[#d7d2dc] hover:text-white disabled:opacity-50"
                                     >
                                       Decline
-                                    </Button>
+                                    </button>
                                   </div>
                                 )}
 
                                 <Link
-                                  className="text-xs font-semibold text-originDeep hover:underline"
+                                  className="text-xs font-semibold text-[#c7f322] hover:underline"
                                   href={`/jobs/${turn.proposal.job_match_id}`}
                                 >
-                                  Open workspace →
+                                  Open job →
                                 </Link>
                               </div>
                             </div>
@@ -1002,11 +1044,11 @@ function CopilotWorkspace() {
                             <button
                               type="button"
                               onClick={() => void copyReply(turn.id, turn.text)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-originSlate hover:bg-originCanvas hover:text-originDeep"
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[#8d8998] hover:bg-[#25232e] hover:text-[#f5f3fa]"
                             >
                               {copiedTurnId === turn.id ? (
                                 <>
-                                  <Check className="h-3 w-3 text-originSuccess" />
+                                  <Check className="h-3 w-3 text-[#9fe6bc]" />
                                   Copied
                                 </>
                               ) : (
@@ -1019,9 +1061,9 @@ function CopilotWorkspace() {
                             {turn.jobId && (
                               <Link
                                 href={`/jobs/${turn.jobId}`}
-                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-originSlate hover:bg-originCanvas hover:text-originDeep"
+                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[#8d8998] hover:bg-[#25232e] hover:text-[#f5f3fa]"
                               >
-                                Workspace →
+                                Job detail →
                               </Link>
                             )}
                           </div>
@@ -1032,16 +1074,15 @@ function CopilotWorkspace() {
                 </div>
               );
             })}
-
           </div>
         </div>
 
-        {/* Floating Two-Zone Executive Composer */}
-        <div className="shrink-0 bg-gradient-to-t from-white via-white/95 to-transparent px-4 pb-4 pt-2 sm:px-8 sm:pb-5">
+        {/* Bottom Persistent Composer matching reference 01 & 14 */}
+        <div className="shrink-0 border-t border-[#282633] bg-[#191820] px-4 pb-4 pt-3 sm:px-8 sm:pb-5">
           {error && (
             <div
               role="alert"
-              className="mx-auto mb-2.5 flex max-w-[740px] items-start justify-between gap-2 rounded-2xl border border-red-200 bg-red-50/95 px-4 py-2.5 text-xs font-medium text-originDanger"
+              className="mx-auto mb-2.5 flex max-w-[740px] items-start justify-between gap-2 rounded-2xl border border-[#5d2d37] bg-[#2a1a1f] px-4 py-2.5 text-xs font-medium text-[#ffb4be]"
             >
               <span className="flex items-start gap-2">
                 <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -1051,24 +1092,100 @@ function CopilotWorkspace() {
                 type="button"
                 aria-label="Dismiss error"
                 onClick={() => setError("")}
-                className="rounded-lg p-0.5 text-originDanger/70 hover:bg-red-100 hover:text-originDanger"
+                className="rounded-lg p-0.5 text-[#ffb4be]/80 hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
+
+          {attachOpen && (
+            <div className="mx-auto mb-2.5 flex max-w-[740px] items-center gap-2 rounded-2xl border border-[#3a3647] bg-[#211f2a] px-3 py-2">
+              <input
+                type="url"
+                value={attachUrl}
+                onChange={(e) => setAttachUrl(e.target.value)}
+                placeholder="Paste a job URL or JD link to import into chat…"
+                className="min-w-0 flex-1 bg-transparent text-xs text-[#f5f3fa] outline-none placeholder:text-[#8d8998]"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (!attachUrl.trim()) return;
+                  const url = attachUrl.trim();
+                  setAttachUrl("");
+                  setAttachOpen(false);
+                  void send(`Import and analyze this job link for me: ${url}`);
+                }}
+                className="rounded-xl bg-[#c7f322] px-3 py-1 text-xs font-bold text-[#151515] hover:bg-[#dcff63]"
+              >
+                Import
+              </button>
+              <button
+                type="button"
+                onClick={() => setAttachOpen(false)}
+                aria-label="Close attach"
+                className="rounded-lg p-1 text-[#8d8998] hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           <form
-            className="mx-auto max-w-[740px] rounded-[20px] border border-originMist bg-white shadow-[0_10px_34px_-14px_rgba(4,89,145,0.22)] transition-shadow focus-within:border-originDeep/50 focus-within:ring-2 focus-within:ring-originDeep/10"
+            className="relative mx-auto max-w-[740px] rounded-[20px] border border-[#3a3647] bg-[#211f2a] shadow-[0_12px_32px_rgba(0,0,0,0.3)] transition-colors focus-within:border-[#c7f322]/60"
             onSubmit={(event) => {
               event.preventDefault();
               void send(input);
             }}
           >
+            {actionsMenuOpen && (
+              <div className="absolute bottom-14 right-3 z-20 w-56 rounded-2xl border border-[#3f3b4f] bg-[#24222f] p-1.5 shadow-2xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActionsMenuOpen(false);
+                    void send("Find new matching jobs for my search profile.");
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[#f5f3fa] hover:bg-[#312d40]"
+                >
+                  <Briefcase className="h-3.5 w-3.5 text-[#c7f322]" />
+                  Find jobs
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActionsMenuOpen(false);
+                    void send("Review my current master resume and highlight gaps.");
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[#f5f3fa] hover:bg-[#312d40]"
+                >
+                  <FileText className="h-3.5 w-3.5 text-[#a78bfa]" />
+                  Review a resume
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActionsMenuOpen(false);
+                    void send(
+                      focusedJob
+                        ? `Tailor my resume for ${focusedJob.company} — ${focusedJob.title}.`
+                        : "Tailor my resume for my top matched role."
+                    );
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[#f5f3fa] hover:bg-[#312d40]"
+                >
+                  <Target className="h-3.5 w-3.5 text-[#9fe6bc]" />
+                  Tailor to a job
+                </button>
+              </div>
+            )}
+
             <textarea
               id="copilot-composer-input"
               name="message"
               ref={textareaRef}
-              aria-label="Ask your copilot"
+              aria-label="Message Copilot"
               rows={1}
               value={input}
               onChange={(event) => setInput(event.target.value)}
@@ -1079,54 +1196,58 @@ function CopilotWorkspace() {
                 }
               }}
               maxLength={8000}
-              placeholder="Ask about a role, resume fit, or application…"
-              className="w-full resize-none bg-transparent px-4 pb-2 pt-3 text-sm leading-relaxed text-originInk outline-none placeholder:text-originSlate"
+              placeholder="Message Copilot…"
+              className="w-full resize-none bg-transparent px-4 pb-2 pt-3 text-sm leading-relaxed text-[#f5f3fa] outline-none placeholder:text-[#8d8998]"
             />
 
-            <div className="flex items-center justify-between gap-2 border-t border-originMist/45 px-3 py-2">
+            <div className="flex items-center justify-between gap-2 border-t border-[#2f2c3a] px-3 py-2">
               <div className="flex min-w-0 items-center gap-2">
-                {focusedJob ? (
-                  <span className="inline-flex max-w-[220px] items-center gap-1 rounded-full bg-originCanvas px-2.5 py-1 text-[11px] font-medium text-originDeep ring-1 ring-originMist/70">
-                    <Briefcase className="h-3 w-3 shrink-0" />
+                <Link
+                  href="/settings"
+                  className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium text-[#a9a6b5] hover:bg-[#2a2736] hover:text-white"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-[#a78bfa]" />
+                  <span>Your search</span>
+                </Link>
+                {focusedJob && (
+                  <span className="inline-flex max-w-[180px] items-center gap-1 rounded-full border border-[#3c384b] bg-[#2a2736] px-2.5 py-0.5 text-[11px] font-medium text-[#f5f3fa]">
                     <span className="truncate">{focusedJob.company}</span>
                     {turns.length === 0 && (
                       <button
                         type="button"
                         aria-label="Clear focused role"
                         onClick={() => setJobId(null)}
-                        className="ml-0.5 rounded-full p-0.5 text-originSlate hover:bg-white hover:text-originInk"
+                        className="rounded-full p-0.5 text-[#a9a6b5] hover:text-white"
                       >
                         <X className="h-3 w-3" />
                       </button>
                     )}
                   </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 rounded-full bg-originCanvas px-2.5 py-1 text-[11px] font-medium text-originSubtle">
-                    <Sparkles className="h-3 w-3 text-originCerulean" />
-                    <span className="tabular-nums">
-                      All {jobs.length} roles
-                    </span>
-                  </span>
                 )}
-                <span className="hidden text-[11px] text-originSlate sm:inline">
-                  Approval required for workspace edits
-                </span>
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
-                {input.length > 6500 && (
-                  <span className="text-[11px] tabular-nums text-originWarn">
-                    {input.length}/8000
-                  </span>
-                )}
-                <span className="hidden text-[11px] text-originSlate md:inline">
-                  Enter to send · Shift+Enter new line
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setActionsMenuOpen((o) => !o)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#3c384b] bg-[#272434] px-3 py-1.5 text-xs font-medium text-[#e4e1ee] hover:border-[#c7f322]/60 hover:text-white"
+                >
+                  <Zap className="h-3.5 w-3.5 text-[#c7f322]" />
+                  <span>Actions</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAttachOpen((o) => !o)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#3c384b] bg-[#272434] px-3 py-1.5 text-xs font-medium text-[#e4e1ee] hover:border-[#a78bfa]/70 hover:text-white"
+                >
+                  <Paperclip className="h-3.5 w-3.5 text-[#a78bfa]" />
+                  <span>Attach</span>
+                </button>
                 <button
                   type="submit"
                   disabled={busy || !input.trim()}
                   aria-label="Send request"
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-originDeep text-white shadow-sm transition-all hover:bg-originCerulean disabled:cursor-not-allowed disabled:opacity-40"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-[#c7f322] text-[#151515] transition-all hover:bg-[#dcff63] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {busy ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -1147,8 +1268,8 @@ export default function CopilotPage() {
   return (
     <Suspense
       fallback={
-        <div className="flex h-dvh w-full items-center justify-center bg-white/85">
-          <Loader2 className="h-6 w-6 animate-spin text-originCerulean" />
+        <div className="flex h-full w-full items-center justify-center bg-[#191820]">
+          <Loader2 className="h-6 w-6 animate-spin text-[#c7f322]" />
         </div>
       }
     >

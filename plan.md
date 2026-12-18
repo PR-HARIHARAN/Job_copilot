@@ -1,5 +1,61 @@
 # Production hardening and efficiency plan
 
+> Product and agent redesign: see [masterplan.md](masterplan.md). The visual references below were captured and are stored locally under `references/`. That folder is ignored by Git because screenshots may contain personal details. The images will not appear in a fresh clone.
+
+## workflow reference appendix
+
+The captures below ground the workflow decisions in [masterplan.md](masterplan.md). They show a historical application and read-only product states. They do not demonstrate a fresh agent run or submission.
+
+### 1. Master chat and follow-up
+
+The master conversation embeds a job, resume choice, application review, outcome, and later role-specific assistance. A persistent composer anchors the page.
+
+![master chat with job and resume choice](references/01-master-chat.jpg)
+
+![chat follow-up with tailored resume card](references/02-chat-followup.jpg)
+
+### 2. Job detail
+
+The job opens as a panel with status, pay, work type, product assessment, requirements, and skills.
+
+![job detail panel](references/03-job-detail.jpg)
+
+![job requirements lower in the panel](references/04-job-detail-lower.jpg)
+
+### 3. Tracker and Picks
+
+The tracker offers board and list views. Picks is an inbox for recommendations; this account had no Picks at capture time.
+
+![tracker board](references/05-tracker-board.jpg)
+
+![tracker list](references/06-tracker-list.jpg)
+
+![empty Picks inbox](references/07-picks.jpg)
+
+### 4. Resume library and review
+
+Original and tailored resumes are separate. Tailored versions show a review state, with a change view and compiled PDF preview.
+
+![tailored resume collection](references/08-resumes-tailored.jpg)
+
+![original resume collection](references/09-resumes-original.jpg)
+
+![compiled tailored PDF preview](references/10-tailored-preview.jpg)
+
+![tailored resume change panel](references/11-resume-changes.jpg)
+
+### 5. Search profile and chat actions
+
+Search preferences cover work, location, pay, and company constraints. The chat action menu starts Find jobs, Review a resume, and Tailor to a job.
+
+![work and location preferences](references/12-search-work.jpg)
+
+![pay and company preferences](references/13-search-pay-company.jpg)
+
+![chat action menu](references/14-chat-actions.jpg)
+
+---
+
 ## Deployment baseline
 
 This project is deployed with the **FastAPI backend on Render** and the **Next.js frontend on Vercel**, as reported by the project owner. The repository contains the corresponding deployment instructions and GitHub Actions cron. This audit did not authenticate to either provider or verify the current production revision, environment variables, database migrations, or live health. Treat those as the first deployment checkpoint, not as assumed facts.

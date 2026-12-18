@@ -73,7 +73,12 @@ export interface CopilotProposal {
 }
 
 export interface CopilotEvent {
-  type: "node" | "tool" | "focus" | "token" | "proposal" | "done" | "error";
+  type: "node" | "tool" | "focus" | "token" | "proposal" | "run.linked" | "job.card" | "done" | "error";
+  conversation_id?: string;
+  turn_id?: string;
+  sequence?: number;
+  run_id?: string;
+  workflow_type?: string;
   job_match_id?: string;
   company?: string;
   title?: string;
@@ -84,7 +89,78 @@ export interface CopilotEvent {
   token?: string;
   sources?: { id: string; title: string }[];
   proposal?: CopilotProposal;
+  job?: import("./supabase").JobMatch;
   error?: string;
+}
+
+export interface ApplicationPacket {
+  id: string;
+  user_id: string;
+  job_match_id: string;
+  resume_id: string | null;
+  answers_snapshot: Array<{ id: string; question: string; answer: string }>;
+  destination_url: string;
+  packet_hash: string;
+  status: "draft" | "ready" | "submitted" | "needs_follow_up" | "not_submitted";
+  approved_at?: string | null;
+  created_at: string;
+}
+
+export async function getCopilotWorkspace(): Promise<{
+  default_conversation: { id: string; title: string; job_match_id: string | null; updated_at: string };
+  conversations: Array<{ id: string; title: string; job_match_id: string | null; created_at?: string; updated_at: string }>;
+  recent_cards: import("./supabase").JobMatch[];
+  active_runs: WorkflowRun[];
+  pending_proposals: CopilotProposal[];
+}> {
+  return apiFetch("/api/copilot/workspace");
+}
+
+export async function getResumeChanges(resumeId: string): Promise<{
+  resume: import("./supabase").ResumeVersion;
+  original: import("./supabase").ResumeVersion | null;
+  change_set: Array<{ section: string; before: string; after: string; evidence: string; confidence: string }>;
+  review_status: string;
+}> {
+  return apiFetch(`/api/resumes/${encodeURIComponent(resumeId)}/changes`);
+}
+
+export async function reviewTailoredResume(
+  resumeId: string,
+  decision: "approve" | "reject"
+): Promise<{ resume: import("./supabase").ResumeVersion }> {
+  return apiFetch(`/api/resumes/${encodeURIComponent(resumeId)}/review`, {
+    method: "POST",
+    body: JSON.stringify({ decision }),
+  });
+}
+
+export async function createApplicationPacket(
+  jobId: string,
+  payload?: { resume_id?: string; destination_url?: string }
+): Promise<{ packet: ApplicationPacket }> {
+  return apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/application-packet`, {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function approveApplicationPacket(
+  packetId: string
+): Promise<{ packet: ApplicationPacket }> {
+  return apiFetch(`/api/application-packets/${encodeURIComponent(packetId)}/approve`, {
+    method: "POST",
+  });
+}
+
+export async function recordApplicationOutcome(
+  packetId: string,
+  payload: { outcome: "submitted" | "not_submitted" | "needs_follow_up"; receipt_url?: string; note?: string }
+): Promise<{ outcome: string; job_status: string }> {
+  return apiFetch(`/api/application-packets/${encodeURIComponent(packetId)}/outcome`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function streamWorkspaceCopilot(

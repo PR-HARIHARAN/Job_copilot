@@ -18,14 +18,20 @@ import {
   Download,
   FileText,
   Eye,
+  X,
 } from "lucide-react";
 import {
   apiFetch,
+  approveApplicationPacket,
+  createApplicationPacket,
   fetchJobResumeSuggestions,
   listWorkflowRuns,
+  recordApplicationOutcome,
   resumeWorkflowRunStream,
+  reviewTailoredResume,
   streamJobChat,
   streamTailorResume,
+  type ApplicationPacket,
   type ChatToolEvent,
   type RenderCVTheme,
   type TailorEvent,
@@ -73,6 +79,9 @@ function JobWorkspace({ id }: { id: string }) {
   const [answers, setAnswers] = useState<ApplicationAnswer[]>([]);
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [mappedResume, setMappedResume] = useState<ResumeVersion | null>(null);
+  const [packet, setPacket] = useState<ApplicationPacket | null>(null);
+  const [packetBusy, setPacketBusy] = useState(false);
+  const [reviewingResume, setReviewingResume] = useState(false);
   const [mobilePane, setMobilePane] = useState<"workspace" | "chat">("workspace");
 
   const [section, setSection] = useState("brief");
@@ -353,43 +362,122 @@ function JobWorkspace({ id }: { id: string }) {
             mobilePane === "workspace" ? "block" : "hidden lg:block"
           }`}
         >
-          <div className="origin-card p-4 sm:p-6">
-          <div className="mb-3 flex items-center justify-between">
-            <span className="origin-btn-mono rounded-full border border-originMist bg-originCanvas px-3 py-1 text-originSlate">
-              {job.company} · {job.source_ats}
-            </span>
-            <span className="tabular-nums rounded-full bg-teal-50 px-3 py-1 font-mono text-xs font-medium text-originSuccess">
-              {job.match_score}% Match
-            </span>
-          </div>
-          <h1 className="font-serif text-2xl font-normal leading-tight tracking-tight text-originInk sm:text-3xl">
-            {job.title}
-          </h1>
-          <p className="mt-1 text-xs font-medium text-originSlate">
-            Compensation: {job.compensation || "Not listed"}
-          </p>
-          <p className="mt-3 text-sm leading-relaxed text-originSubtle">{job.summary}</p>
-          <div className="mt-5 flex flex-wrap items-center gap-2">
-            <Link href={`/copilot?job=${id}`} className="rounded-full bg-originDeep px-5 py-2 text-xs font-semibold text-white">
-              Ask workspace copilot
-            </Link>
-            {/^https?:\/\//i.test(job.url) && <a
-              href={job.url}
-              target="_blank"
-              rel="noreferrer"
-              className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-5 py-2 text-white hover:bg-originCerulean"
+        <div className="origin-card space-y-5 p-4 sm:p-6">
+          <div className="flex items-center justify-between border-b border-[#2b2835] pb-3 text-xs text-[#a9a6b5]">
+            <div className="flex items-center gap-1.5">
+              <Link href="/applications" className="hover:text-white">
+                Tracker
+              </Link>
+              <span>/</span>
+              <span className="font-medium text-[#f5f3fa]">{job.company}</span>
+            </div>
+            <Link
+              href="/copilot"
+              aria-label="Back to Chat"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[#363244] bg-[#211f2a] text-[#a9a6b5] hover:text-white"
             >
-              Apply on {job.source_ats} <ExternalLink className="h-3.5 w-3.5" />
-            </a>}
-            {["new", "saved"].includes(job.status) && <Button size="sm" loading={marking} onClick={markApplied}>Mark applied</Button>}
-            <Link className="text-xs font-semibold text-originDeep underline" href="/applications">Tracker · {job.status}</Link>
+              <X className="h-3.5 w-3.5" />
+            </Link>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#322c44] text-sm font-extrabold text-[#c7f322]">
+                {(job.company || "J").charAt(0).toUpperCase()}
+              </div>
+              <div>
+                <div className="text-sm font-semibold text-[#f5f3fa]">{job.company}</div>
+                <div className="text-xs uppercase text-[#a9a6b5]">
+                  {job.source_ats}
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[#383447] bg-[#22212b] px-3 py-1 text-xs font-medium text-[#9fe6bc]">
+                <span className="h-1.5 w-1.5 rounded-full bg-[#9fe6bc]" />
+                <span className="capitalize">{job.status.replace(/_/g, " ")}</span>
+                <span className="text-[#8d8998]">·</span>
+                <span className="tabular-nums text-[#c7f322]">{job.match_score}%</span>
+              </span>
+              {/^https?:\/\//i.test(job.url) && (
+                <a
+                  href={job.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[#3c384b] bg-[#262331] px-3.5 py-1.5 text-xs font-semibold text-[#f5f3fa] hover:border-[#c7f322]/60"
+                >
+                  Open {job.source_ats} <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <h1 className="text-2xl font-bold leading-tight tracking-tight text-[#f5f3fa] sm:text-3xl">
+              {job.title}
+            </h1>
+            <p className="mt-2 text-sm leading-relaxed text-[#b5b2bf]">{job.summary}</p>
+          </div>
+
+          {/* 3-Column Metadata Strip (Pay | Work | Type) matching reference 03 */}
+          <div className="grid grid-cols-3 divide-x divide-[#2f2c3a] rounded-2xl border border-[#343040] bg-[#211f2a]">
+            <div className="p-3.5">
+              <div className="text-[11px] font-medium text-[#8d8998]">Pay</div>
+              <div className="mt-0.5 truncate text-xs font-semibold text-[#f5f3fa] sm:text-sm">
+                {job.compensation || "Not listed"}
+              </div>
+            </div>
+            <div className="p-3.5">
+              <div className="text-[11px] font-medium text-[#8d8998]">Work</div>
+              <div className="mt-0.5 truncate text-xs font-semibold text-[#f5f3fa] sm:text-sm">
+                Remote / Flexible
+              </div>
+            </div>
+            <div className="p-3.5">
+              <div className="text-[11px] font-medium text-[#8d8998]">Source</div>
+              <div className="mt-0.5 truncate text-xs font-semibold capitalize text-[#f5f3fa] sm:text-sm">
+                {job.source_ats}
+              </div>
+            </div>
+          </div>
+
+          {/* Copilot's Take Assessment Box matching reference 03 */}
+          <div className="rounded-2xl border border-[#463664] bg-[#231d32] p-4">
+            <div className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#372854] text-[#a78bfa]">
+                <Sparkles className="h-3.5 w-3.5" />
+              </span>
+              <div className="space-y-1">
+                <div className="text-xs font-semibold text-[#a78bfa]">Copilot&apos;s take</div>
+                <p className="text-xs leading-relaxed text-[#e4e1ee]">
+                  {job.why_match || job.summary}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <Link
+              href={`/copilot?job=${id}`}
+              className="rounded-full bg-[#c7f322] px-4 py-2 text-xs font-bold text-[#151515] hover:bg-[#dcff63]"
+            >
+              Open in Master Chat
+            </Link>
+            {["new", "saved"].includes(job.status) && (
+              <Button size="sm" loading={marking} onClick={markApplied}>
+                Mark applied
+              </Button>
+            )}
+            <Link className="text-xs font-semibold text-[#c7f322] underline" href="/applications">
+              Tracker · {job.status.replace(/_/g, " ")}
+            </Link>
             <button
               onClick={handleRejectAndDeleteSession}
               disabled={deleting}
-              className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full border border-red-200 bg-red-50 px-4 py-2 text-originDanger hover:bg-originDanger hover:text-white disabled:opacity-50"
+              className="ml-auto inline-flex items-center gap-1.5 rounded-full border border-[#5d2d37] bg-[#2a1a1f] px-3.5 py-1.5 text-xs font-semibold text-[#ffb4be] hover:bg-[#5d2d37] hover:text-white disabled:opacity-50"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              {deleting ? "Deleting..." : "Reject & Delete Session"}
+              {deleting ? "Deleting..." : "Reject & Delete"}
             </button>
           </div>
         </div>
@@ -599,6 +687,144 @@ function JobWorkspace({ id }: { id: string }) {
                   </a>
                 )}
               </div>
+              {mappedResume.change_set && mappedResume.change_set.length > 0 && (
+                <div className="mb-3 space-y-2 rounded-xl border border-originMist/60 bg-originCanvas p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-originInk">
+                      Tailored Changes ({mappedResume.review_status || "needs_review"})
+                    </span>
+                    {mappedResume.review_status !== "approved" && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={reviewingResume}
+                          onClick={async () => {
+                            setReviewingResume(true);
+                            try {
+                              const r = await reviewTailoredResume(mappedResume.id, "approve");
+                              setMappedResume((prev) => (prev ? { ...prev, ...r.resume } : prev));
+                            } finally {
+                              setReviewingResume(false);
+                            }
+                          }}
+                          className="rounded-full bg-originDeep px-3 py-1 text-[11px] font-semibold text-black disabled:opacity-50"
+                        >
+                          Approve Version
+                        </button>
+                        <button
+                          type="button"
+                          disabled={reviewingResume}
+                          onClick={async () => {
+                            setReviewingResume(true);
+                            try {
+                              const r = await reviewTailoredResume(mappedResume.id, "reject");
+                              setMappedResume((prev) => (prev ? { ...prev, ...r.resume } : prev));
+                            } finally {
+                              setReviewingResume(false);
+                            }
+                          }}
+                          className="rounded-full border border-originDanger/40 px-3 py-1 text-[11px] font-semibold text-originDanger disabled:opacity-50"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  {mappedResume.change_set.map((chg, idx) => (
+                    <div key={idx} className="rounded-lg border border-originMist/40 p-2">
+                      <p className="font-semibold text-originDeep">{chg.section}</p>
+                      <p className="text-[11px] text-originSubtle">{chg.evidence}</p>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-originMist/60 bg-originCanvas p-3 text-xs">
+                <div>
+                  <p className="font-semibold text-originInk">
+                    Application Packet {packet ? `(${packet.status})` : ""}
+                  </p>
+                  <p className="text-[11px] text-originSubtle">
+                    Lock your resume + answers before applying externally, then record your confirmed outcome.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={packetBusy}
+                    onClick={async () => {
+                      setPacketBusy(true);
+                      try {
+                        const res = await createApplicationPacket(id, { resume_id: mappedResume.id });
+                        setPacket(res.packet);
+                      } finally {
+                        setPacketBusy(false);
+                      }
+                    }}
+                    className="rounded-full border border-originMist px-3 py-1 text-[11px] font-semibold text-originInk hover:border-originDeep disabled:opacity-50"
+                  >
+                    {packet ? "Refresh Packet" : "Prepare Packet"}
+                  </button>
+                  {packet && packet.status === "draft" && (
+                    <button
+                      type="button"
+                      disabled={packetBusy}
+                      onClick={async () => {
+                        setPacketBusy(true);
+                        try {
+                          const res = await approveApplicationPacket(packet.id);
+                          setPacket(res.packet);
+                          setJob((prev) => (prev ? { ...prev, status: "ready_to_apply" } : prev));
+                        } finally {
+                          setPacketBusy(false);
+                        }
+                      }}
+                      className="rounded-full bg-originDeep px-3 py-1 text-[11px] font-semibold text-black disabled:opacity-50"
+                    >
+                      Approve &amp; Ready
+                    </button>
+                  )}
+                  {packet && packet.status === "ready" && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={packetBusy}
+                        onClick={async () => {
+                          setPacketBusy(true);
+                          try {
+                            const out = await recordApplicationOutcome(packet.id, { outcome: "submitted" });
+                            setPacket((prev) => (prev ? { ...prev, status: "submitted" } : prev));
+                            setJob((prev) => (prev ? { ...prev, status: out.job_status as JobMatch["status"] } : prev));
+                          } finally {
+                            setPacketBusy(false);
+                          }
+                        }}
+                        className="rounded-full bg-originDeep px-3 py-1 text-[11px] font-semibold text-black disabled:opacity-50"
+                      >
+                        Confirm Submitted
+                      </button>
+                      <button
+                        type="button"
+                        disabled={packetBusy}
+                        onClick={async () => {
+                          setPacketBusy(true);
+                          try {
+                            const out = await recordApplicationOutcome(packet.id, { outcome: "needs_follow_up" });
+                            setPacket((prev) => (prev ? { ...prev, status: "needs_follow_up" } : prev));
+                            setJob((prev) => (prev ? { ...prev, status: out.job_status as JobMatch["status"] } : prev));
+                          } finally {
+                            setPacketBusy(false);
+                          }
+                        }}
+                        className="rounded-full border border-originMist px-3 py-1 text-[11px] font-semibold text-originSubtle disabled:opacity-50"
+                      >
+                        Needs Follow-up
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
               {mappedResume.pdf_url ? (
                 <iframe
                   src={mappedResume.pdf_url}
