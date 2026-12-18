@@ -18,6 +18,7 @@ create table if not exists public.resumes (
 
 alter table public.resumes enable row level security;
 
+drop policy if exists "Users can manage own resumes" on public.resumes;
 create policy "Users can manage own resumes"
   on public.resumes for all
   using (auth.uid() = user_id)

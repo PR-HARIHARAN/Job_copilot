@@ -270,3 +270,44 @@ def delete_resume_objects(user_id: str, paths: list[str | None]) -> None:
             supabase.storage.from_("resumes").remove(sb_paths)
         except Exception as exc:
             logger.warning("Supabase storage delete failed: %s", exc)
+
+
+def list_user_resume_objects(user_id: str, limit: int = 100) -> list[str]:
+    """List up to `limit` resume storage paths owned by `user_id` across S3 and Supabase Storage."""
+    bounded = max(1, min(int(limit), 500))
+    paths: list[str] = []
+
+    keys = get_effective_keys(user_id)
+    if is_s3_configured(keys):
+        try:
+            client = build_s3_client(
+                keys.s3_endpoint_url,
+                keys.s3_region,
+                keys.s3_access_key_id,
+                keys.s3_secret_access_key,
+            )
+            resp = client.list_objects_v2(
+                Bucket=keys.s3_bucket.strip(),
+                Prefix=f"{user_id}/",
+                MaxKeys=bounded,
+            )
+            for item in resp.get("Contents") or []:
+                k = item.get("Key") or ""
+                if k.startswith(f"{user_id}/"):
+                    paths.append(f"{_S3_PREFIX}{k}")
+        except Exception as exc:
+            logger.warning("BYOK S3 list_objects_v2 failed for user %s: %s", user_id, exc)
+
+    remaining = max(0, bounded - len(paths))
+    if remaining > 0:
+        supabase = get_supabase()
+        try:
+            items = supabase.storage.from_("resumes").list(path=user_id, options={"limit": remaining}) or []
+            for item in items:
+                name = (item.get("name") or "").strip()
+                if name and not name.startswith("."):
+                    paths.append(f"{user_id}/{name}")
+        except Exception as exc:
+            logger.warning("Supabase storage list failed for user %s: %s", user_id, exc)
+
+    return paths[:bounded]

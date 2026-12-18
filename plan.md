@@ -48,12 +48,14 @@ This plan is for changes to the existing system. Keep the current application av
 
 ## Checkpoint 3 — Correct API and database drift (P1)
 
-- [ ] Remove the duplicate resume extraction and version routes in `backend/app/main.py` (first registrations around lines 445–684; second around 1450–1700). Determine which handler FastAPI currently serves, consolidate behavior, then assert each method/path occurs once in the route table.
-- [ ] Convert `schema.sql` plus v2–v6 ad hoc scripts into ordered, repeatable migrations with a schema version table and staging migration test. Check that the production schema matches the code before deployment.
-- [ ] Add pagination and selective columns to job, chat, resume, and conversation reads. Add indexes for actual `user_id` plus filter/sort patterns; verify with `EXPLAIN ANALYZE` on representative data.
-- [ ] Review deletion consistency across Supabase rows, S3/Supabase files, and Upstash vectors. Reconcile orphaned objects and stale vectors with a bounded maintenance job.
+**Status:** Code, ordered migration manifest (`supabase/migrations/manifest.json`), `migration_v9_indexes_schema_versions.sql`, pagination/selective reads, and orphan reconciliation implemented and unit-tested; live staging Postgres replay (`verify_migrations.py --apply`) and `EXPLAIN ANALYZE` run pending staging `DATABASE_URL`.
 
-**Gate:** Route uniqueness test, migration replay, cross-tenant DB tests, and query-plan checks pass on staging data.
+- [x] Remove the duplicate resume extraction and version routes in `backend/app/main.py` and assert each `(method, path)` occurs once in the FastAPI route table (`test_fastapi_route_uniqueness`).
+- [ ] **[Manifest & verifier ready; live staging replay pending]** Convert `schema.sql` plus `v2`–`v9` scripts into an ordered, idempotent migration sequence (`supabase/migrations/manifest.json`), guarded policies on `v2`/`v5`/`v6`, `public.schema_migrations` version table (`migration_v9_indexes_schema_versions.sql`), and `backend/scripts/verify_migrations.py` (`test_ordered_migration_manifest_and_repeatable_guards`).
+- [ ] **[Pagination, selective columns & indexes ready; live EXPLAIN ANALYZE pending]** Added `limit`/`offset` pagination and selective columns on `GET /api/jobs` (omits `jd_markdown` unless `include_jd=true`), `GET /api/jobs/{job_id}` (paginated `chat_messages`), `GET /api/resumes`, and `GET /api/copilot/conversations` (`test_paginated_selective_reads_for_jobs_resumes_and_conversations`), plus composite `user_id` filter/sort indexes in `migration_v9_indexes_schema_versions.sql` and `schema.sql`.
+- [ ] **[Reconciliation job & endpoints ready; live sweep pending]** Audited Storage/DB/Upstash deletion paths and added bounded orphan reconciliation (`backend/app/services/maintenance.py`, `list_user_resume_objects` in `object_storage.py`, `backend/scripts/reconcile_orphans.py`, `POST /api/cron/reconcile`, and `POST /api/maintenance/reconcile`) (`test_orphan_reconciliation_sweeps_unreferenced_storage_and_stale_vectors`).
+
+**Gate:** Local checks pass (`cd backend && uv run python scripts/verify_migrations.py`; `cd backend && uv run pytest -v`: 45 passed). Run `verify_migrations.py --apply`, `EXPLAIN (ANALYZE, BUFFERS)` on staging data, and cross-tenant DB verification to close the Checkpoint 3 staging gate.
 
 ## Checkpoint 4 — Reduce graph latency and spend (P1)
 

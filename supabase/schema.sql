@@ -549,3 +549,36 @@ $$;
 
 revoke all on function public.claim_next_workflow_run(text, int) from public, anon, authenticated;
 grant execute on function public.claim_next_workflow_run(text, int) to service_role;
+
+-- 12. Schema migration tracking and composite query indexes (v9)
+create table if not exists public.schema_migrations (
+  version text primary key,
+  filename text not null,
+  checksum text not null default '',
+  applied_at timestamptz not null default now()
+);
+
+alter table public.schema_migrations enable row level security;
+revoke all on public.schema_migrations from public, anon, authenticated;
+grant all on public.schema_migrations to service_role;
+
+create index if not exists job_matches_user_status_created_idx
+  on public.job_matches (user_id, status, created_at desc);
+
+create index if not exists job_matches_user_ats_created_idx
+  on public.job_matches (user_id, source_ats, created_at desc);
+
+create index if not exists job_matches_user_score_created_idx
+  on public.job_matches (user_id, match_score desc, created_at desc);
+
+create index if not exists app_answers_user_job_idx
+  on public.application_answers (user_id, job_match_id, updated_at desc);
+
+create index if not exists chat_messages_user_job_created_idx
+  on public.chat_messages (user_id, job_match_id, created_at asc);
+
+create index if not exists digest_logs_user_sent_idx
+  on public.digest_logs (user_id, sent_at desc);
+
+create index if not exists resumes_user_job_created_idx
+  on public.resumes (user_id, job_match_id, created_at desc);

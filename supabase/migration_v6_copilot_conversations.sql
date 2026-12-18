@@ -11,6 +11,7 @@ create index if not exists copilot_conversations_recent_idx
   on public.copilot_conversations (user_id, updated_at desc);
 
 alter table public.copilot_conversations enable row level security;
+drop policy if exists "Users can read own copilot conversations" on public.copilot_conversations;
 create policy "Users can read own copilot conversations"
   on public.copilot_conversations for select using (auth.uid() = user_id);
 

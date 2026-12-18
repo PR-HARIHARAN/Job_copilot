@@ -1,0 +1,13 @@
+{
+  "migrations": [
+    { "version": "0001", "file": "schema.sql", "description": "Base tables, RLS policies, and pgvector match_kb_chunks" },
+    { "version": "0002", "file": "migration_v2_resumes_locations.sql", "description": "Preferred locations and resumes table" },
+    { "version": "0003", "file": "migration_v3_job_resumes.sql", "description": "Tailored resume mapping and resume_suggestions" },
+    { "version": "0004", "file": "migration_v4_user_api_keys.sql", "description": "Encrypted per-user BYOK user_api_keys" },
+    { "version": "0005", "file": "migration_v5_copilot_proposals.sql", "description": "Copilot proposals, messages, and resolve_copilot_proposal RPC" },
+    { "version": "0006", "file": "migration_v6_copilot_conversations.sql", "description": "Copilot conversations and message activity" },
+    { "version": "0007", "file": "migration_v7_security_hardening.sql", "description": "Encrypted GitHub tokens, OAuth state table, key metadata view, ownership triggers" },
+    { "version": "0008", "file": "migration_v8_durable_runs.sql", "description": "Durable workflow_runs, workflow_run_events, lease RPC, idempotency constraints" },
+    { "version": "0009", "file": "migration_v9_indexes_schema_versions.sql", "description": "schema_migrations table and composite query indexes" }
+  ]
+}

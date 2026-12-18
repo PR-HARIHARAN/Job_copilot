@@ -24,6 +24,7 @@ create index if not exists copilot_messages_user_created_idx
 
 alter table public.copilot_messages enable row level security;
 
+drop policy if exists "Users can read own copilot messages" on public.copilot_messages;
 create policy "Users can read own copilot messages"
   on public.copilot_messages for select using (auth.uid() = user_id);
 
@@ -32,6 +33,7 @@ create index if not exists copilot_proposals_user_pending_idx
 
 alter table public.copilot_proposals enable row level security;
 
+drop policy if exists "Users can read own copilot proposals" on public.copilot_proposals;
 create policy "Users can read own copilot proposals"
   on public.copilot_proposals for select
   using (auth.uid() = user_id);

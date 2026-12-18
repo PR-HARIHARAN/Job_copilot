@@ -36,6 +36,7 @@ from app.services.rendercv_builder import (
     structured_cv_to_text,
 )
 from app.services.embeddings import embed_document
+from app.services.maintenance import reconcile_orphans_batch, reconcile_user_orphans
 from app.services.object_storage import (
     create_resume_signed_url,
     delete_resume_objects,
@@ -388,6 +389,38 @@ def list_cron_runs(
     return {"runs": rows}
 
 
+@app.post("/api/cron/reconcile")
+def run_orphan_reconciliation_cron(
+    request: Request,
+    dry_run: bool = False,
+    max_users: int = 20,
+    max_items_per_user: int = 100,
+    authorization: str | None = Header(default=None),
+):
+    """Bounded maintenance endpoint to sweep orphaned resume objects and stale vectors."""
+    check_rate_limit(f"cron_reconcile:ip:{get_client_ip(request)}", 10, 60)
+    cfg = get_settings()
+    expected = f"Bearer {cfg.CRON_SECRET}" if cfg.CRON_SECRET else ""
+    if not cfg.CRON_SECRET or not authorization or not secrets.compare_digest(authorization, expected):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid CRON_SECRET")
+    return reconcile_orphans_batch(
+        max_users=max_users,
+        max_items_per_user=max_items_per_user,
+        dry_run=dry_run,
+    )
+
+
+@app.post("/api/maintenance/reconcile")
+def reconcile_current_user_orphans(
+    request: Request,
+    dry_run: bool = False,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Allow an authenticated user to reconcile their own orphaned Storage objects and stale vectors."""
+    enforce_user_rate_limit(request, user_id, "reconcile", 5, window_seconds=300)
+    return reconcile_user_orphans(user_id=user_id, max_items=100, dry_run=dry_run)
+
+
 @app.get("/api/runs")
 def get_user_workflow_runs(
     workflow_type: str | None = None,
@@ -646,21 +679,36 @@ class TailorLatexRequest(BaseModel):
 
 
 @app.get("/api/resumes")
-def list_resumes(user_id: str = Depends(get_current_user_id)):
-    """List all saved resume versions for the current user with signed Storage URLs."""
+def list_resumes(
+    limit: int = 50,
+    offset: int = 0,
+    user_id: str = Depends(get_current_user_id),
+):
+    """List paginated saved resume versions for the current user with signed Storage URLs."""
+    page_limit = max(1, min(limit, 100))
+    page_offset = max(0, offset)
     supabase = get_supabase()
     resp = (
         supabase.table("resumes")
-        .select("*")
+        .select(
+            "id, user_id, job_match_id, run_id, name, pdf_storage_path, tex_storage_path, "
+            "latex_content, extracted_text, is_active, created_at, updated_at"
+        )
         .eq("user_id", user_id)
         .order("is_active", desc=True)
         .order("created_at", desc=True)
+        .range(page_offset, page_offset + page_limit - 1)
         .execute()
     )
     rows = resp.data or []
     for row in rows:
         row["pdf_url"] = create_resume_signed_url(user_id, row.get("pdf_storage_path"), 3600)
-    return {"resumes": rows}
+    return {
+        "resumes": rows,
+        "limit": page_limit,
+        "offset": page_offset,
+        "has_more": len(rows) == page_limit,
+    }
 
 
 @app.post("/api/resumes")
@@ -830,14 +878,27 @@ def list_jobs(
     status_filter: str | None = None,
     source_ats: str | None = None,
     min_score: int | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    include_jd: bool = False,
     user_id: str = Depends(get_current_user_id),
 ):
+    page_limit = max(1, min(limit, 100))
+    page_offset = max(0, offset)
+    cols = (
+        "id, user_id, url, source_ats, company, title, compensation, match_score, "
+        "missing_keywords, summary, status, applied_at, notes, created_at"
+    )
+    if include_jd:
+        cols = f"{cols}, jd_markdown, resume_suggestions"
+
     supabase = get_supabase()
     query = (
         supabase.table("job_matches")
-        .select("*")
+        .select(cols)
         .eq("user_id", user_id)
         .order("created_at", desc=True)
+        .range(page_offset, page_offset + page_limit - 1)
     )
     if status_filter:
         query = query.eq("status", status_filter)
@@ -847,15 +908,31 @@ def list_jobs(
         query = query.gte("match_score", min_score)
 
     resp = query.execute()
-    return {"jobs": resp.data or []}
+    rows = resp.data or []
+    return {
+        "jobs": rows,
+        "limit": page_limit,
+        "offset": page_offset,
+        "has_more": len(rows) == page_limit,
+    }
 
 
 @app.get("/api/jobs/{job_id}")
-def get_job_detail(job_id: str, user_id: str = Depends(get_current_user_id)):
+def get_job_detail(
+    job_id: str,
+    messages_limit: int = 100,
+    messages_offset: int = 0,
+    user_id: str = Depends(get_current_user_id),
+):
+    msg_limit = max(1, min(messages_limit, 200))
+    msg_offset = max(0, messages_offset)
     supabase = get_supabase()
     job_resp = (
         supabase.table("job_matches")
-        .select("*")
+        .select(
+            "id, user_id, url, source_ats, company, title, compensation, jd_markdown, "
+            "match_score, missing_keywords, resume_suggestions, summary, status, applied_at, notes, created_at"
+        )
         .eq("id", job_id)
         .eq("user_id", user_id)
         .single()
@@ -866,22 +943,28 @@ def get_job_detail(job_id: str, user_id: str = Depends(get_current_user_id)):
 
     answers_resp = (
         supabase.table("application_answers")
-        .select("*")
+        .select("id, job_match_id, user_id, question, draft_answer, final_answer, updated_at")
         .eq("job_match_id", job_id)
         .eq("user_id", user_id)
+        .order("updated_at", desc=False)
+        .limit(100)
         .execute()
     )
     chat_resp = (
         supabase.table("chat_messages")
-        .select("*")
+        .select("id, job_match_id, user_id, role, content, created_at")
         .eq("job_match_id", job_id)
         .eq("user_id", user_id)
         .order("created_at", desc=False)
+        .range(msg_offset, msg_offset + msg_limit - 1)
         .execute()
     )
     mapped_resp = (
         supabase.table("resumes")
-        .select("*")
+        .select(
+            "id, user_id, job_match_id, run_id, name, pdf_storage_path, tex_storage_path, "
+            "latex_content, extracted_text, is_active, created_at, updated_at"
+        )
         .eq("job_match_id", job_id)
         .eq("user_id", user_id)
         .order("created_at", desc=True)
@@ -894,11 +977,13 @@ def get_job_detail(job_id: str, user_id: str = Depends(get_current_user_id)):
             user_id, mapped_resume["pdf_storage_path"], 3600
         )
 
+    messages = chat_resp.data or []
     return {
         "job": job_resp.data,
         "answers": answers_resp.data or [],
-        "messages": chat_resp.data or [],
+        "messages": messages,
         "mapped_resume": mapped_resume,
+        "has_more_messages": len(messages) == msg_limit,
     }
 
 
@@ -1551,11 +1636,30 @@ async def stream_github_project_import(
 
 # --- Workspace copilot ---
 @app.get("/api/copilot/conversations")
-def list_copilot_conversations(user_id: str = Depends(get_current_user_id)):
-    rows = (get_supabase().table("copilot_conversations")
-            .select("id,title,job_match_id,created_at,updated_at")
-            .eq("user_id", user_id).order("updated_at", desc=True).limit(100).execute().data or [])
-    return {"conversations": rows}
+def list_copilot_conversations(
+    limit: int = 50,
+    offset: int = 0,
+    user_id: str = Depends(get_current_user_id),
+):
+    page_limit = max(1, min(limit, 100))
+    page_offset = max(0, offset)
+    rows = (
+        get_supabase()
+        .table("copilot_conversations")
+        .select("id,title,job_match_id,created_at,updated_at")
+        .eq("user_id", user_id)
+        .order("updated_at", desc=True)
+        .range(page_offset, page_offset + page_limit - 1)
+        .execute()
+        .data
+        or []
+    )
+    return {
+        "conversations": rows,
+        "limit": page_limit,
+        "offset": page_offset,
+        "has_more": len(rows) == page_limit,
+    }
 
 
 @app.post("/api/copilot/conversations")
