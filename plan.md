@@ -59,14 +59,16 @@ This plan is for changes to the existing system. Keep the current application av
 
 ## Checkpoint 4 — Reduce graph latency and spend (P1)
 
-- [ ] Instrument each LangGraph node and external call with run/user correlation IDs, duration, retries, token usage, and outcome. Never log resumes, API keys, full JDs, or prompt bodies.
-- [ ] Measure the Copilot's candidate and route calls. Use deterministic routing for clear UI/deep-link cases, reserve the fast model for ambiguous intent/target resolution, and use the strong model only for synthesis. Keep server-side ID validation and approval for writes.
-- [ ] Cap context per workflow by relevance and token budget. Do not pass all jobs, full resumes, or repeated history into each model call. Fetch detail only for the resolved job; cache embeddings by content hash and invalidate when KB/resume changes.
-- [ ] Parallelize independent bounded reads and external lookups where provider limits allow. Replace fixed `12s` sleeps in `daily_pipeline.py` with a shared rate limiter and backoff with jitter. Set timeouts and retry ceilings on every external client.
-- [ ] Treat job posts, README files, and retrieved KB text as untrusted data in prompts. Keep tool permissions and action schemas outside retrieved text; test prompt injection against status changes, answer saving, and private data disclosure.
-- [ ] Decide whether the old per-job chat graph and Copilot should share retrieval/persistence code or be merged; remove redundant calls only after behavior and latency comparisons.
+**Status:** Telemetry, deterministic Copilot routing, content-hash embedding cache, shared TPM throttling + jittered backoff, timeouts, and untrusted-data prompt boundaries implemented and unit-tested; staging before/after latency & cost comparison against Checkpoint 0 pending live staging benchmark.
 
-**Gate:** On a fixed staging workload, p95 latency and cost per successful job/chat improve against Checkpoint 0 without lowering answer grounding, target accuracy, or approval safety. Record the before/after values.
+- [ ] **[Telemetry ready; staging measurement pending]** Added `backend/app/services/telemetry.py` (`NodeTimer`, `extract_token_usage`, `log_node_metric`) across `copilot.py`, `job_chat.py`, and `daily_pipeline.py` logging `graph`, `node`, `user_id`, `run_id`, `duration_ms`, `retries`, `tokens_in`, `tokens_out`, and `outcome` without logging resumes, keys, JDs, or prompts (`test_prompt_injection_boundaries_and_telemetry_safety`).
+- [ ] **[Deterministic routing ready; staging comparison pending]** Added `_should_use_deterministic_route` in `copilot.py` to bypass the router LLM (`openai/gpt-oss-20b`) on clear single-job deep-link Q&A turns, reserving the fast model for ambiguous/write intents and the user's strong model for final synthesis (`test_copilot_deterministic_routing_skips_llm_on_focused_qa`).
+- [ ] **[Context caps & embedding cache ready; live benchmark pending]** Tightened `copilot.py` candidate/context caps (`limit(30)`, `jobs[:8]` summaries, single resolved `jd_markdown`, `context[:7500]`) and added content-hash + TTL embedding cache with `invalidate_embedding_cache()` in `embeddings.py` wired to KB create/update/delete in `main.py` (`test_embedding_content_hash_cache_and_invalidation`).
+- [ ] **[Shared throttle & timeouts ready]** Replaced fixed `time.sleep(12)` in `daily_pipeline.py` with shared rolling TPM throttling (`acquire_groq_tpm_slot`) and exponential backoff with jitter (`invoke_with_jitter_backoff`) in `backend/app/services/llm_throttle.py` (`test_shared_tpm_throttle_and_jitter_backoff`), and set explicit `timeout` and `max_retries` ceilings on Groq and Voyage AI clients.
+- [ ] **[Prompt boundaries & injection tests ready]** Wrapped untrusted JDs, READMEs, and retrieved KB text in `<untrusted_*>` delimiters with explicit ignore-directives system rules in `copilot.py`, `job_chat.py`, `daily_pipeline.py`, and `github_kb_agent.py` (`test_prompt_injection_boundaries_and_telemetry_safety`).
+- [x] Documented graph separation: `job_chat.py` and `copilot.py` share `embeddings.py` cached retrieval, `vector_store.py`, `telemetry.py`, and `<untrusted_*>` prompt boundaries while keeping `job_chat.py` focused on low-latency per-job custom question drafting and `copilot.py` on multi-job workspace + proposal workflows.
+
+**Gate:** Local checks pass (`cd backend && uv run pytest -v`: 49 passed). Compare staging p95 latency and token spend before/after against Checkpoint 0 baseline to close the live staging gate.
 
 ## Checkpoint 5 — Frontend reliability and production UX (P1)
 

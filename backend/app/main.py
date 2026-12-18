@@ -35,7 +35,7 @@ from app.services.rendercv_builder import (
     serialize_master_cv,
     structured_cv_to_text,
 )
-from app.services.embeddings import embed_document
+from app.services.embeddings import embed_document, invalidate_embedding_cache
 from app.services.maintenance import reconcile_orphans_batch, reconcile_user_orphans
 from app.services.object_storage import (
     create_resume_signed_url,
@@ -1220,6 +1220,7 @@ def create_kb_item(
             detail="Failed to store Knowledge Base item in Upstash Vector. Check your Upstash and Voyage keys.",
         )
 
+    invalidate_embedding_cache()
     return {
         "item": {
             "id": item_id,
@@ -1284,6 +1285,7 @@ def update_kb_item(
             detail="Failed to update Knowledge Base item in Upstash Vector.",
         )
 
+    invalidate_embedding_cache()
     return {
         "item": {
             "id": item_id,
@@ -1307,6 +1309,7 @@ def delete_kb_item(item_id: str, user_id: str = Depends(get_current_user_id)):
         user_id,
         [item_id],
     )
+    invalidate_embedding_cache()
     return {"deleted": True}
 
 
