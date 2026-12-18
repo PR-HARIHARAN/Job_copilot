@@ -2,6 +2,8 @@ import logging
 from typing import Any
 import httpx
 
+from app.services.url_guard import validate_upstash_url
+
 logger = logging.getLogger(__name__)
 
 
@@ -12,7 +14,8 @@ def _normalize_creds(url: str, token: str) -> tuple[str, str]:
         raise RuntimeError(
             "Upstash Vector credentials are not configured. Add UPSTASH_VECTOR_REST_URL and UPSTASH_VECTOR_REST_TOKEN in Settings."
         )
-    return clean_url, clean_token
+    safe_url = validate_upstash_url(clean_url)
+    return safe_url, clean_token
 
 
 def _headers(token: str) -> dict[str, str]:

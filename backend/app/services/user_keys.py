@@ -1,15 +1,19 @@
 import base64
 import hashlib
 import logging
+import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 import httpx
 
 from app.config import get_settings
 from app.db import get_supabase
+from app.services.url_guard import validate_upstash_url, normalize_and_validate_s3_endpoint
 
 logger = logging.getLogger(__name__)
+
+_EPHEMERAL_DEV_SECRET: str = secrets.token_urlsafe(32)
 
 VALID_KEY_FIELDS = (
     "groq_api_key",
@@ -118,15 +122,26 @@ class UserRuntimeKeys:
     using_user_keys: bool = False
 
 
-def _get_fernet() -> Fernet:
-    settings = get_settings()
-    raw_secret = (
-        settings.API_KEY_ENCRYPTION_SECRET
-        or settings.SUPABASE_SERVICE_ROLE_KEY
-        or "job-copilot-local-dev-key"
-    )
+def _fernet_from_secret(raw_secret: str) -> Fernet:
     digest = hashlib.sha256(raw_secret.encode("utf-8")).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _get_fernet() -> MultiFernet | Fernet:
+    settings = get_settings()
+    primary = (settings.API_KEY_ENCRYPTION_SECRET or "").strip()
+    if settings.is_production and len(primary) < 16:
+        raise RuntimeError(
+            "API_KEY_ENCRYPTION_SECRET (minimum 16 characters) is mandatory outside local development."
+        )
+    if not primary:
+        primary = (settings.SUPABASE_SERVICE_ROLE_KEY or "").strip() or _EPHEMERAL_DEV_SECRET
+
+    primary_fernet = _fernet_from_secret(primary)
+    previous = (settings.API_KEY_ENCRYPTION_PREVIOUS_SECRET or "").strip()
+    if previous and previous != primary:
+        return MultiFernet([primary_fernet, _fernet_from_secret(previous)])
+    return primary_fernet
 
 
 def encrypt_secret(plaintext: str) -> str:
@@ -342,19 +357,28 @@ def upsert_user_keys(user_id: str, payload: dict) -> dict:
     if payload.get("groq_model") is not None and payload["groq_model"].strip():
         record["groq_model"] = payload["groq_model"].strip()
     if payload.get("upstash_vector_rest_url") is not None:
-        record["upstash_vector_rest_url"] = payload["upstash_vector_rest_url"].strip().rstrip("/")
+        clean_upstash = payload["upstash_vector_rest_url"].strip().rstrip("/")
+        if clean_upstash:
+            clean_upstash = validate_upstash_url(clean_upstash)
+        record["upstash_vector_rest_url"] = clean_upstash
     if payload.get("email_provider") in ("smtp", "resend"):
         record["email_provider"] = payload["email_provider"]
     if payload.get("smtp_email") is not None:
-        record["smtp_email"] = payload["smtp_email"].strip()
+        record["smtp_email"] = payload["smtp_email"].strip()[:320]
     if payload.get("from_email") is not None:
-        record["from_email"] = payload["from_email"].strip()
+        record["from_email"] = payload["from_email"].strip()[:320]
     if payload.get("s3_endpoint_url") is not None:
-        record["s3_endpoint_url"] = payload["s3_endpoint_url"].strip().rstrip("/")
+        clean_s3 = payload["s3_endpoint_url"].strip().rstrip("/")
+        if clean_s3:
+            clean_s3 = normalize_and_validate_s3_endpoint(clean_s3)
+        record["s3_endpoint_url"] = clean_s3
     if payload.get("s3_bucket") is not None:
-        record["s3_bucket"] = payload["s3_bucket"].strip()
+        record["s3_bucket"] = payload["s3_bucket"].strip()[:128]
     if payload.get("s3_region") is not None:
-        record["s3_region"] = payload["s3_region"].strip() or "auto"
+        record["s3_region"] = (payload["s3_region"].strip() or "auto")[:64]
+
+    if "github_token_enc" in existing:
+        record["github_token_enc"] = existing.get("github_token_enc", "")
 
     try:
         supabase.table("user_api_keys").upsert(record).execute()
@@ -367,6 +391,7 @@ def upsert_user_keys(user_id: str, payload: dict) -> dict:
             "s3_region",
             "s3_access_key_id_enc",
             "s3_secret_access_key_enc",
+            "github_token_enc",
         )
         missing = [c for c in optional_cols if c in err_str]
         if missing:
@@ -385,7 +410,7 @@ def fetch_available_groq_models(api_key: str) -> dict:
     if not clean_key:
         raise ValueError("Enter your Groq API key first so we can check your available models.")
 
-    with httpx.Client(timeout=10.0) as client:
+    with httpx.Client(timeout=10.0, follow_redirects=False) as client:
         resp = client.get(
             "https://api.groq.com/openai/v1/models",
             headers={"Authorization": f"Bearer {clean_key}"},
@@ -467,7 +492,7 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
             return {"ok": False, "provider": "groq", "message": "Enter a Groq API key first."}
         model_info = fetch_available_groq_models(key)
         selected_model = (ov.get("groq_model") or "").strip() or (row.get("groq_model") or "").strip() or model_info["recommended_model"]
-        with httpx.Client(timeout=12.0) as client:
+        with httpx.Client(timeout=12.0, follow_redirects=False) as client:
             chat_resp = client.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -513,7 +538,7 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
         token, _source = _pick("apify_api_token", "apify_api_token_enc")
         if not token:
             return {"ok": False, "provider": "apify", "message": "Enter an Apify API token first."}
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=10.0, follow_redirects=False) as client:
             resp = client.get(
                 "https://api.apify.com/v2/users/me",
                 headers={"Authorization": f"Bearer {token}"},
@@ -530,7 +555,7 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
         key, _source = _pick("tavily_api_key", "tavily_api_key_enc")
         if not key:
             return {"ok": False, "provider": "tavily", "message": "Enter a Tavily API key first."}
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=10.0, follow_redirects=False) as client:
             resp = client.get(
                 "https://api.tavily.com/usage",
                 headers={"Authorization": f"Bearer {key}"},
@@ -549,7 +574,7 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
         key, _source = _pick("voyage_api_key", "voyage_api_key_enc")
         if not key:
             return {"ok": False, "provider": "voyage", "message": "Enter a Voyage AI API key first."}
-        with httpx.Client(timeout=12.0) as client:
+        with httpx.Client(timeout=12.0, follow_redirects=False) as client:
             resp = client.post(
                 "https://api.voyageai.com/v1/embeddings",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -569,9 +594,11 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
         url = url.rstrip("/")
         if not url or not token:
             return {"ok": False, "provider": "upstash", "message": "Enter both your Upstash Vector URL and REST Token first."}
-        if not url.startswith(("https://", "http://")):
-            return {"ok": False, "provider": "upstash", "message": "Upstash Vector URL should start with https://..."}
-        with httpx.Client(timeout=10.0) as client:
+        try:
+            url = validate_upstash_url(url)
+        except ValueError as exc:
+            return {"ok": False, "provider": "upstash", "message": str(exc)}
+        with httpx.Client(timeout=10.0, follow_redirects=False) as client:
             resp = client.get(
                 f"{url}/info",
                 headers={"Authorization": f"Bearer {token}"},
@@ -617,7 +644,7 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
         from_email = (ov.get("from_email") or "").strip() or (row.get("from_email") or "").strip() or "Job Copilot <onboarding@resend.dev>"
         if not key:
             return {"ok": False, "provider": "resend", "message": "Enter a Resend API key first."}
-        with httpx.Client(timeout=10.0) as client:
+        with httpx.Client(timeout=10.0, follow_redirects=False) as client:
             resp = client.get(
                 "https://api.resend.com/domains",
                 headers={"Authorization": f"Bearer {key}"},
@@ -760,3 +787,63 @@ def clear_user_key(user_id: str, key_name: str) -> dict:
         }
     ).eq("user_id", user_id).execute()
     return get_user_keys_status(user_id)
+
+
+def get_saved_github_credentials(user_id: str) -> tuple[str, str]:
+    """Read GitHub username from user_profiles and encrypted GitHub token from user_api_keys."""
+    supabase = get_supabase()
+    username = ""
+    try:
+        prof = (
+            supabase.table("user_profiles")
+            .select("github_username")
+            .eq("user_id", user_id)
+            .maybe_single()
+            .execute()
+        )
+        username = ((prof.data or {}).get("github_username") or "").strip()
+    except Exception:
+        username = ""
+
+    row = _fetch_raw_row(user_id)
+    token = decrypt_secret(row.get("github_token_enc", ""))
+    return username, token
+
+
+def save_saved_github_credentials(user_id: str, username: str, token: str | None = None) -> None:
+    """Persist GitHub username to user_profiles and encrypt GitHub token in user_api_keys."""
+    supabase = get_supabase()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    supabase.table("user_profiles").update(
+        {
+            "github_username": (username or "").strip()[:120],
+            "updated_at": now_iso,
+        }
+    ).eq("user_id", user_id).execute()
+
+    if token is not None and token.strip():
+        supabase.table("user_api_keys").upsert(
+            {
+                "user_id": user_id,
+                "github_token_enc": encrypt_secret(token),
+                "updated_at": now_iso,
+            }
+        ).execute()
+
+
+def clear_saved_github_credentials(user_id: str) -> None:
+    """Clear GitHub username and encrypted GitHub token."""
+    supabase = get_supabase()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        supabase.table("user_profiles").update(
+            {"github_username": "", "updated_at": now_iso}
+        ).eq("user_id", user_id).execute()
+    except Exception:
+        pass
+    try:
+        supabase.table("user_api_keys").update(
+            {"github_token_enc": "", "updated_at": now_iso}
+        ).eq("user_id", user_id).execute()
+    except Exception:
+        pass

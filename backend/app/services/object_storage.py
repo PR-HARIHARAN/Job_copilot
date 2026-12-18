@@ -7,6 +7,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from app.db import get_supabase
+from app.services.url_guard import normalize_and_validate_s3_endpoint
 from app.services.user_keys import UserRuntimeKeys, get_effective_keys
 
 logger = logging.getLogger(__name__)
@@ -16,11 +17,13 @@ _B2_ENDPOINT_RE = re.compile(r"s3\.([a-z0-9-]+)\.backblazeb2\.com", re.IGNORECAS
 
 
 def normalize_s3_endpoint(raw_url: str) -> str:
-    clean = (raw_url or "").strip().rstrip("/")
-    if not clean:
-        return ""
-    if not clean.startswith(("https://", "http://")):
-        return f"https://{clean}"
+    return normalize_and_validate_s3_endpoint(raw_url)
+
+
+def _assert_user_owned_key(user_id: str, object_key: str) -> str:
+    clean = (object_key or "").strip().lstrip("/")
+    if not clean or ".." in clean.split("/") or not clean.startswith(f"{user_id}/"):
+        raise ValueError("Invalid object key scope for this user.")
     return clean
 
 
@@ -90,7 +93,11 @@ def test_s3_connection(
             "message": "Enter Bucket Name, Access Key ID, and Secret Access Key first.",
         }
 
-    norm_endpoint = normalize_s3_endpoint(endpoint_url)
+    try:
+        norm_endpoint = normalize_s3_endpoint(endpoint_url)
+    except ValueError as exc:
+        return {"ok": False, "provider": "s3", "message": str(exc)}
+
     try:
         client = build_s3_client(norm_endpoint, region, clean_key_id, clean_secret)
         probe_key = "_job_copilot_healthcheck.txt"
@@ -150,6 +157,7 @@ def upload_resume_object(
     content_type: str,
 ) -> str | None:
     """Upload resume bytes to the user's BYOK S3 bucket if configured, otherwise Supabase Storage."""
+    safe_key = _assert_user_owned_key(user_id, object_key)
     keys = get_effective_keys(user_id)
     if is_s3_configured(keys):
         try:
@@ -161,22 +169,22 @@ def upload_resume_object(
             )
             client.put_object(
                 Bucket=keys.s3_bucket.strip(),
-                Key=object_key,
+                Key=safe_key,
                 Body=data,
                 ContentType=content_type,
             )
-            return f"{_S3_PREFIX}{object_key}"
+            return f"{_S3_PREFIX}{safe_key}"
         except Exception as exc:
-            logger.warning("BYOK S3 upload failed (%s), falling back to Supabase Storage: %s", object_key, exc)
+            logger.warning("BYOK S3 upload failed (%s), falling back to Supabase Storage: %s", safe_key, exc)
 
     supabase = get_supabase()
     try:
         supabase.storage.from_("resumes").upload(
-            object_key, data, {"content-type": content_type}
+            safe_key, data, {"content-type": content_type}
         )
-        return object_key
+        return safe_key
     except Exception as exc:
-        logger.warning("Supabase storage upload failed (%s): %s", object_key, exc)
+        logger.warning("Supabase storage upload failed (%s): %s", safe_key, exc)
         return None
 
 
@@ -190,7 +198,7 @@ def create_resume_signed_url(
         return None
 
     if storage_path.startswith(_S3_PREFIX):
-        key = storage_path[len(_S3_PREFIX) :]
+        key = _assert_user_owned_key(user_id, storage_path[len(_S3_PREFIX) :])
         keys = get_effective_keys(user_id)
         if not is_s3_configured(keys):
             return None
@@ -217,14 +225,15 @@ def create_resume_signed_url(
             logger.warning("BYOK S3 presign failed for %s: %s", key, exc)
             return None
 
+    safe_sb_path = _assert_user_owned_key(user_id, storage_path)
     supabase = get_supabase()
     try:
         signed = supabase.storage.from_("resumes").create_signed_url(
-            storage_path, expires_in
+            safe_sb_path, expires_in
         )
         return signed.get("signedURL") or signed.get("signedUrl")
     except Exception as exc:
-        logger.warning("Supabase signed URL failed for %s: %s", storage_path, exc)
+        logger.warning("Supabase signed URL failed for %s: %s", safe_sb_path, exc)
         return None
 
 
@@ -236,9 +245,9 @@ def delete_resume_objects(user_id: str, paths: list[str | None]) -> None:
         if not p:
             continue
         if p.startswith(_S3_PREFIX):
-            s3_keys.append(p[len(_S3_PREFIX) :])
+            s3_keys.append(_assert_user_owned_key(user_id, p[len(_S3_PREFIX) :]))
         else:
-            sb_paths.append(p)
+            sb_paths.append(_assert_user_owned_key(user_id, p))
 
     if s3_keys:
         keys = get_effective_keys(user_id)

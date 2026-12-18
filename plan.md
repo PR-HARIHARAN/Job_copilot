@@ -1,0 +1,86 @@
+# Production hardening and efficiency plan
+
+## Deployment baseline
+
+This project is deployed with the **FastAPI backend on Render** and the **Next.js frontend on Vercel**, as reported by the project owner. The repository contains the corresponding deployment instructions and GitHub Actions cron. This audit did not authenticate to either provider or verify the current production revision, environment variables, database migrations, or live health. Treat those as the first deployment checkpoint, not as assumed facts.
+
+This plan is for changes to the existing system. Keep the current application available while changes are staged, tested, and deployed in small batches. All boxes below are open until their acceptance evidence is recorded.
+
+## What the code currently does
+
+- Authenticated browser calls reach FastAPI directly with Supabase bearer tokens. FastAPI uses a service-role Supabase client and manually scopes most queries by `user_id`.
+- LangGraph powers daily discovery, manual job import, GitHub knowledge import, resume tailoring, job chat, and the workspace Copilot. Long jobs run in the web process or its thread pools; chat uses SSE.
+- User supplied provider credentials are encrypted in `user_api_keys`, while GitHub tokens are stored in `user_profiles.github_token` as plain text.
+- The daily GitHub Actions cron calls Render, which returns `202` after attaching an in-process background task. There is no durable job record or cross-process lock for this batch.
+
+## Checkpoint 0 — Verify production and capture a baseline (P0)
+
+- [ ] Record the deployed Render service URL, Vercel project and domains, commit SHA on each, current migrations, and allowed origins. Do not copy secrets into this file.
+- [ ] Confirm `/health`, authentication, one read-only user flow, one SSE flow, and scheduled digest status against production using a test account.
+- [ ] Capture p50/p95 response time, cold-start time, error rate, daily job duration, LLM/tool calls and token spend per workflow, database query count, and Render memory/CPU. Set initial budgets from observed values before optimizing.
+- [ ] Establish a staging Supabase project and Render/Vercel previews with sanitized data; take a database backup and document rollback for every migration.
+
+**Gate:** A baseline report links each deployed revision to its environment and records reproducible measurements. No production mutation is part of this checkpoint.
+
+## Checkpoint 1 — Close high impact security gaps (P0)
+
+**Status:** Code, tests, and migration SQL implemented; live Supabase migration execution (`migration_v7_security_hardening.sql`) and Render env verification (`API_KEY_ENCRYPTION_SECRET`, `ENVIRONMENT=production`, `ALLOWED_ORIGINS`) pending deployment.
+
+1. **[Implemented & unit-tested] GitHub OAuth.** Replaced `state=user_id` with single-use cryptographic `state` persisted in `github_oauth_states` (with bounded fallback if table is unmigrated) and consumed on callback; enforced exact `redirect_uri` allowlist; defaulted scope to `read:user` with opt-in `include_private`; verified replay, mismatch, and redirect rejection in `test_github_oauth_state_single_use_and_redirect_validation`.
+2. **[Implemented & unit-tested] Outbound URL controls.** Added `backend/app/services/url_guard.py` enforcing HTTPS, forbidding embedded credentials, allowlisting Upstash and S3 provider domains, rejecting private/loopback/link-local/metadata IPs, verifying DNS resolution, and checking redirects hop-by-hop across `vector_store.py`, `object_storage.py`, `user_keys.py`, and manual JD extraction in `daily_pipeline.py` (`test_url_guard_blocks_ssrf_and_unsafe_redirects`).
+3. **[Code & SQL ready; live migration pending] Secrets.** Encrypted GitHub tokens into `user_api_keys.github_token_enc` (`user_keys.py`), added `backend/scripts/migrate_github_tokens.py` + `supabase/migration_v7_security_hardening.sql` to migrate and drop plaintext `user_profiles.github_token`, removed the static dev encryption fallback so `API_KEY_ENCRYPTION_SECRET` is mandatory when `is_production` is true, added `MultiFernet` rotation via `API_KEY_ENCRYPTION_PREVIOUS_SECRET`, and restricted `authenticated`/`anon` column grants on `user_api_keys` alongside `user_api_key_metadata` (`test_production_encryption_secret_required_and_rotation_works`, `test_github_credentials_encrypted_in_user_api_keys`).
+4. **[Code & SQL triggers ready; live 2-user Supabase check pending] Tenant boundaries.** Enforced strict `{user_id}/` prefix and path traversal checks in `object_storage._assert_user_owned_key` (`test_storage_key_isolation_blocks_traversal_and_cross_tenant`) and added `public.enforce_job_match_owner()` triggers in `migration_v7_security_hardening.sql` and `schema.sql` across child tables referencing `job_matches(id)`.
+5. **[Implemented & build-verified] API exposure.** Removed the `https://.*\.vercel\.app` regex in `backend/app/main.py` in favor of exact `FRONTEND_URL` + `ALLOWED_ORIGINS` origins (`test_cors_exact_allowlist_rejects_arbitrary_subdomains`), removed direct browser-to-Groq fallbacks in `frontend/lib/api.ts`, and added security headers + tested CSP in `frontend/next.config.ts`.
+6. **[Implemented & unit-tested] Abuse and data leakage.** Added per-user and per-IP sliding-window rate limiting (`backend/app/services/rate_limit.py`), streaming `5 MB` upload caps, strict Pydantic `Literal`/length bounds (`backend/app/main.py`), constant-time `CRON_SECRET` comparison, and sanitized client/SSE error messages (`test_rate_limiting_and_schema_validation`).
+
+**Gate:** Local unit tests (`cd backend && uv run pytest -v`: 36 passed), `npx tsc --noEmit`, and `npm run build` pass after edits. Complete the Checkpoint 1 gate on live environments after deploying and running `migration_v7_security_hardening.sql` + a two-user RLS smoke check on staging/production.
+
+## Checkpoint 2 — Make long work reliable on Render (P0)
+
+- [ ] Replace FastAPI `BackgroundTasks` and process-local thread pools in `backend/app/main.py` with durable run records and a worker/queue appropriate to Render. Give cron, manual discovery, import, and tailoring a run ID, lease, heartbeat, bounded retries, deadline, cancellation state, and idempotency key.
+- [ ] Prevent duplicate daily and manual runs per user with a database lock/unique active-run constraint. Record per-user success/failure instead of logging and swallowing batch exceptions.
+- [ ] Keep SSE as a subscription to persisted events; reconnect with `Last-Event-ID` or a run cursor. Bound event retention and queue size. A browser disconnect must not silently abandon the underlying job.
+- [ ] Make external writes idempotent: job upserts, answer drafts, vector upserts/deletes, resume artifacts, digest sends, and proposal resolution. Define compensating cleanup for partial failures.
+
+**Gate:** Kill a Render worker mid-run and restart it; exactly one run resumes or fails visibly, duplicate triggers do not duplicate emails/jobs, and the UI can recover the event timeline.
+
+## Checkpoint 3 — Correct API and database drift (P1)
+
+- [ ] Remove the duplicate resume extraction and version routes in `backend/app/main.py` (first registrations around lines 445–684; second around 1450–1700). Determine which handler FastAPI currently serves, consolidate behavior, then assert each method/path occurs once in the route table.
+- [ ] Convert `schema.sql` plus v2–v6 ad hoc scripts into ordered, repeatable migrations with a schema version table and staging migration test. Check that the production schema matches the code before deployment.
+- [ ] Add pagination and selective columns to job, chat, resume, and conversation reads. Add indexes for actual `user_id` plus filter/sort patterns; verify with `EXPLAIN ANALYZE` on representative data.
+- [ ] Review deletion consistency across Supabase rows, S3/Supabase files, and Upstash vectors. Reconcile orphaned objects and stale vectors with a bounded maintenance job.
+
+**Gate:** Route uniqueness test, migration replay, cross-tenant DB tests, and query-plan checks pass on staging data.
+
+## Checkpoint 4 — Reduce graph latency and spend (P1)
+
+- [ ] Instrument each LangGraph node and external call with run/user correlation IDs, duration, retries, token usage, and outcome. Never log resumes, API keys, full JDs, or prompt bodies.
+- [ ] Measure the Copilot's candidate and route calls. Use deterministic routing for clear UI/deep-link cases, reserve the fast model for ambiguous intent/target resolution, and use the strong model only for synthesis. Keep server-side ID validation and approval for writes.
+- [ ] Cap context per workflow by relevance and token budget. Do not pass all jobs, full resumes, or repeated history into each model call. Fetch detail only for the resolved job; cache embeddings by content hash and invalidate when KB/resume changes.
+- [ ] Parallelize independent bounded reads and external lookups where provider limits allow. Replace fixed `12s` sleeps in `daily_pipeline.py` with a shared rate limiter and backoff with jitter. Set timeouts and retry ceilings on every external client.
+- [ ] Treat job posts, README files, and retrieved KB text as untrusted data in prompts. Keep tool permissions and action schemas outside retrieved text; test prompt injection against status changes, answer saving, and private data disclosure.
+- [ ] Decide whether the old per-job chat graph and Copilot should share retrieval/persistence code or be merged; remove redundant calls only after behavior and latency comparisons.
+
+**Gate:** On a fixed staging workload, p95 latency and cost per successful job/chat improve against Checkpoint 0 without lowering answer grounding, target accuracy, or approval safety. Record the before/after values.
+
+## Checkpoint 5 — Frontend reliability and production UX (P1)
+
+- [ ] Make auth/session changes, expired tokens, SSE disconnects, retries, and duplicate sends visible and recoverable. Preserve draft input and run history across refreshes.
+- [ ] Show durable run state, node/tool progress, final outcome, and actionable errors for discovery, tailoring, and Copilot. Keep user approval tied to exact proposed payloads.
+- [ ] Add loading and empty states, keyboard and screen-reader checks, mobile viewport checks, and contrast checks for the chat canvas and navigation. Avoid re-rendering the full transcript for each streamed token.
+- [ ] Add structured client error reporting without sending resumes, chats, or credentials to analytics.
+
+**Gate:** Browser tests cover login, new/reopened chat, interrupted stream, approval/decline, manual job import, and mobile navigation against staging.
+
+## Checkpoint 6 — Release and operate (P1)
+
+- [ ] Add CI gates for backend unit/integration tests, frontend build/typecheck, migration replay, dependency scanning, secret scanning, and route uniqueness. Pin Python dependency versions with a lockfile; review Node lockfile updates.
+- [ ] Deploy schema changes first, then a backward-compatible Render release, then Vercel. Use feature flags for new workers and Copilot changes; watch error, latency, cost, queue depth, and digest delivery metrics after each step.
+- [ ] Test rollback of Render/Vercel revisions and worker leases. Document incident response, credential rotation, backup/restore, and data retention/deletion.
+
+**Gate:** A release checklist records migration version, commit SHAs, smoke tests, metric comparison, and rollback result. Mark a checkpoint complete only when its gate has evidence.
+
+## Audit limitations
+
+This is a static repository audit. The live Vercel URL seen in prior screenshots was not reachable through the available web tool, and the Render URL was not available in the repository. Provider settings, production secrets, actual database policies, and runtime performance still need Checkpoint 0 verification. Findings above identify code paths and risks; they do not claim a production exploit was performed.

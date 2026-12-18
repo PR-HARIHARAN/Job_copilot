@@ -860,14 +860,14 @@ def send_digest_email_node(state: PipelineState, config: RunnableConfig) -> dict
 
 
 def _http_extract_text(url: str) -> str:
-    """Lightweight HTML-to-text fallback when Tavily extract returns nothing for a URL."""
+    """Lightweight SSRF-safe HTML-to-text fallback when Tavily extract returns nothing for a URL."""
     try:
-        import httpx
+        from app.services.url_guard import safe_http_get
 
-        resp = httpx.get(
+        resp = safe_http_get(
             url,
-            follow_redirects=True,
             timeout=12.0,
+            label="Submitted URL",
             headers={
                 "User-Agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "

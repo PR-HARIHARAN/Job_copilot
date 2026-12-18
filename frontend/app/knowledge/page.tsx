@@ -54,6 +54,7 @@ export default function KnowledgePage() {
   const [ghToken, setGhToken] = useState("");
   const [ghConnected, setGhConnected] = useState(false);
   const [ghLoadingRepos, setGhLoadingRepos] = useState(false);
+  const [includePrivateRepos, setIncludePrivateRepos] = useState(false);
   const [ghError, setGhError] = useState<string | null>(null);
   const [repos, setRepos] = useState<GitHubRepo[]>([]);
   const [repoSearch, setRepoSearch] = useState("");
@@ -77,20 +78,26 @@ export default function KnowledgePage() {
     try {
       const params = new URLSearchParams(window.location.search);
       const oauthCode = params.get("code");
+      const oauthState = params.get("state");
       if (oauthCode) {
-        setGhLoadingRepos(true);
-        try {
-          const redirectUri = `${window.location.origin}/knowledge`;
-          const res = await completeGitHubOAuth(oauthCode, redirectUri);
-          setGhUsername(res.github_username);
-          setGhConnected(true);
-          setRepos(res.repos);
+        if (!oauthState) {
+          setGhError("Missing GitHub OAuth state parameter. Please try connecting again.");
           window.history.replaceState({}, "", "/knowledge");
-          return;
-        } catch (err) {
-          setGhError((err as Error).message);
-        } finally {
-          setGhLoadingRepos(false);
+        } else {
+          setGhLoadingRepos(true);
+          try {
+            const redirectUri = `${window.location.origin}/knowledge`;
+            const res = await completeGitHubOAuth(oauthCode, oauthState, redirectUri);
+            setGhUsername(res.github_username);
+            setGhConnected(true);
+            setRepos(res.repos);
+            window.history.replaceState({}, "", "/knowledge");
+            return;
+          } catch (err) {
+            setGhError((err as Error).message);
+          } finally {
+            setGhLoadingRepos(false);
+          }
         }
       }
 
@@ -134,7 +141,7 @@ export default function KnowledgePage() {
     const redirectUri = `${window.location.origin}/knowledge`;
 
     try {
-      const { url } = await getGitHubOAuthUrl(redirectUri);
+      const { url } = await getGitHubOAuthUrl(redirectUri, includePrivateRepos);
       window.location.href = url;
       return;
     } catch (err) {
@@ -149,7 +156,7 @@ export default function KnowledgePage() {
     const { error } = await supabase.auth.linkIdentity({
       provider: "github",
       options: {
-        scopes: "read:user repo",
+        scopes: includePrivateRepos ? "read:user repo" : "read:user",
         redirectTo: redirectUri,
       },
     });
@@ -334,9 +341,20 @@ export default function KnowledgePage() {
 
         {!ghConnected ? (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-originMist bg-originCanvas p-4">
-            <p className="text-xs text-originSubtle">
-              Authorize GitHub OAuth to list your repositories (public &amp; private) and import README context.
-            </p>
+            <div className="space-y-1.5">
+              <p className="text-xs text-originSubtle">
+                Authorize GitHub OAuth to list your public repositories and import README context.
+              </p>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-originSubtle">
+                <input
+                  type="checkbox"
+                  checked={includePrivateRepos}
+                  onChange={(e) => setIncludePrivateRepos(e.target.checked)}
+                  className="rounded border-originSlate/40 accent-originDeep"
+                />
+                Include private repositories (optional)
+              </label>
+            </div>
             <button
               type="button"
               onClick={handleGitHubOAuth}

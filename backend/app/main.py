@@ -3,10 +3,14 @@ import io
 import json
 import logging
 import re
+import secrets
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Response, UploadFile, status
+from datetime import datetime, timedelta, timezone
+from typing import Literal
+from urllib.parse import urlencode, urlparse
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -38,11 +42,16 @@ from app.services.object_storage import (
     delete_resume_objects,
     upload_resume_object,
 )
+from app.services.rate_limit import check_rate_limit, enforce_user_rate_limit, get_client_ip
+from app.services.url_guard import validate_public_web_url
 from app.services.user_keys import (
+    clear_saved_github_credentials,
     clear_user_key,
     fetch_available_groq_models,
     get_effective_keys,
+    get_saved_github_credentials,
     get_user_keys_status,
+    save_saved_github_credentials,
     test_provider_key,
     upsert_user_keys,
 )
@@ -59,116 +68,158 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="AI Daily Job Matcher & Application Copilot API", version="1.0.0")
 
-settings = get_settings()
-allowed_origins = {
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-}
-if settings.FRONTEND_URL:
-    for origin in settings.FRONTEND_URL.split(","):
-        cleaned = origin.strip().rstrip("/")
-        if cleaned:
-            allowed_origins.add(cleaned)
 
+def _normalize_origin(raw: str) -> str:
+    cleaned = (raw or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _get_allowed_origins(cfg) -> list[str]:
+    origins: set[str] = set()
+    if not cfg.is_production:
+        origins.update({"http://localhost:3000", "http://127.0.0.1:3000"})
+    for raw_list in (cfg.FRONTEND_URL, cfg.ALLOWED_ORIGINS):
+        if raw_list:
+            for item in raw_list.split(","):
+                normalized = _normalize_origin(item)
+                if normalized:
+                    origins.add(normalized)
+    return sorted(origins)
+
+
+settings = get_settings()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=list(allowed_origins),
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origins=_get_allowed_origins(settings),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["X-Page-Count"],
 )
+
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
+
+async def _read_bounded_upload(upload: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    """Read an uploaded file while capping total bytes to prevent memory exhaustion."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="File exceeds 5 MB limit.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _safe_stream_error(exc: Exception) -> str:
+    if isinstance(exc, ValueError):
+        return str(exc)[:400]
+    return "Operation failed. Check your API keys or input and try again."
 
 
 # --- Pydantic Request Schemas ---
 class KBItemCreate(BaseModel):
-    title: str
-    category: str
-    content: str
+    title: str = Field(min_length=1, max_length=250)
+    category: Literal["project", "story", "skill", "failure"]
+    content: str = Field(min_length=1, max_length=15000)
 
 
 class KBItemUpdate(BaseModel):
-    title: str | None = None
-    category: str | None = None
-    content: str | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=250)
+    category: Literal["project", "story", "skill", "failure"] | None = None
+    content: str | None = Field(default=None, min_length=1, max_length=15000)
 
 
 class JobUpdate(BaseModel):
-    status: str | None = None
-    notes: str | None = None
+    status: Literal["new", "saved", "applied", "shortlisted", "interview", "rejected"] | None = None
+    notes: str | None = Field(default=None, max_length=10000)
 
 
 class AnswerUpdate(BaseModel):
-    final_answer: str
+    final_answer: str = Field(min_length=1, max_length=12000)
 
 
 class NewAnswer(BaseModel):
     id: uuid.UUID
     question: str = Field(min_length=1, max_length=8000)
-    final_answer: str = Field(min_length=1)
+    final_answer: str = Field(min_length=1, max_length=12000)
 
 
 class ManualJobRequest(BaseModel):
-    application_url: str | None = None
-    jd_url: str | None = None
-    jd_text: str | None = None
+    application_url: str | None = Field(default=None, max_length=2048)
+    jd_url: str | None = Field(default=None, max_length=2048)
+    jd_text: str | None = Field(default=None, max_length=60000)
 
 
 class GitHubConnectRequest(BaseModel):
-    github_username: str | None = None
-    github_token: str | None = None
+    github_username: str | None = Field(default=None, max_length=100)
+    github_token: str | None = Field(default=None, max_length=512)
 
 
 class GitHubSelectedRepo(BaseModel):
-    full_name: str
-    name: str
-    html_url: str = ""
-    description: str = ""
-    language: str = ""
-    topics: list[str] = []
-    user_notes: str = ""
+    full_name: str = Field(min_length=1, max_length=200)
+    name: str = Field(min_length=1, max_length=150)
+    html_url: str = Field(default="", max_length=512)
+    description: str = Field(default="", max_length=2000)
+    language: str = Field(default="", max_length=64)
+    topics: list[str] = Field(default_factory=list, max_length=30)
+    user_notes: str = Field(default="", max_length=8000)
 
 
 class GitHubImportRequest(BaseModel):
-    github_username: str | None = None
-    github_token: str | None = None
-    repos: list[GitHubSelectedRepo]
+    github_username: str | None = Field(default=None, max_length=100)
+    github_token: str | None = Field(default=None, max_length=512)
+    repos: list[GitHubSelectedRepo] = Field(min_length=1, max_length=20)
 
 
 class GitHubOAuthCallbackRequest(BaseModel):
-    code: str
-    redirect_uri: str | None = None
+    code: str = Field(min_length=1, max_length=512)
+    state: str = Field(min_length=16, max_length=256)
+    redirect_uri: str | None = Field(default=None, max_length=2048)
 
 
 class UserKeysUpdateRequest(BaseModel):
-    groq_api_key: str | None = None
-    groq_model: str | None = None
-    tavily_api_key: str | None = None
-    voyage_api_key: str | None = None
-    apify_api_token: str | None = None
-    upstash_vector_rest_url: str | None = None
-    upstash_vector_rest_token: str | None = None
-    email_provider: str | None = None
-    smtp_email: str | None = None
-    smtp_app_password: str | None = None
-    resend_api_key: str | None = None
-    from_email: str | None = None
-    s3_endpoint_url: str | None = None
-    s3_bucket: str | None = None
-    s3_region: str | None = None
-    s3_access_key_id: str | None = None
-    s3_secret_access_key: str | None = None
+    groq_api_key: str | None = Field(default=None, max_length=512)
+    groq_model: str | None = Field(default=None, max_length=128)
+    tavily_api_key: str | None = Field(default=None, max_length=512)
+    voyage_api_key: str | None = Field(default=None, max_length=512)
+    apify_api_token: str | None = Field(default=None, max_length=512)
+    upstash_vector_rest_url: str | None = Field(default=None, max_length=512)
+    upstash_vector_rest_token: str | None = Field(default=None, max_length=512)
+    email_provider: str | None = Field(default=None, max_length=32)
+    smtp_email: str | None = Field(default=None, max_length=256)
+    smtp_app_password: str | None = Field(default=None, max_length=512)
+    resend_api_key: str | None = Field(default=None, max_length=512)
+    from_email: str | None = Field(default=None, max_length=256)
+    s3_endpoint_url: str | None = Field(default=None, max_length=512)
+    s3_bucket: str | None = Field(default=None, max_length=256)
+    s3_region: str | None = Field(default=None, max_length=64)
+    s3_access_key_id: str | None = Field(default=None, max_length=512)
+    s3_secret_access_key: str | None = Field(default=None, max_length=512)
 
 
 class ChatRequest(BaseModel):
-    job_match_id: str
-    message: str
-    custom_question: str | None = None
+    job_match_id: str = Field(min_length=1, max_length=100)
+    message: str = Field(min_length=1, max_length=8000)
+    custom_question: str | None = Field(default=None, max_length=8000)
 
 
 class CopilotRequest(BaseModel):
     message: str = Field(min_length=1, max_length=8000)
-    job_match_id: str | None = None
+    job_match_id: str | None = Field(default=None, max_length=100)
     conversation_id: uuid.UUID
 
 
@@ -221,7 +272,9 @@ def health_check():
 
 # --- Cron & Pipeline ---
 class RunPipelineRequest(BaseModel):
-    channels: list[str] = ["tavily", "linkedin", "x"]
+    channels: list[Literal["tavily", "linkedin", "x"]] = Field(
+        default_factory=lambda: ["tavily", "linkedin", "x"], min_length=1, max_length=3
+    )
 
 
 def _run_pipeline_for_profile(profile: dict, channels: list[str] | None = None) -> dict:
@@ -262,13 +315,15 @@ def _run_cron_batch(profiles: list[dict]) -> None:
 
 @app.post("/api/cron/daily-digest", status_code=status.HTTP_202_ACCEPTED)
 def run_daily_digest_cron(
+    request: Request,
     background_tasks: BackgroundTasks,
     authorization: str | None = Header(default=None),
 ):
     """Triggered daily by GitHub Actions with CRON_SECRET; queues batch in background (202 Accepted)."""
+    check_rate_limit(f"cron_digest:ip:{get_client_ip(request)}", 20, 60)
     cfg = get_settings()
     expected = f"Bearer {cfg.CRON_SECRET}" if cfg.CRON_SECRET else ""
-    if not cfg.CRON_SECRET or authorization != expected:
+    if not cfg.CRON_SECRET or not authorization or not secrets.compare_digest(authorization, expected):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid CRON_SECRET")
 
     supabase = get_supabase()
@@ -287,10 +342,12 @@ def run_daily_digest_cron(
 
 @app.post("/api/jobs/run-pipeline")
 def trigger_user_pipeline(
+    request: Request,
     payload: RunPipelineRequest | None = None,
     user_id: str = Depends(get_current_user_id),
 ):
     """Manual trigger from /settings 'Run Scraper Now' button."""
+    enforce_user_rate_limit(request, user_id, "run_pipeline", 5, window_seconds=600)
     supabase = get_supabase()
     profile_resp = (
         supabase.table("user_profiles")
@@ -307,10 +364,12 @@ def trigger_user_pipeline(
 
 @app.post("/api/jobs/run-pipeline/stream")
 async def stream_user_pipeline(
+    request: Request,
     payload: RunPipelineRequest | None = None,
     user_id: str = Depends(get_current_user_id),
 ):
     """Stream live LangGraph agent thinking, company verification, and experience checks via SSE."""
+    enforce_user_rate_limit(request, user_id, "run_pipeline", 5, window_seconds=600)
     supabase = get_supabase()
     profile_resp = (
         supabase.table("user_profiles")
@@ -360,7 +419,7 @@ async def stream_user_pipeline(
             })
         except Exception as exc:
             logger.error("Streaming pipeline error: %s", exc)
-            emit({"step": "error", "status": "error", "message": str(exc)})
+            emit({"step": "error", "status": "error", "message": _safe_stream_error(exc)})
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
@@ -371,10 +430,12 @@ async def stream_user_pipeline(
 
 @app.post("/api/jobs/submit-manual/stream")
 async def stream_manual_job_submission(
+    request: Request,
     payload: ManualJobRequest,
     user_id: str = Depends(get_current_user_id),
 ):
     """Extract user-provided Application Form and/or JD link, score against Resume+KB, and save."""
+    enforce_user_rate_limit(request, user_id, "manual_job", 15, window_seconds=600)
     app_url = (payload.application_url or "").strip()
     jd_url = (payload.jd_url or "").strip()
     jd_text = (payload.jd_text or "").strip()
@@ -383,6 +444,14 @@ async def stream_manual_job_submission(
             status_code=400,
             detail="Provide an Application Form link, a Job Description link, or pasted JD text.",
         )
+
+    try:
+        if app_url:
+            app_url = validate_public_web_url(app_url)
+        if jd_url:
+            jd_url = validate_public_web_url(jd_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     supabase = get_supabase()
     profile_resp = (
@@ -432,7 +501,7 @@ async def stream_manual_job_submission(
             })
         except Exception as exc:
             logger.error("Manual job submission error: %s", exc)
-            emit({"step": "error", "status": "error", "message": str(exc)})
+            emit({"step": "error", "status": "error", "message": _safe_stream_error(exc)})
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
@@ -465,16 +534,16 @@ def _extract_text_from_bytes(filename: str, content: bytes) -> str:
 
 @app.post("/api/resume/extract")
 async def extract_resume_text(
+    request: Request,
     file: UploadFile = File(...),
     user_id: str = Depends(get_current_user_id),
 ):
     """Extract plain text from an uploaded resume (.pdf, .docx, .tex, .txt, .md)."""
+    enforce_user_rate_limit(request, user_id, "resume_ops", 30, window_seconds=300)
     filename = file.filename or "resume.txt"
-    raw_bytes = await file.read()
+    raw_bytes = await _read_bounded_upload(file)
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(raw_bytes) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File exceeds 5 MB limit.")
 
     text = _extract_text_from_bytes(filename, raw_bytes).strip()
     if not text:
@@ -532,6 +601,7 @@ def list_resumes(user_id: str = Depends(get_current_user_id)):
 
 @app.post("/api/resumes")
 async def create_resume_version(
+    request: Request,
     name: str = Form("Master Resume"),
     latex_content: str = Form(""),
     extracted_text: str = Form(""),
@@ -541,6 +611,9 @@ async def create_resume_version(
     user_id: str = Depends(get_current_user_id),
 ):
     """Save a resume version (PDF and/or LaTeX) to Supabase Storage 'resumes' bucket & Postgres."""
+    enforce_user_rate_limit(request, user_id, "resume_ops", 30, window_seconds=300)
+    if len(latex_content) > 500_000 or len(extracted_text) > 200_000:
+        raise HTTPException(status_code=400, detail="Resume content exceeds allowed size limit.")
     supabase = get_supabase()
     resume_id = str(uuid.uuid4())
     pdf_path: str | None = None
@@ -550,7 +623,7 @@ async def create_resume_version(
     final_text = extracted_text.strip()
 
     if tex_file is not None:
-        tex_bytes = await tex_file.read()
+        tex_bytes = await _read_bounded_upload(tex_file)
         if tex_bytes:
             final_latex = tex_bytes.decode("utf-8", errors="replace")
             tex_path = upload_resume_object(
@@ -565,7 +638,7 @@ async def create_resume_version(
         )
 
     if pdf_file is not None:
-        pdf_bytes = await pdf_file.read()
+        pdf_bytes = await _read_bounded_upload(pdf_file)
         if pdf_bytes:
             if not final_text:
                 final_text = _extract_text_from_bytes(
@@ -760,24 +833,31 @@ def get_job_detail(job_id: str, user_id: str = Depends(get_current_user_id)):
 
 
 class TailorStreamRequest(BaseModel):
-    skills_to_add: list[str] = []
-    skills_to_remove: list[str] = []
-    theme: str = "engineeringresumes"
+    skills_to_add: list[str] = Field(default_factory=list, max_length=40)
+    skills_to_remove: list[str] = Field(default_factory=list, max_length=40)
+    theme: str = Field(default="engineeringresumes", max_length=64)
 
 
 @app.post("/api/jobs/{job_id}/resume-suggestions")
-def get_job_resume_suggestions(job_id: str, user_id: str = Depends(get_current_user_id)):
+def get_job_resume_suggestions(
+    job_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
     """Generate Skills-section additions and low-weight skills that can be removed for 1-page A4 fit."""
+    enforce_user_rate_limit(request, user_id, "resume_suggestions", 20, window_seconds=300)
     return generate_resume_suggestions(user_id=user_id, job_match_id=job_id)
 
 
 @app.post("/api/jobs/{job_id}/tailor-resume/stream")
 async def stream_tailor_resume_for_job(
     job_id: str,
+    request: Request,
     payload: TailorStreamRequest | None = None,
     user_id: str = Depends(get_current_user_id),
 ):
     """Run LangGraph + RenderCV formal ATS pipeline: lock Master Resume, retrieve KB projects, tailor skills/projects, check A4 fit, and store PDF."""
+    enforce_user_rate_limit(request, user_id, "tailor_resume", 12, window_seconds=600)
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
     skills_to_add = (payload.skills_to_add if payload else []) or []
@@ -825,7 +905,7 @@ async def stream_tailor_resume_for_job(
             })
         except Exception as exc:
             logger.error("Tailor resume stream error: %s", exc)
-            emit({"step": "error", "status": "error", "message": str(exc)})
+            emit({"step": "error", "status": "error", "message": _safe_stream_error(exc)})
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
@@ -944,13 +1024,23 @@ def list_kb_items(user_id: str = Depends(get_current_user_id)):
             user_id,
         )
         return {"items": items, "vector_configured": True}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.warning("Upstash Vector list failed for user %s: %s", user_id, exc)
-        raise HTTPException(status_code=502, detail=f"Upstash Vector error: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not load Knowledge Base vectors. Check your Upstash credentials.",
+        )
 
 
 @app.post("/api/kb")
-def create_kb_item(payload: KBItemCreate, user_id: str = Depends(get_current_user_id)):
+def create_kb_item(
+    payload: KBItemCreate,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    enforce_user_rate_limit(request, user_id, "kb_write", 60, window_seconds=60)
     keys = get_effective_keys(user_id)
     if not is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
         raise HTTPException(
@@ -980,9 +1070,14 @@ def create_kb_item(payload: KBItemCreate, user_id: str = Depends(get_current_use
                 "created_at": created_at,
             },
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("Failed to create KB vector in Upstash: %s", exc)
-        raise HTTPException(status_code=502, detail=f"Failed to store vector in Upstash: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to store Knowledge Base item in Upstash Vector. Check your Upstash and Voyage keys.",
+        )
 
     return {
         "item": {
@@ -997,7 +1092,13 @@ def create_kb_item(payload: KBItemCreate, user_id: str = Depends(get_current_use
 
 
 @app.put("/api/kb/{item_id}")
-def update_kb_item(item_id: str, payload: KBItemUpdate, user_id: str = Depends(get_current_user_id)):
+def update_kb_item(
+    item_id: str,
+    payload: KBItemUpdate,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    enforce_user_rate_limit(request, user_id, "kb_write", 60, window_seconds=60)
     keys = get_effective_keys(user_id)
     if not is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
         raise HTTPException(status_code=400, detail="Upstash Vector credentials required in Settings.")
@@ -1033,9 +1134,14 @@ def update_kb_item(item_id: str, payload: KBItemUpdate, user_id: str = Depends(g
                 "created_at": created_at,
             },
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("Failed to update KB vector in Upstash: %s", exc)
-        raise HTTPException(status_code=502, detail=f"Failed to update vector in Upstash: {exc}")
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to update Knowledge Base item in Upstash Vector.",
+        )
 
     return {
         "item": {
@@ -1064,8 +1170,9 @@ def delete_kb_item(item_id: str, user_id: str = Depends(get_current_user_id)):
 
 
 @app.post("/api/kb/sync-embeddings")
-def sync_kb_embeddings(user_id: str = Depends(get_current_user_id)):
+def sync_kb_embeddings(request: Request, user_id: str = Depends(get_current_user_id)):
     """Re-embed Upstash items and migrate any legacy Supabase knowledge_base_items into Upstash Vector."""
+    enforce_user_rate_limit(request, user_id, "kb_sync", 5, window_seconds=600)
     keys = get_effective_keys(user_id)
     if not is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
         raise HTTPException(status_code=400, detail="Upstash Vector credentials required in Settings.")
@@ -1114,20 +1221,97 @@ def sync_kb_embeddings(user_id: str = Depends(get_current_user_id)):
 
 
 # --- GitHub Project -> Knowledge Base Agent ---
+_OAUTH_STATES_LOCK = threading.Lock()
+_OAUTH_STATES_FALLBACK: dict[str, dict[str, str]] = {}
+_OAUTH_STATE_TTL = timedelta(minutes=10)
+_ALLOWED_OAUTH_PATHS = {"/knowledge", "/auth/callback"}
+
+
 def _get_saved_github_creds(user_id: str) -> tuple[str, str]:
+    return get_saved_github_credentials(user_id)
+
+
+def _validate_oauth_redirect_uri(cfg, redirect_uri: str | None) -> str:
+    allowed = set(_get_allowed_origins(cfg))
+    if not redirect_uri or not redirect_uri.strip():
+        primary = _normalize_origin(cfg.FRONTEND_URL) or (next(iter(allowed)) if allowed else "http://localhost:3000")
+        return f"{primary}/knowledge"
+
+    raw = redirect_uri.strip()
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="Disallowed GitHub OAuth redirect URI.")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise HTTPException(status_code=400, detail="Disallowed GitHub OAuth redirect URI.")
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin not in allowed or parsed.path not in _ALLOWED_OAUTH_PATHS:
+        raise HTTPException(status_code=400, detail="Disallowed GitHub OAuth redirect URI.")
+    return f"{origin}{parsed.path}"
+
+
+def _save_oauth_state(state: str, user_id: str, redirect_uri: str) -> None:
+    now = datetime.now(timezone.utc)
+    expires_at = (now + _OAUTH_STATE_TTL).isoformat()
     supabase = get_supabase()
     try:
-        resp = (
-            supabase.table("user_profiles")
-            .select("github_username, github_token")
-            .eq("user_id", user_id)
-            .single()
-            .execute()
-        )
-        data = resp.data or {}
-        return (data.get("github_username") or ""), (data.get("github_token") or "")
-    except Exception:
-        return "", ""
+        supabase.table("github_oauth_states").insert(
+            {
+                "state": state,
+                "user_id": user_id,
+                "redirect_uri": redirect_uri,
+                "expires_at": expires_at,
+            }
+        ).execute()
+        return
+    except Exception as exc:
+        logger.warning("Falling back to in-memory GitHub OAuth state cache: %s", exc)
+
+    with _OAUTH_STATES_LOCK:
+        expired = [k for k, v in _OAUTH_STATES_FALLBACK.items() if v["expires_at"] <= now.isoformat()]
+        for k in expired:
+            _OAUTH_STATES_FALLBACK.pop(k, None)
+        if len(_OAUTH_STATES_FALLBACK) >= 512:
+            oldest = next(iter(_OAUTH_STATES_FALLBACK))
+            _OAUTH_STATES_FALLBACK.pop(oldest, None)
+        _OAUTH_STATES_FALLBACK[state] = {
+            "user_id": user_id,
+            "redirect_uri": redirect_uri,
+            "expires_at": expires_at,
+        }
+
+
+def _consume_oauth_state(state: str, user_id: str, redirect_uri: str) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    row: dict | None = None
+
+    with _OAUTH_STATES_LOCK:
+        if state in _OAUTH_STATES_FALLBACK:
+            row = _OAUTH_STATES_FALLBACK.pop(state)
+
+    if row is None:
+        supabase = get_supabase()
+        try:
+            resp = (
+                supabase.table("github_oauth_states")
+                .delete()
+                .eq("state", state)
+                .eq("user_id", user_id)
+                .execute()
+            )
+            rows = resp.data or []
+            if rows:
+                row = rows[0]
+        except Exception as exc:
+            logger.warning("GitHub OAuth state lookup error: %s", exc)
+
+    if not row:
+        raise HTTPException(status_code=400, detail="Invalid or expired GitHub OAuth state.")
+    if row.get("user_id") != user_id:
+        raise HTTPException(status_code=400, detail="Invalid or expired GitHub OAuth state.")
+    if (row.get("expires_at") or "") <= now_iso:
+        raise HTTPException(status_code=400, detail="GitHub OAuth session expired. Please try again.")
+    if row.get("redirect_uri") != redirect_uri:
+        raise HTTPException(status_code=400, detail="GitHub OAuth redirect URI mismatch.")
 
 
 @app.get("/api/github/status")
@@ -1144,12 +1328,13 @@ def get_github_status(user_id: str = Depends(get_current_user_id)):
 
 @app.get("/api/github/oauth/url")
 def get_github_oauth_url(
+    request: Request,
     redirect_uri: str | None = None,
+    include_private: bool = False,
     user_id: str = Depends(get_current_user_id),
 ):
-    """Build direct GitHub OAuth authorization URL (independent of Supabase manual linking)."""
-    from urllib.parse import urlencode
-
+    """Build direct GitHub OAuth authorization URL with single-use cryptographic state."""
+    enforce_user_rate_limit(request, user_id, "github_auth", 20, window_seconds=60)
     cfg = get_settings()
     if not cfg.GITHUB_CLIENT_ID or not cfg.GITHUB_CLIENT_SECRET:
         raise HTTPException(
@@ -1157,13 +1342,17 @@ def get_github_oauth_url(
             detail="GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not configured in backend/.env.",
         )
 
-    target_redirect = (redirect_uri or f"{cfg.FRONTEND_URL.rstrip('/')}/knowledge").strip()
+    target_redirect = _validate_oauth_redirect_uri(cfg, redirect_uri)
+    state = secrets.token_urlsafe(32)
+    _save_oauth_state(state, user_id, target_redirect)
+    scope = "read:user repo" if include_private else "read:user"
+
     params = urlencode(
         {
             "client_id": cfg.GITHUB_CLIENT_ID,
             "redirect_uri": target_redirect,
-            "scope": "read:user repo",
-            "state": user_id,
+            "scope": scope,
+            "state": state,
         }
     )
     return {"url": f"https://github.com/login/oauth/authorize?{params}"}
@@ -1172,11 +1361,13 @@ def get_github_oauth_url(
 @app.post("/api/github/oauth/callback")
 def github_oauth_callback(
     payload: GitHubOAuthCallbackRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
-    """Exchange GitHub OAuth code for access token, save to user_profiles, and return repos."""
+    """Verify state, exchange GitHub OAuth code, encrypt token in user_api_keys, and return repos."""
     import httpx
 
+    enforce_user_rate_limit(request, user_id, "github_auth", 20, window_seconds=60)
     cfg = get_settings()
     if not cfg.GITHUB_CLIENT_ID or not cfg.GITHUB_CLIENT_SECRET:
         raise HTTPException(
@@ -1184,15 +1375,17 @@ def github_oauth_callback(
             detail="GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are not configured in backend/.env.",
         )
 
+    validated_redirect = _validate_oauth_redirect_uri(cfg, payload.redirect_uri)
+    _consume_oauth_state(payload.state.strip(), user_id, validated_redirect)
+
     token_payload = {
         "client_id": cfg.GITHUB_CLIENT_ID,
         "client_secret": cfg.GITHUB_CLIENT_SECRET,
         "code": payload.code.strip(),
+        "redirect_uri": validated_redirect,
     }
-    if payload.redirect_uri:
-        token_payload["redirect_uri"] = payload.redirect_uri.strip()
 
-    with httpx.Client(timeout=15.0) as client:
+    with httpx.Client(timeout=15.0, follow_redirects=False) as client:
         tok_resp = client.post(
             "https://github.com/login/oauth/access_token",
             headers={"Accept": "application/json"},
@@ -1210,17 +1403,10 @@ def github_oauth_callback(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    supabase = get_supabase()
     try:
-        supabase.table("user_profiles").update(
-            {
-                "github_username": resolved_username,
-                "github_token": access_token,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        ).eq("user_id", user_id).execute()
+        save_saved_github_credentials(user_id, resolved_username, access_token)
     except Exception as exc:
-        logger.warning("Could not persist GitHub OAuth creds to user_profiles: %s", exc)
+        logger.warning("Could not persist GitHub OAuth credentials: %s", exc)
 
     return {
         "connected": True,
@@ -1233,9 +1419,11 @@ def github_oauth_callback(
 @app.post("/api/github/connect")
 def connect_github_and_list_repos(
     payload: GitHubConnectRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
-    """Connect GitHub via username and/or OAuth/PAT token, persist, and return repositories."""
+    """Connect GitHub via username and/or OAuth/PAT token, encrypt token, and return repositories."""
+    enforce_user_rate_limit(request, user_id, "github_auth", 20, window_seconds=60)
     saved_user, saved_token = _get_saved_github_creds(user_id)
     username = (payload.github_username or "").strip() or saved_user
     token = (payload.github_token or "").strip() or saved_token
@@ -1245,17 +1433,10 @@ def connect_github_and_list_repos(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
-    supabase = get_supabase()
     try:
-        supabase.table("user_profiles").update(
-            {
-                "github_username": resolved_username,
-                "github_token": token,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        ).eq("user_id", user_id).execute()
+        save_saved_github_credentials(user_id, resolved_username, token)
     except Exception as exc:
-        logger.warning("Could not persist GitHub creds to user_profiles (run schema migration?): %s", exc)
+        logger.warning("Could not persist GitHub creds: %s", exc)
 
     return {
         "connected": True,
@@ -1267,26 +1448,18 @@ def connect_github_and_list_repos(
 
 @app.post("/api/github/disconnect")
 def disconnect_github(user_id: str = Depends(get_current_user_id)):
-    supabase = get_supabase()
-    try:
-        supabase.table("user_profiles").update(
-            {
-                "github_username": "",
-                "github_token": "",
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        ).eq("user_id", user_id).execute()
-    except Exception:
-        pass
+    clear_saved_github_credentials(user_id)
     return {"connected": False}
 
 
 @app.post("/api/github/import/stream")
 async def stream_github_project_import(
     payload: GitHubImportRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """Run the dedicated GitHub KB LangGraph agent on selected repos + user descriptions."""
+    enforce_user_rate_limit(request, user_id, "github_import", 10, window_seconds=600)
     if not payload.repos:
         raise HTTPException(status_code=400, detail="Select at least one repository to import.")
 
@@ -1323,7 +1496,7 @@ async def stream_github_project_import(
             })
         except Exception as exc:
             logger.error("GitHub KB import error: %s", exc)
-            emit({"step": "error", "status": "error", "message": str(exc)})
+            emit({"step": "error", "status": "error", "message": _safe_stream_error(exc)})
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
@@ -1376,7 +1549,12 @@ def list_conversation_messages(conversation_id: uuid.UUID, user_id: str = Depend
 
 
 @app.post("/api/copilot/stream")
-async def stream_workspace_copilot(payload: CopilotRequest, user_id: str = Depends(get_current_user_id)):
+async def stream_workspace_copilot(
+    payload: CopilotRequest,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    enforce_user_rate_limit(request, user_id, "copilot_chat", 30, window_seconds=60)
     async def events():
         try:
             async for event in stream_copilot(user_id, payload.message, payload.job_match_id,
@@ -1387,7 +1565,7 @@ async def stream_workspace_copilot(payload: CopilotRequest, user_id: str = Depen
             raise
         except Exception as exc:
             logger.error("Workspace copilot failed: %s", exc)
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'error': _safe_stream_error(exc)})}\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
@@ -1419,9 +1597,11 @@ def list_copilot_proposals(user_id: str = Depends(get_current_user_id)):
 @app.post("/api/chat")
 async def chat_with_job_copilot(
     payload: ChatRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """Stream a RAG-enabled LangGraph response for a specific job match."""
+    enforce_user_rate_limit(request, user_id, "job_chat", 30, window_seconds=60)
 
     async def event_generator():
         try:
@@ -1437,7 +1617,7 @@ async def chat_with_job_copilot(
             raise
         except Exception as exc:
             logger.error("Chat streaming error: %s", exc)
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'error': _safe_stream_error(exc)})}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -1446,250 +1626,10 @@ async def chat_with_job_copilot(
     )
 
 
-# --- Resume Upload & Text Extraction ---
-def _extract_text_from_bytes(filename: str, content: bytes) -> str:
-    lower = filename.lower()
-    if lower.endswith(".pdf"):
-        from pypdf import PdfReader
-
-        reader = PdfReader(io.BytesIO(content))
-        pages = [page.extract_text() or "" for page in reader.pages]
-        return "\n\n".join(p.strip() for p in pages if p.strip())
-    if lower.endswith(".docx"):
-        from docx import Document
-
-        doc = Document(io.BytesIO(content))
-        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
-    if lower.endswith((".txt", ".tex", ".md")):
-        return content.decode("utf-8", errors="replace")
-    raise HTTPException(
-        status_code=400,
-        detail="Unsupported file type. Upload a .pdf, .docx, .tex, .txt, or .md file.",
-    )
-
-
-@app.post("/api/resume/extract")
-async def extract_resume_text(
-    file: UploadFile = File(...),
-    user_id: str = Depends(get_current_user_id),
-):
-    """Extract plain text from an uploaded resume (.pdf, .docx, .tex, .txt, .md)."""
-    filename = file.filename or "resume.txt"
-    raw_bytes = await file.read()
-    if not raw_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(raw_bytes) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File exceeds 5 MB limit.")
-
-    text = _extract_text_from_bytes(filename, raw_bytes).strip()
-    if not text:
-        raise HTTPException(
-            status_code=422,
-            detail="Could not extract text from file. If it is a scanned PDF, paste text directly.",
-        )
-
-    return {
-        "filename": filename,
-        "text": text,
-        "characters": len(text),
-    }
-
-
-def _strip_latex_to_text(latex: str) -> str:
-    """Convert LaTeX resume source to clean plain text for agent context (saves tokens)."""
-    text = re.sub(r"%.*", "", latex)
-    text = re.sub(r"\\documentclass.*?\\begin\{document\}", "", text, flags=re.S)
-    text = text.replace(r"\end{document}", "")
-    text = re.sub(r"\\href\{[^}]*\}\{([^}]*)\}", r"\1", text)
-    text = re.sub(r"\\(?:textbf|textit|emph|underline|small|large|Large|LARGE|huge|scshape)\{([^}]*)\}", r"\1", text)
-    text = re.sub(r"\\(?:section|subsection|subsubsection)\*?\{([^}]*)\}", r"\n\n\1\n", text)
-    text = re.sub(r"\\item\b", "\n- ", text)
-    text = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", text)
-    text = text.replace("{", "").replace("}", "")
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text.strip()
-
-
-class TailorLatexRequest(BaseModel):
-    latex_content: str
-    job_match_id: str | None = None
-    missing_keywords: list[str] | None = None
-
-
-@app.get("/api/resumes")
-def list_resumes(user_id: str = Depends(get_current_user_id)):
-    """List all saved resume versions for the current user with signed Storage URLs."""
-    supabase = get_supabase()
-    resp = (
-        supabase.table("resumes")
-        .select("*")
-        .eq("user_id", user_id)
-        .order("is_active", desc=True)
-        .order("created_at", desc=True)
-        .execute()
-    )
-    rows = resp.data or []
-    for row in rows:
-        row["pdf_url"] = create_resume_signed_url(user_id, row.get("pdf_storage_path"), 3600)
-    return {"resumes": rows}
-
-
-@app.post("/api/resumes")
-async def create_resume_version(
-    name: str = Form("Master Resume"),
-    latex_content: str = Form(""),
-    extracted_text: str = Form(""),
-    set_active: bool = Form(True),
-    pdf_file: UploadFile | None = File(default=None),
-    tex_file: UploadFile | None = File(default=None),
-    user_id: str = Depends(get_current_user_id),
-):
-    """Save a resume version (PDF and/or LaTeX) to Supabase Storage 'resumes' bucket & Postgres."""
-    supabase = get_supabase()
-    resume_id = str(uuid.uuid4())
-    pdf_path: str | None = None
-    tex_path: str | None = None
-
-    final_latex = latex_content
-    final_text = extracted_text.strip()
-
-    if tex_file is not None:
-        tex_bytes = await tex_file.read()
-        if tex_bytes:
-            final_latex = tex_bytes.decode("utf-8", errors="replace")
-            tex_path = upload_resume_object(
-                user_id, f"{user_id}/{resume_id}.tex", tex_bytes, "application/x-tex"
-            )
-    elif final_latex.strip():
-        tex_path = upload_resume_object(
-            user_id,
-            f"{user_id}/{resume_id}.tex",
-            final_latex.encode("utf-8"),
-            "application/x-tex",
-        )
-
-    if pdf_file is not None:
-        pdf_bytes = await pdf_file.read()
-        if pdf_bytes:
-            if not final_text:
-                final_text = _extract_text_from_bytes(
-                    pdf_file.filename or "resume.pdf", pdf_bytes
-                ).strip()
-            pdf_path = upload_resume_object(
-                user_id, f"{user_id}/{resume_id}.pdf", pdf_bytes, "application/pdf"
-            )
-
-    if not final_text and final_latex.strip():
-        final_text = _strip_latex_to_text(final_latex)
-
-    if set_active:
-        supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
-
-    insert_res = (
-        supabase.table("resumes")
-        .insert(
-            {
-                "id": resume_id,
-                "user_id": user_id,
-                "name": name.strip() or "Untitled Resume",
-                "pdf_storage_path": pdf_path,
-                "tex_storage_path": tex_path,
-                "latex_content": final_latex,
-                "extracted_text": final_text,
-                "is_active": set_active,
-            }
-        )
-        .execute()
-    )
-
-    if set_active and final_text:
-        supabase.table("user_profiles").update(
-            {
-                "resume_text": final_text,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        ).eq("user_id", user_id).execute()
-
-    saved_row = insert_res.data[0]
-    saved_row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
-
-    return {"resume": saved_row}
-
-
-@app.patch("/api/resumes/{resume_id}/activate")
-def activate_resume_version(resume_id: str, user_id: str = Depends(get_current_user_id)):
-    """Select a resume version as active and sync its plain extracted text to user_profiles."""
-    supabase = get_supabase()
-    target = (
-        supabase.table("resumes")
-        .select("*")
-        .eq("id", resume_id)
-        .eq("user_id", user_id)
-        .single()
-        .execute()
-    )
-    if not target.data:
-        raise HTTPException(status_code=404, detail="Resume version not found")
-
-    row = target.data
-    plain_text = (row.get("extracted_text") or "").strip()
-    if not plain_text and row.get("latex_content"):
-        plain_text = _strip_latex_to_text(row["latex_content"])
-
-    supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
-    updated = (
-        supabase.table("resumes")
-        .update(
-            {
-                "is_active": True,
-                "extracted_text": plain_text,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        .eq("id", resume_id)
-        .eq("user_id", user_id)
-        .execute()
-    )
-
-    if plain_text:
-        supabase.table("user_profiles").update(
-            {
-                "resume_text": plain_text,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        ).eq("user_id", user_id).execute()
-
-    return {"resume": updated.data[0]}
-
-
-@app.delete("/api/resumes/{resume_id}")
-def delete_resume_version(resume_id: str, user_id: str = Depends(get_current_user_id)):
-    """Delete a resume version and remove its files from Supabase Storage."""
-    supabase = get_supabase()
-    target = (
-        supabase.table("resumes")
-        .select("pdf_storage_path, tex_storage_path")
-        .eq("id", resume_id)
-        .eq("user_id", user_id)
-        .single()
-        .execute()
-    )
-    if not target.data:
-        raise HTTPException(status_code=404, detail="Resume version not found")
-
-    paths = [p for p in [target.data.get("pdf_storage_path"), target.data.get("tex_storage_path")] if p]
-    if paths:
-        delete_resume_objects(user_id, paths)
-
-    supabase.table("resumes").delete().eq("id", resume_id).eq("user_id", user_id).execute()
-    return {"deleted": True}
-
-
 # --- Master Resume (RenderCV Formal ATS Workflow) ---
 class MasterResumeSaveRequest(BaseModel):
-    name: str = "Master Resume"
-    theme: str = "engineeringresumes"
+    name: str = Field(default="Master Resume", max_length=120)
+    theme: str = Field(default="engineeringresumes", max_length=64)
     data: StructuredResumeData
 
 
@@ -1728,9 +1668,11 @@ def get_master_resume(user_id: str = Depends(get_current_user_id)):
 @app.put("/api/resumes/master")
 def save_master_resume(
     payload: MasterResumeSaveRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """Save structured Master Resume Form, compile formal RenderCV A4 PDF, upload to Storage, and set active."""
+    enforce_user_rate_limit(request, user_id, "resume_ops", 30, window_seconds=300)
     supabase = get_supabase()
     theme = payload.theme if payload.theme in VALID_THEMES else "engineeringresumes"
 
@@ -1738,8 +1680,11 @@ def save_master_resume(
         pdf_bytes, typst_src, pages = compile_rendercv_pdf(
             payload.data, theme=theme, compact=False, auto_fit_one_page=True
         )
-    except Exception as exc:
+    except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"RenderCV build error: {exc}") from exc
+    except Exception as exc:
+        logger.error("RenderCV build failure: %s", exc)
+        raise HTTPException(status_code=422, detail="Could not compile resume PDF. Check section fields.") from exc
 
     resume_id = str(uuid.uuid4())
     pdf_path = upload_resume_object(
@@ -1791,16 +1736,21 @@ def save_master_resume(
 @app.post("/api/resumes/render-preview")
 def render_rendercv_preview(
     payload: RenderCVPreviewRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """Compile structured Master Resume Form to formal RenderCV A4 PDF bytes in-process (<0.3s)."""
+    enforce_user_rate_limit(request, user_id, "resume_ops", 30, window_seconds=300)
     theme = payload.theme if payload.theme in VALID_THEMES else "engineeringresumes"
     try:
         pdf_bytes, _typ, pages = compile_rendercv_pdf(
             payload.data, theme=theme, compact=payload.compact, auto_fit_one_page=True
         )
-    except Exception as exc:
+    except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"RenderCV preview error: {exc}") from exc
+    except Exception as exc:
+        logger.error("RenderCV preview failure: %s", exc)
+        raise HTTPException(status_code=422, detail="Could not render resume preview.") from exc
 
     return Response(
         content=pdf_bytes,
@@ -1814,13 +1764,15 @@ def render_rendercv_preview(
 
 @app.post("/api/resumes/prefill-master")
 async def prefill_master_resume_form(
+    request: Request,
     pdf_file: UploadFile | None = File(default=None),
     user_id: str = Depends(get_current_user_id),
 ):
     """Parse an uploaded PDF (or existing extracted resume text) into structured Form JSON using Groq + KB project URLs."""
+    enforce_user_rate_limit(request, user_id, "resume_ops", 30, window_seconds=300)
     raw_text = ""
     if pdf_file is not None:
-        raw_bytes = await pdf_file.read()
+        raw_bytes = await _read_bounded_upload(pdf_file)
         if raw_bytes:
             raw_text = _extract_text_from_bytes(pdf_file.filename or "resume.pdf", raw_bytes).strip()
 
@@ -1837,20 +1789,28 @@ async def prefill_master_resume_form(
     try:
         parsed = parse_resume_to_master_data(user_id, raw_text)
         return {"data": parsed.model_dump()}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Auto-fill failed: {exc}") from exc
+        logger.error("Auto-fill failed: %s", exc)
+        raise HTTPException(status_code=422, detail="Could not parse resume fields. Check your Groq key or try pasting sections manually.") from exc
 
 
 @app.post("/api/resumes/kb-suggestions")
 def get_kb_resume_builder_suggestions(
     payload: StructuredResumeData,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """Suggest missing projects, skills, and bullet improvements grounded in the user's Knowledge Base."""
+    enforce_user_rate_limit(request, user_id, "resume_ops", 30, window_seconds=300)
     try:
         return suggest_kb_resume_advice(user_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"KB suggestion error: {exc}") from exc
+        logger.error("KB resume suggestion error: %s", exc)
+        raise HTTPException(status_code=422, detail="Could not generate Knowledge Base suggestions right now.") from exc
 
 
 # --- Encrypted Per-User BYOK API Keys ---
@@ -1866,53 +1826,61 @@ def save_user_api_keys(
     user_id: str = Depends(get_current_user_id),
 ):
     """Encrypt and store user's BYOK API keys in Supabase user_api_keys."""
-    return upsert_user_keys(user_id, payload.model_dump())
+    try:
+        return upsert_user_keys(user_id, payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 class GroqModelsLookupRequest(BaseModel):
-    groq_api_key: str | None = None
+    groq_api_key: str | None = Field(default=None, max_length=512)
 
 
 class UserKeyTestRequest(BaseModel):
-    provider: str
-    groq_api_key: str | None = None
-    groq_model: str | None = None
-    apify_api_token: str | None = None
-    tavily_api_key: str | None = None
-    voyage_api_key: str | None = None
-    upstash_vector_rest_url: str | None = None
-    upstash_vector_rest_token: str | None = None
-    resend_api_key: str | None = None
-    from_email: str | None = None
-    test_to_email: str | None = None
-    s3_endpoint_url: str | None = None
-    s3_bucket: str | None = None
-    s3_region: str | None = None
-    s3_access_key_id: str | None = None
-    s3_secret_access_key: str | None = None
+    provider: Literal["groq", "apify", "tavily", "voyage", "upstash", "resend", "s3"]
+    groq_api_key: str | None = Field(default=None, max_length=512)
+    groq_model: str | None = Field(default=None, max_length=128)
+    apify_api_token: str | None = Field(default=None, max_length=512)
+    tavily_api_key: str | None = Field(default=None, max_length=512)
+    voyage_api_key: str | None = Field(default=None, max_length=512)
+    upstash_vector_rest_url: str | None = Field(default=None, max_length=512)
+    upstash_vector_rest_token: str | None = Field(default=None, max_length=512)
+    resend_api_key: str | None = Field(default=None, max_length=512)
+    from_email: str | None = Field(default=None, max_length=256)
+    test_to_email: str | None = Field(default=None, max_length=256)
+    s3_endpoint_url: str | None = Field(default=None, max_length=512)
+    s3_bucket: str | None = Field(default=None, max_length=256)
+    s3_region: str | None = Field(default=None, max_length=64)
+    s3_access_key_id: str | None = Field(default=None, max_length=512)
+    s3_secret_access_key: str | None = Field(default=None, max_length=512)
 
 
 @app.post("/api/keys/groq-models")
 def list_groq_models_for_user(
     payload: GroqModelsLookupRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """Validate a Groq API key and list available chat models with rate-limit guidance."""
+    enforce_user_rate_limit(request, user_id, "groq_models", 15, window_seconds=60)
     raw_key = (payload.groq_api_key or "").strip() or get_effective_keys(user_id).groq_api_key
     try:
         return fetch_available_groq_models(raw_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to contact Groq API: {exc}") from exc
+        logger.warning("Groq models lookup failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Failed to contact Groq API. Check your key and try again.") from exc
 
 
 @app.post("/api/keys/test")
 def verify_user_api_key(
     payload: UserKeyTestRequest,
+    request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """Run a live health check against the requested provider using entered or saved BYOK keys."""
+    enforce_user_rate_limit(request, user_id, "key_test", 15, window_seconds=60)
     try:
         return test_provider_key(
             user_id=user_id,
@@ -1926,7 +1894,7 @@ def verify_user_api_key(
         return {
             "ok": False,
             "provider": payload.provider,
-            "message": f"Connection check failed: {exc}",
+            "message": "Connection check failed. Check your credentials and try again.",
         }
 
 

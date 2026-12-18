@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -6,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """Application configuration loaded from environment variables."""
 
+    ENVIRONMENT: str = "development"
     SUPABASE_URL: str = ""
     SUPABASE_SERVICE_ROLE_KEY: str = ""
     GROQ_API_KEY: str = ""
@@ -19,13 +21,22 @@ class Settings(BaseSettings):
     RESEND_API_KEY: str = ""
     FROM_EMAIL: str = "Opportunity Alert <onboarding@resend.dev>"
     FRONTEND_URL: str = "http://localhost:3000"
+    ALLOWED_ORIGINS: str = ""
     CRON_SECRET: str = ""
     PERMANENT_DIGEST_HOUR_UTC: int = 3
     PERMANENT_DIGEST_MINUTE_UTC: int = 30
     API_KEY_ENCRYPTION_SECRET: str = ""
+    API_KEY_ENCRYPTION_PREVIOUS_SECRET: str = ""
     GITHUB_CLIENT_ID: str = ""
     GITHUB_CLIENT_SECRET: str = ""
     GITHUB_CLIENT_PASSWORD: str = ""
+
+    @property
+    def is_production(self) -> bool:
+        env = (self.ENVIRONMENT or "").strip().lower()
+        if env in ("production", "prod", "staging"):
+            return True
+        return os.getenv("RENDER", "").strip().lower() in ("1", "true", "yes")
 
     @model_validator(mode="after")
     def _normalize_github_secret(self) -> "Settings":

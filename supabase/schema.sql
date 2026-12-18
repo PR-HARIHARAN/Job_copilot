@@ -13,7 +13,6 @@ create table if not exists public.user_profiles (
   email_hour_utc int not null default 3,
   onboarding_completed boolean not null default false,
   github_username text not null default '',
-  github_token text not null default '',
   updated_at timestamptz not null default now()
 );
 
@@ -221,6 +220,7 @@ create table if not exists public.user_api_keys (
   s3_region text not null default 'auto',
   s3_access_key_id_enc text not null default '',
   s3_secret_access_key_enc text not null default '',
+  github_token_enc text not null default '',
   updated_at timestamptz not null default now()
 );
 
@@ -242,3 +242,89 @@ create policy "Users can update own API keys"
 create policy "Users can delete own API keys"
   on public.user_api_keys for delete
   using (auth.uid() = user_id);
+
+revoke all on public.user_api_keys from anon;
+revoke select, insert, update on public.user_api_keys from authenticated;
+
+grant select (
+  user_id,
+  groq_model,
+  upstash_vector_rest_url,
+  email_provider,
+  smtp_email,
+  from_email,
+  s3_endpoint_url,
+  s3_bucket,
+  s3_region,
+  updated_at
+) on public.user_api_keys to authenticated;
+
+create or replace view public.user_api_key_metadata
+with (security_invoker = true) as
+select
+  user_id,
+  groq_model,
+  upstash_vector_rest_url,
+  email_provider,
+  smtp_email,
+  from_email,
+  s3_endpoint_url,
+  s3_bucket,
+  s3_region,
+  updated_at
+from public.user_api_keys;
+
+grant select on public.user_api_key_metadata to authenticated;
+
+-- 9. github_oauth_states (single-use cryptographic state for OAuth CSRF prevention)
+create table if not exists public.github_oauth_states (
+  state text primary key,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  redirect_uri text not null,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists github_oauth_states_expires_idx
+  on public.github_oauth_states (expires_at);
+
+alter table public.github_oauth_states enable row level security;
+revoke all on public.github_oauth_states from public, anon, authenticated;
+grant all on public.github_oauth_states to service_role;
+
+-- 10. Child table job_match_id ownership trigger
+create or replace function public.enforce_job_match_owner()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if new.job_match_id is not null then
+    if not exists (
+      select 1
+      from public.job_matches jm
+      where jm.id = new.job_match_id
+        and jm.user_id = new.user_id
+    ) then
+      raise exception 'job_match_id does not belong to user_id';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_application_answers_owner on public.application_answers;
+create trigger trg_application_answers_owner
+  before insert or update on public.application_answers
+  for each row execute function public.enforce_job_match_owner();
+
+drop trigger if exists trg_chat_messages_owner on public.chat_messages;
+create trigger trg_chat_messages_owner
+  before insert or update on public.chat_messages
+  for each row execute function public.enforce_job_match_owner();
+
+drop trigger if exists trg_resumes_owner on public.resumes;
+create trigger trg_resumes_owner
+  before insert or update on public.resumes
+  for each row execute function public.enforce_job_match_owner();

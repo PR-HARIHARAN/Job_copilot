@@ -94,7 +94,10 @@ def test_upstash_vector_rest_operations():
         }
     }
 
-    with patch("app.services.vector_store.httpx.post", return_value=mock_resp) as post_mock:
+    mock_dns = [(2, 1, 6, "", ("93.184.216.34", 0))]
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=mock_dns), patch(
+        "app.services.vector_store.httpx.post", return_value=mock_resp
+    ) as post_mock:
         upsert_kb_vector(
             "https://test-vector.upstash.io/",
             "tok_123",
@@ -120,13 +123,17 @@ def test_upstash_vector_rest_operations():
             }
         ]
     }
-    with patch("app.services.vector_store.httpx.post", return_value=query_resp):
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=mock_dns), patch(
+        "app.services.vector_store.httpx.post", return_value=query_resp
+    ):
         matches = query_kb_vectors("https://test-vector.upstash.io", "tok_123", "user-1", [0.1] * 512, top_k=3)
         assert matches[0]["similarity"] == 0.92
 
     del_resp = MagicMock()
     del_resp.raise_for_status.return_value = None
-    with patch("app.services.vector_store.httpx.request", return_value=del_resp) as del_mock:
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=mock_dns), patch(
+        "app.services.vector_store.httpx.request", return_value=del_resp
+    ) as del_mock:
         delete_kb_vectors("https://test-vector.upstash.io", "tok_123", "user-1", ["kb-1"])
         assert del_mock.call_args.args[0] == "DELETE"
         assert del_mock.call_args.args[1] == "https://test-vector.upstash.io/delete/user-1"
@@ -177,7 +184,10 @@ def test_upstash_project_only_filter():
             },
         ]
     }
-    with patch("app.services.vector_store.httpx.post", return_value=query_resp):
+    mock_dns = [(2, 1, 6, "", ("93.184.216.34", 0))]
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=mock_dns), patch(
+        "app.services.vector_store.httpx.post", return_value=query_resp
+    ):
         projects = query_kb_vectors(
             "https://test-vector.upstash.io",
             "tok_123",
@@ -386,9 +396,10 @@ def test_test_provider_key_verifies_upstash_dims_and_resend_domains():
     cm.__enter__.return_value.get.return_value = upstash_bad
     cm.__exit__.return_value = False
 
-    with patch("app.services.user_keys._fetch_raw_row", return_value={}), patch(
-        "app.services.user_keys.httpx.Client", return_value=cm
-    ):
+    mock_dns = [(2, 1, 6, "", ("93.184.216.34", 0))]
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=mock_dns), patch(
+        "app.services.user_keys._fetch_raw_row", return_value={}
+    ), patch("app.services.user_keys.httpx.Client", return_value=cm):
         res_bad = test_provider_key(
             "u1",
             "upstash",
@@ -453,12 +464,14 @@ def test_object_storage_s3_upload_and_inline_signed_url():
         upload_resume_object,
     )
 
-    assert (
-        normalize_s3_endpoint("s3.us-west-004.backblazeb2.com/")
-        == "https://s3.us-west-004.backblazeb2.com"
-    )
-    assert derive_s3_region("https://s3.us-west-004.backblazeb2.com", "") == "us-west-004"
-    assert derive_s3_region("https://fly.storage.tigris.dev", "auto") == "auto"
+    mock_dns = [(2, 1, 6, "", ("93.184.216.34", 0))]
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=mock_dns):
+        assert (
+            normalize_s3_endpoint("s3.us-west-004.backblazeb2.com/")
+            == "https://s3.us-west-004.backblazeb2.com"
+        )
+        assert derive_s3_region("https://s3.us-west-004.backblazeb2.com", "") == "us-west-004"
+        assert derive_s3_region("https://fly.storage.tigris.dev", "auto") == "auto"
 
     mock_client = MagicMock()
     mock_client.generate_presigned_url.return_value = "https://b2.example/presigned.pdf"
@@ -470,9 +483,9 @@ def test_object_storage_s3_upload_and_inline_signed_url():
         s3_secret_access_key="K005secret",
     )
 
-    with patch("app.services.object_storage.boto3.client", return_value=mock_client) as mock_boto, patch(
-        "app.services.object_storage.get_effective_keys", return_value=s3_keys
-    ):
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=mock_dns), patch(
+        "app.services.object_storage.boto3.client", return_value=mock_client
+    ) as mock_boto, patch("app.services.object_storage.get_effective_keys", return_value=s3_keys):
         res = test_s3_connection(
             "https://s3.us-west-004.backblazeb2.com",
             "my-resumes",
@@ -515,7 +528,9 @@ def test_object_storage_s3_upload_and_inline_signed_url():
         {"Error": {"Code": "403", "Message": "Forbidden"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
         "PutObject",
     )
-    with patch("app.services.object_storage.boto3.client", return_value=master_fail_client):
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=mock_dns), patch(
+        "app.services.object_storage.boto3.client", return_value=master_fail_client
+    ):
         master_res = test_s3_connection(
             "s3.us-east-005.backblazeb2.com",
             "Resume20",
@@ -608,7 +623,10 @@ def test_upstash_422_raises_actionable_message_and_rejects_hybrid_index():
         request=req,
         json={"error": "Invalid vector dimension: 512, expected: 1536", "status": 422},
     )
-    with patch("app.services.vector_store.httpx.post", return_value=err_resp):
+    mock_dns = [(2, 1, 6, "", ("93.184.216.34", 0))]
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=mock_dns), patch(
+        "app.services.vector_store.httpx.post", return_value=err_resp
+    ):
         with pytest.raises(httpx.HTTPStatusError) as exc_info:
             upsert_kb_vector(
                 "https://vec.upstash.io",
@@ -635,9 +653,9 @@ def test_upstash_422_raises_actionable_message_and_rejects_hybrid_index():
     mock_http = MagicMock()
     mock_http.__enter__.return_value = mock_http
     mock_http.get.return_value = hybrid_resp
-    with patch("app.services.user_keys._fetch_raw_row", return_value={}), patch(
-        "app.services.user_keys.httpx.Client", return_value=mock_http
-    ):
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=mock_dns), patch(
+        "app.services.user_keys._fetch_raw_row", return_value={}
+    ), patch("app.services.user_keys.httpx.Client", return_value=mock_http):
         hybrid_check = test_provider_key(
             "u1",
             "upstash",
@@ -688,3 +706,292 @@ def test_auth_retries_transient_eagain_and_coalesces():
     assert u2 == "user-123"
     # First request retried once (2 attempts); concurrent caller reused cached result (0 extra HTTP calls)
     assert calls == 2
+
+
+# --- Checkpoint 1 Security Hardening Regression Tests ---
+def test_url_guard_blocks_ssrf_and_unsafe_redirects():
+    import httpx
+    import pytest
+    from app.services.url_guard import (
+        normalize_and_validate_s3_endpoint,
+        safe_http_get,
+        validate_public_web_url,
+        validate_upstash_url,
+    )
+
+    for bad in [
+        "http://127.0.0.1:8000/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://localhost/secret",
+        "https://[::1]/secret",
+        "http://10.0.0.5/internal",
+        "https://user:pass@jobs.lever.co/acme",
+        "ftp://jobs.lever.co/acme",
+    ]:
+        with pytest.raises(ValueError):
+            validate_public_web_url(bad)
+
+    for bad_upstash in [
+        "http://test.upstash.io",
+        "https://evil.com",
+        "https://user:pass@test.upstash.io",
+        "https://169.254.169.254",
+    ]:
+        with pytest.raises(ValueError):
+            validate_upstash_url(bad_upstash)
+
+    for bad_s3 in [
+        "http://s3.us-west-004.backblazeb2.com",
+        "https://169.254.169.254",
+        "https://evil-internal.local",
+    ]:
+        with pytest.raises(ValueError):
+            normalize_and_validate_s3_endpoint(bad_s3)
+
+    # DNS rebinding check: public domain resolving to loopback/metadata must be blocked
+    loopback_dns = [(2, 1, 6, "", ("127.0.0.1", 0))]
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=loopback_dns):
+        with pytest.raises(ValueError, match="private, loopback, or reserved"):
+            validate_public_web_url("https://rebind.example.com/job")
+        with pytest.raises(ValueError, match="private, loopback, or reserved"):
+            validate_upstash_url("https://good-slug.upstash.io")
+
+    # Redirect hopping to internal address must be rejected before second hop executes
+    public_dns = [(2, 1, 6, "", ("93.184.216.34", 0))]
+    redir_resp = httpx.Response(
+        302,
+        request=httpx.Request("GET", "https://boards.greenhouse.io/acme/jobs/1"),
+        headers={"Location": "http://127.0.0.1:8000/internal"},
+    )
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_client.get.return_value = redir_resp
+    with patch("app.services.url_guard.socket.getaddrinfo", return_value=public_dns), patch(
+        "app.services.url_guard.httpx.Client", return_value=mock_client
+    ):
+        with pytest.raises(ValueError):
+            safe_http_get("https://boards.greenhouse.io/acme/jobs/1")
+    assert mock_client.get.call_count == 1
+
+
+def test_production_encryption_secret_required_and_rotation_works():
+    import pytest
+    from app.services.user_keys import _fernet_from_secret, _get_fernet
+
+    prod_cfg_missing = MagicMock(
+        is_production=True,
+        API_KEY_ENCRYPTION_SECRET="",
+        API_KEY_ENCRYPTION_PREVIOUS_SECRET="",
+        SUPABASE_SERVICE_ROLE_KEY="should-never-be-used",
+    )
+    with patch("app.services.user_keys.get_settings", return_value=prod_cfg_missing):
+        with pytest.raises(RuntimeError, match="API_KEY_ENCRYPTION_SECRET"):
+            _get_fernet()
+
+    old_f = _fernet_from_secret("old-rotation-secret-123456")
+    ciphertext = old_f.encrypt(b"gsk_rotated_secret_value").decode("utf-8")
+
+    rotated_cfg = MagicMock(
+        is_production=True,
+        API_KEY_ENCRYPTION_SECRET="new-rotation-secret-987654",
+        API_KEY_ENCRYPTION_PREVIOUS_SECRET="old-rotation-secret-123456",
+    )
+    with patch("app.services.user_keys.get_settings", return_value=rotated_cfg):
+        mf = _get_fernet()
+        assert mf.decrypt(ciphertext.encode("utf-8")).decode("utf-8") == "gsk_rotated_secret_value"
+
+
+def test_cors_exact_allowlist_rejects_arbitrary_subdomains():
+    from app.main import _get_allowed_origins
+
+    prod_cfg = MagicMock(
+        is_production=True,
+        FRONTEND_URL="https://job-copilot-theta-seven.vercel.app/",
+        ALLOWED_ORIGINS="https://custom.example.com",
+    )
+    origins = _get_allowed_origins(prod_cfg)
+    assert origins == [
+        "https://custom.example.com",
+        "https://job-copilot-theta-seven.vercel.app",
+    ]
+    assert "http://localhost:3000" not in origins
+    assert "https://evil.vercel.app" not in origins
+
+
+def test_github_oauth_state_single_use_and_redirect_validation():
+    from urllib.parse import parse_qs, urlparse
+    from app.db import get_current_user_id
+
+    cfg = MagicMock(
+        is_production=False,
+        GITHUB_CLIENT_ID="gh_client_123",
+        GITHUB_CLIENT_SECRET="gh_secret_456",
+        FRONTEND_URL="http://localhost:3000",
+        ALLOWED_ORIGINS="",
+    )
+    fake_state_table: dict[str, dict] = {}
+
+    class _FakeStateQuery:
+        def __init__(self):
+            self._action = None
+            self._row = None
+            self._filters = {}
+
+        def insert(self, data):
+            self._action = "insert"
+            self._row = data
+            return self
+
+        def delete(self):
+            self._action = "delete"
+            return self
+
+        def eq(self, key, val):
+            self._filters[key] = val
+            return self
+
+        def execute(self):
+            if self._action == "insert":
+                fake_state_table[self._row["state"]] = dict(self._row)
+                return MagicMock(data=[self._row])
+            if self._action == "delete":
+                row = fake_state_table.get(self._filters.get("state"))
+                if row and row.get("user_id") == self._filters.get("user_id"):
+                    del fake_state_table[row["state"]]
+                    return MagicMock(data=[row])
+                return MagicMock(data=[])
+            return MagicMock(data=[])
+
+    fake_sb = MagicMock()
+    fake_sb.table.side_effect = lambda name: _FakeStateQuery() if name == "github_oauth_states" else MagicMock()
+
+    app.dependency_overrides[get_current_user_id] = lambda: "user-oauth-1"
+    try:
+        with patch("app.main.get_settings", return_value=cfg), patch(
+            "app.main.get_supabase", return_value=fake_sb
+        ):
+            bad_redir = client.get(
+                "/api/github/oauth/url",
+                params={"redirect_uri": "https://evil.example.com/knowledge"},
+            )
+            assert bad_redir.status_code == 400
+
+            url_res = client.get(
+                "/api/github/oauth/url",
+                params={"redirect_uri": "http://localhost:3000/knowledge"},
+            )
+            assert url_res.status_code == 200
+            parsed = urlparse(url_res.json()["url"])
+            qs = parse_qs(parsed.query)
+            state_val = qs["state"][0]
+            assert state_val != "user-oauth-1"
+            assert qs["scope"][0] == "read:user"
+
+            # Wrong state rejected
+            bad_state = client.post(
+                "/api/github/oauth/callback",
+                json={
+                    "code": "gh-code-1",
+                    "state": "tampered-state-value-123456",
+                    "redirect_uri": "http://localhost:3000/knowledge",
+                },
+            )
+            assert bad_state.status_code == 400
+
+            # Valid single-use state exchanges token and encrypts it via user_api_keys
+            tok_resp = MagicMock()
+            tok_resp.json.return_value = {"access_token": "gho_real_oauth_token"}
+            mock_http = MagicMock()
+            mock_http.__enter__.return_value = mock_http
+            mock_http.post.return_value = tok_resp
+
+            with patch("httpx.Client", return_value=mock_http), patch(
+                "app.main.list_github_repos", return_value=("octocat", [])
+            ), patch("app.main.save_saved_github_credentials") as save_creds:
+                ok_res = client.post(
+                    "/api/github/oauth/callback",
+                    json={
+                        "code": "gh-code-1",
+                        "state": state_val,
+                        "redirect_uri": "http://localhost:3000/knowledge",
+                    },
+                )
+            assert ok_res.status_code == 200
+            save_creds.assert_called_once_with("user-oauth-1", "octocat", "gho_real_oauth_token")
+
+            # Replaying same state must fail
+            replay_res = client.post(
+                "/api/github/oauth/callback",
+                json={
+                    "code": "gh-code-2",
+                    "state": state_val,
+                    "redirect_uri": "http://localhost:3000/knowledge",
+                },
+            )
+            assert replay_res.status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_github_credentials_encrypted_in_user_api_keys():
+    from app.services.user_keys import decrypt_secret, save_saved_github_credentials
+
+    profile_table = MagicMock()
+    keys_table = MagicMock()
+    sb = MagicMock()
+    sb.table.side_effect = lambda name: profile_table if name == "user_profiles" else keys_table
+
+    with patch("app.services.user_keys.get_supabase", return_value=sb):
+        save_saved_github_credentials("u-gh", "octocat", "gho_secret_token")
+
+    profile_update_arg = profile_table.update.call_args.args[0]
+    assert profile_update_arg["github_username"] == "octocat"
+    assert "github_token" not in profile_update_arg
+
+    keys_upsert_arg = keys_table.upsert.call_args.args[0]
+    assert keys_upsert_arg["user_id"] == "u-gh"
+    assert keys_upsert_arg["github_token_enc"] != "gho_secret_token"
+    assert decrypt_secret(keys_upsert_arg["github_token_enc"]) == "gho_secret_token"
+
+
+def test_storage_key_isolation_blocks_traversal_and_cross_tenant():
+    import pytest
+    from app.services.object_storage import _assert_user_owned_key
+
+    assert _assert_user_owned_key("user-1", "user-1/resume.pdf") == "user-1/resume.pdf"
+    with pytest.raises(ValueError):
+        _assert_user_owned_key("user-1", "user-2/resume.pdf")
+    with pytest.raises(ValueError):
+        _assert_user_owned_key("user-1", "user-1/../user-2/resume.pdf")
+
+
+def test_rate_limiting_and_schema_validation():
+    import uuid
+    from app.db import get_current_user_id
+
+    uid = f"rate-user-{uuid.uuid4()}"
+    app.dependency_overrides[get_current_user_id] = lambda: uid
+    try:
+        # Schema enum checks
+        bad_kb = client.post(
+            "/api/kb",
+            json={"title": "Test", "category": "invalid_cat", "content": "Details"},
+        )
+        assert bad_kb.status_code == 422
+
+        bad_job = client.patch("/api/jobs/job-1", json={"status": "not_a_status"})
+        assert bad_job.status_code == 422
+
+        # Rate limit (max 15 calls / 60s for /api/keys/test)
+        with patch(
+            "app.main.test_provider_key",
+            return_value={"ok": True, "provider": "groq", "message": "ok"},
+        ):
+            statuses = [
+                client.post("/api/keys/test", json={"provider": "groq", "groq_api_key": "gsk_123"}).status_code
+                for _ in range(16)
+            ]
+        assert all(s == 200 for s in statuses[:15])
+        assert statuses[15] == 429
+    finally:
+        app.dependency_overrides.clear()
