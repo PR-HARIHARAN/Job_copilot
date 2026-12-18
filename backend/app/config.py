@@ -30,6 +30,12 @@ class Settings(BaseSettings):
     GITHUB_CLIENT_ID: str = ""
     GITHUB_CLIENT_SECRET: str = ""
     GITHUB_CLIENT_PASSWORD: str = ""
+    WORKER_MODE: str = "embedded"
+    WORKER_POLL_INTERVAL_SECONDS: float = 1.0
+    WORKER_LEASE_SECONDS: int = 60
+    WORKER_HEARTBEAT_SECONDS: int = 15
+    WORKER_MAX_CONCURRENT_RUNS: int = 3
+    MAX_RUN_EVENTS_PER_RUN: int = 200
 
     @property
     def is_production(self) -> bool:

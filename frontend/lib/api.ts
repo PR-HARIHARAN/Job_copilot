@@ -162,9 +162,11 @@ export async function streamJobChat(
 }
 
 export interface PipelineEvent {
-  step: "plan" | "discover" | "extract" | "filter" | "analyze" | "email" | "complete" | "error";
+  step: "plan" | "discover" | "extract" | "filter" | "analyze" | "email" | "complete" | "error" | "cancelled";
   status: string;
   message: string;
+  run_id?: string;
+  event_id?: number;
   company?: string;
   company_verified?: boolean;
   posting_year?: string;
@@ -175,33 +177,174 @@ export interface PipelineEvent {
   job?: import("./supabase").JobMatch | null;
 }
 
-async function _readSseEvents<T>(res: Response, onEvent: (event: T) => void): Promise<void> {
+export interface WorkflowRun {
+  id: string;
+  workflow_type: "daily_pipeline" | "manual_job" | "github_import" | "tailor_resume";
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  error: string;
+  attempt_count: number;
+  max_attempts: number;
+  payload?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+async function _readSseEvents<T>(
+  res: Response,
+  onEvent: (event: T) => void,
+  state?: { runId?: string | null; lastEventId: number; terminal: boolean }
+): Promise<void> {
   if (!res.body) {
     throw new Error(`Stream response missing body (${res.status})`);
   }
+  const headerRunId = res.headers.get("X-Run-Id");
+  if (state && headerRunId && !state.runId) {
+    state.runId = headerRunId;
+  }
+
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+
+  const processFrame = (frame: string) => {
+    const dataLines: string[] = [];
+    for (const rawLine of frame.split(/\r?\n/)) {
+      if (!rawLine || rawLine.startsWith(":")) continue;
+      if (rawLine.startsWith("id:")) {
+        const parsedId = Number(rawLine.slice(3).trim());
+        if (state && Number.isFinite(parsedId) && parsedId > state.lastEventId) {
+          state.lastEventId = parsedId;
+        }
+        continue;
+      }
+      if (rawLine.startsWith("data:")) {
+        dataLines.push(rawLine.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const jsonStr = dataLines.join("\n").trim();
+    if (!jsonStr) return;
+    try {
+      const parsed = JSON.parse(jsonStr) as Record<string, unknown>;
+      if (state) {
+        if (typeof parsed.run_id === "string" && parsed.run_id) {
+          state.runId = parsed.run_id;
+        }
+        if (typeof parsed.event_id === "number" && parsed.event_id > state.lastEventId) {
+          state.lastEventId = parsed.event_id;
+        }
+        const step = parsed.step;
+        const type = parsed.type;
+        if (
+          step === "complete" ||
+          step === "error" ||
+          step === "cancelled" ||
+          type === "done"
+        ) {
+          state.terminal = true;
+        }
+      }
+      onEvent(parsed as unknown as T);
+    } catch (e) {
+      if (e instanceof SyntaxError) return;
+      throw e;
+    }
+  };
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      if (!line.startsWith("data: ")) continue;
-      const jsonStr = line.slice(6).trim();
-      if (!jsonStr) continue;
-      try {
-        onEvent(JSON.parse(jsonStr) as T);
-      } catch (e) {
-        if (e instanceof SyntaxError) continue;
-        throw e;
-      }
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop() || "";
+    for (const frame of frames) {
+      processFrame(frame);
     }
   }
+  if (buffer.trim()) {
+    processFrame(buffer);
+  }
+}
+
+async function _readDurableSseStream<T>(
+  initialRes: Response,
+  onEvent: (event: T) => void
+): Promise<void> {
+  const state: { runId: string | null; lastEventId: number; terminal: boolean } = {
+    runId: initialRes.headers.get("X-Run-Id"),
+    lastEventId: 0,
+    terminal: false,
+  };
+
+  let lastErr: unknown = null;
+  try {
+    await _readSseEvents<T>(initialRes, onEvent, state);
+  } catch (err) {
+    lastErr = err;
+  }
+
+  for (let attempt = 0; !state.terminal && state.runId && attempt < 6; attempt++) {
+    await new Promise((r) => setTimeout(r, Math.min(4000, 800 * (attempt + 1))));
+    try {
+      const baseHeaders = await getAuthHeaders();
+      const headers = new Headers(baseHeaders);
+      if (state.lastEventId > 0) {
+        headers.set("Last-Event-ID", String(state.lastEventId));
+      }
+      const res = await fetch(
+        `${BACKEND_URL}/api/runs/${encodeURIComponent(state.runId)}/stream?after_id=${state.lastEventId}`,
+        { headers }
+      );
+      if (!res.ok) {
+        if (res.status === 404 || res.status === 401 || res.status === 403) break;
+        continue;
+      }
+      await _readSseEvents<T>(res, onEvent, state);
+      lastErr = null;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  if (!state.terminal && lastErr) {
+    throw lastErr;
+  }
+}
+
+export async function listWorkflowRuns(workflowType?: string): Promise<WorkflowRun[]> {
+  const q = workflowType ? `?workflow_type=${encodeURIComponent(workflowType)}` : "";
+  const res = await apiFetch<{ runs: WorkflowRun[] }>(`/api/runs${q}`);
+  return res.runs || [];
+}
+
+export async function resumeWorkflowRunStream<T>(
+  runId: string,
+  onEvent: (event: T) => void,
+  afterId = 0
+): Promise<void> {
+  const baseHeaders = await getAuthHeaders();
+  const headers = new Headers(baseHeaders);
+  if (afterId > 0) {
+    headers.set("Last-Event-ID", String(afterId));
+  }
+  const res = await fetch(
+    `${BACKEND_URL}/api/runs/${encodeURIComponent(runId)}/stream?after_id=${afterId}`,
+    { headers }
+  );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(_extractErrorMessage(errText, res.status));
+  }
+  await _readDurableSseStream<T>(res, onEvent);
+}
+
+export async function cancelWorkflowRun(runId: string): Promise<WorkflowRun> {
+  const res = await apiFetch<{ run: WorkflowRun }>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: "POST",
+  });
+  return res.run;
 }
 
 export async function streamPipelineRun(
@@ -218,7 +361,7 @@ export async function streamPipelineRun(
     const errText = await res.text().catch(() => "");
     throw new Error(_extractErrorMessage(errText, res.status));
   }
-  await _readSseEvents<PipelineEvent>(res, onEvent);
+  await _readDurableSseStream<PipelineEvent>(res, onEvent);
 }
 
 export async function streamManualJobSubmission(
@@ -235,7 +378,7 @@ export async function streamManualJobSubmission(
     const errText = await res.text().catch(() => "");
     throw new Error(errText || `Manual job analysis failed (${res.status})`);
   }
-  await _readSseEvents<PipelineEvent>(res, onEvent);
+  await _readDurableSseStream<PipelineEvent>(res, onEvent);
 }
 
 export async function uploadResumeFile(
@@ -454,9 +597,11 @@ export async function getResumeKbSuggestions(
 }
 
 export interface TailorEvent {
-  step: "retrieve" | "edit" | "verify_groundedness" | "compile_a4" | "store" | "complete" | "error";
+  step: "retrieve" | "edit" | "verify_groundedness" | "compile_a4" | "store" | "complete" | "error" | "cancelled";
   status: string;
   message: string;
+  run_id?: string;
+  event_id?: number;
   saved_resume?: ResumeVersion;
 }
 
@@ -495,7 +640,7 @@ export async function streamTailorResume(
     throw new Error(_extractErrorMessage(errText, res.status));
   }
 
-  await _readSseEvents<TailorEvent>(res, onEvent);
+  await _readDurableSseStream<TailorEvent>(res, onEvent);
 }
 
 export interface GitHubRepo {
@@ -512,9 +657,11 @@ export interface GitHubRepo {
 }
 
 export interface GitHubImportEvent {
-  step: "fetch_readme" | "synthesize" | "store_kb" | "complete" | "error";
+  step: "fetch_readme" | "synthesize" | "store_kb" | "complete" | "error" | "cancelled";
   status: string;
   message: string;
+  run_id?: string;
+  event_id?: number;
   repo?: string;
   item?: import("./supabase").KnowledgeBaseItem;
   saved_items?: import("./supabase").KnowledgeBaseItem[];
@@ -596,9 +743,9 @@ export async function streamGitHubImport(
     const errText = await res.text().catch(() => "");
     throw new Error(_extractErrorMessage(errText, res.status));
   }
-  await _readSseEvents<GitHubImportEvent>(res, (evt) => {
+  await _readDurableSseStream<GitHubImportEvent>(res, (evt) => {
     onEvent(evt);
-    if (evt.step === "error" || evt.status === "error") {
+    if (evt.step === "error" || evt.step === "cancelled" || evt.status === "error") {
       throw new Error(evt.message || "GitHub project import failed");
     }
   });

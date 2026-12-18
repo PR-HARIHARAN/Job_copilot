@@ -294,7 +294,8 @@ def embed_and_store_kb(state: GitHubKBState, config: RunnableConfig) -> dict:
         })
 
         embedding = embed_document(f"{title}\n{content}", api_key=keys.voyage_api_key)
-        item_id = str(uuid.uuid4())
+        repo_key = (item.get("full_name") or title).strip().lower()
+        item_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"github:{user_id}:{repo_key}"))
         created_at = datetime.now(timezone.utc).isoformat()
         upsert_kb_vector(
             url=keys.upstash_vector_rest_url,

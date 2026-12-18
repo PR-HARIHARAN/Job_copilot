@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import asynccontextmanager
+import hashlib
 import io
 import json
 import logging
@@ -6,26 +8,23 @@ import re
 import secrets
 import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlencode, urlparse
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.db import get_current_user_id, get_supabase
-from app.graphs.daily_pipeline import daily_pipeline_graph, manual_job_graph
-from app.graphs.github_kb_agent import github_kb_graph, list_github_repos
+from app.graphs.github_kb_agent import list_github_repos
 from app.graphs.job_chat import stream_job_chat
 from app.graphs.copilot import stream_copilot
 from app.graphs.resume_tailor import (
     generate_resume_suggestions,
     load_master_resume_record,
     parse_resume_to_master_data,
-    resume_tailor_graph,
     retrieve_kb_projects_tool,
     suggest_kb_resume_advice,
 )
@@ -43,6 +42,15 @@ from app.services.object_storage import (
     upload_resume_object,
 )
 from app.services.rate_limit import check_rate_limit, enforce_user_rate_limit, get_client_ip
+from app.services.run_manager import (
+    DurableWorker,
+    cancel_run,
+    enqueue_or_get_run,
+    get_run,
+    list_run_events,
+    list_user_runs,
+    subscribe_run_sse,
+)
 from app.services.url_guard import validate_public_web_url
 from app.services.user_keys import (
     clear_saved_github_credentials,
@@ -66,7 +74,34 @@ from app.services.vector_store import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="AI Daily Job Matcher & Application Copilot API", version="1.0.0")
+_embedded_worker: DurableWorker | None = None
+
+
+def _wake_worker() -> None:
+    if _embedded_worker is not None:
+        _embedded_worker.wake()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global _embedded_worker
+    cfg = get_settings()
+    if (cfg.WORKER_MODE or "embedded").strip().lower() == "embedded":
+        _embedded_worker = DurableWorker()
+        _embedded_worker.start()
+    try:
+        yield
+    finally:
+        if _embedded_worker is not None:
+            _embedded_worker.stop(wait_seconds=5.0)
+            _embedded_worker = None
+
+
+app = FastAPI(
+    title="AI Daily Job Matcher & Application Copilot API",
+    version="1.0.0",
+    lifespan=lifespan,
+)
 
 
 def _normalize_origin(raw: str) -> str:
@@ -98,8 +133,8 @@ app.add_middleware(
     allow_origins=_get_allowed_origins(settings),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
-    expose_headers=["X-Page-Count"],
+    allow_headers=["Authorization", "Content-Type", "Last-Event-ID", "Idempotency-Key"],
+    expose_headers=["X-Page-Count", "X-Run-Id"],
 )
 
 
@@ -231,9 +266,6 @@ class ProposalDecision(BaseModel):
     approve: bool
 
 
-_LANGGRAPH_EXECUTOR = ThreadPoolExecutor(max_workers=6)
-_CRON_EXECUTOR = ThreadPoolExecutor(max_workers=2)
-
 _SSE_HEADERS = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",
@@ -241,26 +273,19 @@ _SSE_HEADERS = {
 }
 
 
-def _sse_response(queue: asyncio.Queue[dict | None]) -> StreamingResponse:
-    """Wrap an asyncio.Queue in an SSE StreamingResponse with 12s keep-alive heartbeats."""
-    async def event_generator():
-        try:
-            while True:
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=12.0)
-                except asyncio.TimeoutError:
-                    yield ": ping\n\n"
-                    continue
-                if item is None:
-                    break
-                yield f"data: {json.dumps(item)}\n\n"
-        except asyncio.CancelledError:
-            raise
+def _parse_cursor(last_event_id: str | None, after_id: int | None) -> int:
+    if after_id is not None and after_id > 0:
+        return after_id
+    if last_event_id and last_event_id.strip().isdigit():
+        return int(last_event_id.strip())
+    return 0
 
+
+def _durable_sse_response(run_id: str, user_id: str, after_id: int = 0) -> StreamingResponse:
     return StreamingResponse(
-        event_generator(),
+        subscribe_run_sse(run_id, user_id, after_id=after_id),
         media_type="text/event-stream",
-        headers=_SSE_HEADERS,
+        headers={**_SSE_HEADERS, "X-Run-Id": str(run_id)},
     )
 
 
@@ -270,56 +295,19 @@ def health_check():
     return {"status": "ok"}
 
 
-# --- Cron & Pipeline ---
+# --- Durable Workflow Runs & Cron ---
 class RunPipelineRequest(BaseModel):
     channels: list[Literal["tavily", "linkedin", "x"]] = Field(
         default_factory=lambda: ["tavily", "linkedin", "x"], min_length=1, max_length=3
     )
 
 
-def _run_pipeline_for_profile(profile: dict, channels: list[str] | None = None) -> dict:
-    result = daily_pipeline_graph.invoke(
-        {
-            "user_profile": profile,
-            "channels": channels or ["tavily", "linkedin", "x"],
-            "search_plan": {},
-            "search_queries": [],
-            "social_queries": [],
-            "search_urls": [],
-            "social_posts": [],
-            "extracted_jobs": [],
-            "jobs_to_analyze": [],
-            "analyzed_jobs": [],
-            "email_status": "pending",
-        }
-    )
-    return {
-        "user_id": profile["user_id"],
-        "jobs_found": len(result.get("analyzed_jobs") or []),
-        "email_status": result.get("email_status", "unknown"),
-    }
-
-
-def _run_cron_batch(profiles: list[dict]) -> None:
-    """Execute daily pipeline for onboarded users with bounded concurrency (max 2)."""
-    def _run_one(profile: dict) -> None:
-        try:
-            _run_pipeline_for_profile(profile, channels=["tavily", "linkedin", "x"])
-        except Exception as exc:
-            logger.error("Pipeline failed for user %s: %s", profile.get("user_id"), exc)
-
-    futures = [_CRON_EXECUTOR.submit(_run_one, p) for p in profiles]
-    for fut in futures:
-        fut.result()
-
-
 @app.post("/api/cron/daily-digest", status_code=status.HTTP_202_ACCEPTED)
 def run_daily_digest_cron(
     request: Request,
-    background_tasks: BackgroundTasks,
     authorization: str | None = Header(default=None),
 ):
-    """Triggered daily by GitHub Actions with CRON_SECRET; queues batch in background (202 Accepted)."""
+    """Triggered daily by GitHub Actions with CRON_SECRET; enqueues durable per-user runs with UTC-day idempotency."""
     check_rate_limit(f"cron_digest:ip:{get_client_ip(request)}", 20, 60)
     cfg = get_settings()
     expected = f"Bearer {cfg.CRON_SECRET}" if cfg.CRON_SECRET else ""
@@ -329,112 +317,217 @@ def run_daily_digest_cron(
     supabase = get_supabase()
     profiles_resp = (
         supabase.table("user_profiles")
-        .select("*")
+        .select("user_id")
         .eq("onboarding_completed", True)
         .execute()
     )
     profiles = profiles_resp.data or []
-    if profiles:
-        background_tasks.add_task(_run_cron_batch, profiles)
+    utc_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    return {"status": "accepted", "queued": len(profiles)}
+    queued_count = 0
+    reused_count = 0
+    run_ids: list[str] = []
+    errors: list[dict[str, str]] = []
+
+    for prof in profiles:
+        uid = str(prof["user_id"])
+        try:
+            run, created = enqueue_or_get_run(
+                user_id=uid,
+                workflow_type="daily_pipeline",
+                payload={"channels": ["tavily", "linkedin", "x"], "cron_date": utc_day},
+                idempotency_key=f"cron:{utc_day}",
+                active_dedup_key="discovery",
+                trigger_source="cron",
+            )
+            run_ids.append(str(run["id"]))
+            if created:
+                queued_count += 1
+            else:
+                reused_count += 1
+        except Exception as exc:
+            logger.error("Failed to enqueue daily cron run for user %s: %s", uid, exc)
+            errors.append({"user_id": uid, "error": str(exc)[:200]})
+
+    if queued_count:
+        _wake_worker()
+
+    return {
+        "status": "accepted",
+        "queued": queued_count,
+        "already_queued": reused_count,
+        "run_ids": run_ids,
+        "errors": errors,
+    }
 
 
-@app.post("/api/jobs/run-pipeline")
+@app.get("/api/cron/runs")
+def list_cron_runs(
+    request: Request,
+    limit: int = 50,
+    authorization: str | None = Header(default=None),
+):
+    """Inspect per-user cron run statuses, retry counts, and recorded errors (authenticated via CRON_SECRET)."""
+    check_rate_limit(f"cron_runs:ip:{get_client_ip(request)}", 30, 60)
+    cfg = get_settings()
+    expected = f"Bearer {cfg.CRON_SECRET}" if cfg.CRON_SECRET else ""
+    if not cfg.CRON_SECRET or not authorization or not secrets.compare_digest(authorization, expected):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid CRON_SECRET")
+
+    rows = (
+        get_supabase()
+        .table("workflow_runs")
+        .select("id, user_id, workflow_type, status, idempotency_key, attempt_count, max_attempts, error, result, started_at, finished_at, created_at")
+        .eq("trigger_source", "cron")
+        .order("created_at", desc=True)
+        .limit(max(1, min(limit, 200)))
+        .execute()
+        .data
+        or []
+    )
+    return {"runs": rows}
+
+
+@app.get("/api/runs")
+def get_user_workflow_runs(
+    workflow_type: str | None = None,
+    limit: int = 20,
+    user_id: str = Depends(get_current_user_id),
+):
+    return {"runs": list_user_runs(user_id, workflow_type=workflow_type, limit=limit)}
+
+
+@app.get("/api/runs/{run_id}")
+def get_user_workflow_run(
+    run_id: uuid.UUID,
+    user_id: str = Depends(get_current_user_id),
+):
+    run = get_run(str(run_id), user_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Workflow run not found.")
+    return {"run": run}
+
+
+@app.get("/api/runs/{run_id}/events")
+def get_workflow_run_events(
+    run_id: uuid.UUID,
+    after_id: int = 0,
+    limit: int = 100,
+    user_id: str = Depends(get_current_user_id),
+):
+    run = get_run(str(run_id), user_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Workflow run not found.")
+    return {"run": run, "events": list_run_events(str(run_id), user_id, after_id=after_id, limit=limit)}
+
+
+@app.get("/api/runs/{run_id}/stream")
+async def stream_existing_workflow_run(
+    run_id: uuid.UUID,
+    after_id: int | None = None,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Reconnect to a durable workflow run SSE stream from Last-Event-ID or after_id cursor."""
+    run = get_run(str(run_id), user_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Workflow run not found.")
+    cursor = _parse_cursor(last_event_id, after_id)
+    return _durable_sse_response(str(run_id), user_id, after_id=cursor)
+
+
+@app.post("/api/runs/{run_id}/cancel")
+def cancel_user_workflow_run(
+    run_id: uuid.UUID,
+    user_id: str = Depends(get_current_user_id),
+):
+    run = cancel_run(str(run_id), user_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Workflow run not found.")
+    return {"run": run}
+
+
+@app.post("/api/jobs/run-pipeline", status_code=status.HTTP_202_ACCEPTED)
 def trigger_user_pipeline(
     request: Request,
     payload: RunPipelineRequest | None = None,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user_id: str = Depends(get_current_user_id),
 ):
-    """Manual trigger from /settings 'Run Scraper Now' button."""
+    """Manual trigger from /settings; enqueues a durable, deduplicated discovery run."""
     enforce_user_rate_limit(request, user_id, "run_pipeline", 5, window_seconds=600)
     supabase = get_supabase()
     profile_resp = (
         supabase.table("user_profiles")
-        .select("*")
+        .select("user_id")
         .eq("user_id", user_id)
-        .single()
+        .limit(1)
         .execute()
     )
-    if not profile_resp.data:
+    if not (profile_resp.data or []):
         raise HTTPException(status_code=404, detail="User profile not found. Complete onboarding first.")
     channels = (payload.channels if payload else None) or ["tavily", "linkedin", "x"]
-    return _run_pipeline_for_profile(profile_resp.data, channels=channels)
+    run, created = enqueue_or_get_run(
+        user_id=user_id,
+        workflow_type="daily_pipeline",
+        payload={"channels": channels},
+        idempotency_key=(idempotency_key or "").strip(),
+        active_dedup_key="discovery",
+        trigger_source="user",
+    )
+    if created:
+        _wake_worker()
+    return {"run": run, "created": created, "status": run["status"]}
 
 
 @app.post("/api/jobs/run-pipeline/stream")
 async def stream_user_pipeline(
     request: Request,
     payload: RunPipelineRequest | None = None,
+    after_id: int | None = None,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user_id: str = Depends(get_current_user_id),
 ):
-    """Stream live LangGraph agent thinking, company verification, and experience checks via SSE."""
+    """Enqueue (or attach to active) durable discovery run and stream persisted SSE events."""
     enforce_user_rate_limit(request, user_id, "run_pipeline", 5, window_seconds=600)
     supabase = get_supabase()
     profile_resp = (
         supabase.table("user_profiles")
-        .select("*")
+        .select("user_id")
         .eq("user_id", user_id)
-        .single()
+        .limit(1)
         .execute()
     )
-    if not profile_resp.data:
+    if not (profile_resp.data or []):
         raise HTTPException(status_code=404, detail="User profile not found. Complete onboarding first.")
 
-    profile = profile_resp.data
     channels = (payload.channels if payload else None) or ["tavily", "linkedin", "x"]
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+    run, created = enqueue_or_get_run(
+        user_id=user_id,
+        workflow_type="daily_pipeline",
+        payload={"channels": channels},
+        idempotency_key=(idempotency_key or "").strip(),
+        active_dedup_key="discovery",
+        trigger_source="user",
+    )
+    if created:
+        _wake_worker()
 
-    def emit(event: dict) -> None:
-        loop.call_soon_threadsafe(queue.put_nowait, event)
-
-    def run_sync() -> None:
-        try:
-            res = daily_pipeline_graph.invoke(
-                {
-                    "user_profile": profile,
-                    "channels": channels,
-                    "search_plan": {},
-                    "search_queries": [],
-                    "social_queries": [],
-                    "search_urls": [],
-                    "social_posts": [],
-                    "extracted_jobs": [],
-                    "jobs_to_analyze": [],
-                    "analyzed_jobs": [],
-                    "email_status": "pending",
-                },
-                config={"configurable": {"emit": emit}},
-            )
-            emit({
-                "step": "complete",
-                "status": "done",
-                "jobs_found": len(res.get("analyzed_jobs") or []),
-                "email_status": res.get("email_status", "unknown"),
-                "message": (
-                    f"Finished! {len(res.get('analyzed_jobs') or [])} new job(s) matched "
-                    f"(Email: {res.get('email_status', 'unknown')})."
-                ),
-            })
-        except Exception as exc:
-            logger.error("Streaming pipeline error: %s", exc)
-            emit({"step": "error", "status": "error", "message": _safe_stream_error(exc)})
-        finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
-
-    loop.run_in_executor(_LANGGRAPH_EXECUTOR, run_sync)
-
-    return _sse_response(queue)
+    cursor = _parse_cursor(last_event_id, after_id)
+    return _durable_sse_response(str(run["id"]), user_id, after_id=cursor)
 
 
 @app.post("/api/jobs/submit-manual/stream")
 async def stream_manual_job_submission(
     request: Request,
     payload: ManualJobRequest,
+    after_id: int | None = None,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user_id: str = Depends(get_current_user_id),
 ):
-    """Extract user-provided Application Form and/or JD link, score against Resume+KB, and save."""
+    """Enqueue durable manual opportunity analysis run and stream persisted SSE events."""
     enforce_user_rate_limit(request, user_id, "manual_job", 15, window_seconds=600)
     app_url = (payload.application_url or "").strip()
     jd_url = (payload.jd_url or "").strip()
@@ -456,58 +549,29 @@ async def stream_manual_job_submission(
     supabase = get_supabase()
     profile_resp = (
         supabase.table("user_profiles")
-        .select("*")
+        .select("user_id")
         .eq("user_id", user_id)
-        .single()
+        .limit(1)
         .execute()
     )
-    if not profile_resp.data:
+    if not (profile_resp.data or []):
         raise HTTPException(status_code=404, detail="User profile not found. Complete onboarding first.")
 
-    profile = profile_resp.data
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+    dedup_basis = app_url or jd_url or hashlib.sha256(jd_text.encode("utf-8")).hexdigest()[:32]
+    dedup_hash = hashlib.sha256(dedup_basis.encode("utf-8")).hexdigest()[:24]
+    run, created = enqueue_or_get_run(
+        user_id=user_id,
+        workflow_type="manual_job",
+        payload={"application_url": app_url, "jd_url": jd_url, "jd_text": jd_text},
+        idempotency_key=(idempotency_key or "").strip(),
+        active_dedup_key=f"manual:{dedup_hash}",
+        trigger_source="user",
+    )
+    if created:
+        _wake_worker()
 
-    def emit(event: dict) -> None:
-        loop.call_soon_threadsafe(queue.put_nowait, event)
-
-    def run_sync() -> None:
-        try:
-            res = manual_job_graph.invoke(
-                {
-                    "user_profile": profile,
-                    "manual_application_url": app_url,
-                    "manual_jd_url": jd_url,
-                    "manual_jd_text": jd_text,
-                    "extracted_jobs": [],
-                    "jobs_to_analyze": [],
-                    "analyzed_jobs": [],
-                },
-                config={"configurable": {"emit": emit}},
-            )
-            analyzed = res.get("analyzed_jobs") or []
-            saved_job = analyzed[0] if analyzed else None
-            emit({
-                "step": "complete",
-                "status": "done" if saved_job else "warning",
-                "job_id": saved_job["id"] if saved_job else None,
-                "job": saved_job,
-                "message": (
-                    f"Ready! {saved_job.get('company', 'Company')} — {saved_job.get('title', 'Role')} "
-                    f"({saved_job.get('match_score', 0)}% match)."
-                    if saved_job
-                    else "Could not save or match this opportunity. Check the messages above."
-                ),
-            })
-        except Exception as exc:
-            logger.error("Manual job submission error: %s", exc)
-            emit({"step": "error", "status": "error", "message": _safe_stream_error(exc)})
-        finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
-
-    loop.run_in_executor(_LANGGRAPH_EXECUTOR, run_sync)
-
-    return _sse_response(queue)
+    cursor = _parse_cursor(last_event_id, after_id)
+    return _durable_sse_response(str(run["id"]), user_id, after_id=cursor)
 
 
 # --- Resume Upload & Text Extraction ---
@@ -651,25 +715,31 @@ async def create_resume_version(
     if not final_text and final_latex.strip():
         final_text = _strip_latex_to_text(final_latex)
 
-    if set_active:
-        supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
+    uploaded_paths = [p for p in (tex_path, pdf_path) if p]
+    try:
+        if set_active:
+            supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
 
-    insert_res = (
-        supabase.table("resumes")
-        .insert(
-            {
-                "id": resume_id,
-                "user_id": user_id,
-                "name": name.strip() or "Untitled Resume",
-                "pdf_storage_path": pdf_path,
-                "tex_storage_path": tex_path,
-                "latex_content": final_latex,
-                "extracted_text": final_text,
-                "is_active": set_active,
-            }
+        insert_res = (
+            supabase.table("resumes")
+            .insert(
+                {
+                    "id": resume_id,
+                    "user_id": user_id,
+                    "name": name.strip() or "Untitled Resume",
+                    "pdf_storage_path": pdf_path,
+                    "tex_storage_path": tex_path,
+                    "latex_content": final_latex,
+                    "extracted_text": final_text,
+                    "is_active": set_active,
+                }
+            )
+            .execute()
         )
-        .execute()
-    )
+    except Exception:
+        if uploaded_paths:
+            delete_resume_objects(user_id, uploaded_paths)
+        raise
 
     if set_active and final_text:
         supabase.table("user_profiles").update(
@@ -854,64 +924,50 @@ async def stream_tailor_resume_for_job(
     job_id: str,
     request: Request,
     payload: TailorStreamRequest | None = None,
+    after_id: int | None = None,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user_id: str = Depends(get_current_user_id),
 ):
-    """Run LangGraph + RenderCV formal ATS pipeline: lock Master Resume, retrieve KB projects, tailor skills/projects, check A4 fit, and store PDF."""
+    """Enqueue durable RenderCV resume tailoring run and stream persisted SSE events."""
     enforce_user_rate_limit(request, user_id, "tailor_resume", 12, window_seconds=600)
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[dict | None] = asyncio.Queue()
+    owned = (
+        get_supabase()
+        .table("job_matches")
+        .select("id")
+        .eq("id", job_id)
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    if not owned:
+        raise HTTPException(status_code=404, detail="Job match not found")
+
     skills_to_add = (payload.skills_to_add if payload else []) or []
     skills_to_remove = (payload.skills_to_remove if payload else []) or []
     raw_theme = (payload.theme if payload else "engineeringresumes") or "engineeringresumes"
     theme = raw_theme if raw_theme in VALID_THEMES else "engineeringresumes"
 
-    def emit(event: dict) -> None:
-        loop.call_soon_threadsafe(queue.put_nowait, event)
+    run, created = enqueue_or_get_run(
+        user_id=user_id,
+        workflow_type="tailor_resume",
+        payload={
+            "job_match_id": job_id,
+            "skills_to_add": skills_to_add,
+            "skills_to_remove": skills_to_remove,
+            "theme": theme,
+        },
+        idempotency_key=(idempotency_key or "").strip(),
+        active_dedup_key=f"tailor:{job_id}",
+        trigger_source="user",
+    )
+    if created:
+        _wake_worker()
 
-    def run_sync() -> None:
-        try:
-            res = resume_tailor_graph.invoke(
-                {
-                    "user_id": user_id,
-                    "job_match_id": job_id,
-                    "theme": theme,
-                    "skills_to_add": skills_to_add,
-                    "skills_to_remove": skills_to_remove,
-                    "job_match": {},
-                    "master_cv": None,
-                    "base_resume_text": "",
-                    "kb_projects": [],
-                    "grounding_context": "",
-                    "suggestions": [],
-                    "structured_cv": {},
-                    "pdf_bytes": None,
-                    "typst_source": "",
-                    "grounded_score": "",
-                    "critique": "",
-                    "a4_fit": False,
-                    "page_count": 0,
-                    "revision_count": 0,
-                    "saved_resume": {},
-                },
-                config={"configurable": {"emit": emit}},
-            )
-            if not res.get("saved_resume"):
-                raise ValueError(f"Resume needs revision. {res.get('critique') or 'Review your master resume and selected skills.'}")
-            emit({
-                "step": "complete",
-                "status": "done",
-                "message": "Your tailored PDF is saved to this application.",
-                "saved_resume": res.get("saved_resume"),
-            })
-        except Exception as exc:
-            logger.error("Tailor resume stream error: %s", exc)
-            emit({"step": "error", "status": "error", "message": _safe_stream_error(exc)})
-        finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
-
-    loop.run_in_executor(_LANGGRAPH_EXECUTOR, run_sync)
-
-    return _sse_response(queue)
+    cursor = _parse_cursor(last_event_id, after_id)
+    return _durable_sse_response(str(run["id"]), user_id, after_id=cursor)
 
 
 @app.patch("/api/jobs/{job_id}")
@@ -1456,9 +1512,12 @@ def disconnect_github(user_id: str = Depends(get_current_user_id)):
 async def stream_github_project_import(
     payload: GitHubImportRequest,
     request: Request,
+    after_id: int | None = None,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user_id: str = Depends(get_current_user_id),
 ):
-    """Run the dedicated GitHub KB LangGraph agent on selected repos + user descriptions."""
+    """Enqueue durable GitHub KB LangGraph import run and stream persisted SSE events."""
     enforce_user_rate_limit(request, user_id, "github_import", 10, window_seconds=600)
     if not payload.repos:
         raise HTTPException(status_code=400, detail="Select at least one repository to import.")
@@ -1466,43 +1525,28 @@ async def stream_github_project_import(
     saved_user, saved_token = _get_saved_github_creds(user_id)
     username = (payload.github_username or "").strip() or saved_user
     token = (payload.github_token or "").strip() or saved_token
-
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue[dict | None] = asyncio.Queue()
-
-    def emit(event: dict) -> None:
-        loop.call_soon_threadsafe(queue.put_nowait, event)
-
-    def run_sync() -> None:
+    if payload.github_token and payload.github_token.strip():
         try:
-            res = github_kb_graph.invoke(
-                {
-                    "user_id": user_id,
-                    "github_username": username,
-                    "github_token": token,
-                    "selected_repos": [r.model_dump() for r in payload.repos],
-                    "fetched_projects": [],
-                    "synthesized_items": [],
-                    "saved_items": [],
-                },
-                config={"configurable": {"emit": emit}},
-            )
-            saved_items = res.get("saved_items") or []
-            emit({
-                "step": "complete",
-                "status": "done",
-                "saved_items": saved_items,
-                "message": f"Imported {len(saved_items)} GitHub project(s) into your Knowledge Base!",
-            })
-        except Exception as exc:
-            logger.error("GitHub KB import error: %s", exc)
-            emit({"step": "error", "status": "error", "message": _safe_stream_error(exc)})
-        finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
+            save_saved_github_credentials(user_id, username, token)
+        except Exception:
+            pass
 
-    loop.run_in_executor(_LANGGRAPH_EXECUTOR, run_sync)
+    run, created = enqueue_or_get_run(
+        user_id=user_id,
+        workflow_type="github_import",
+        payload={
+            "github_username": username,
+            "repos": [r.model_dump() for r in payload.repos],
+        },
+        idempotency_key=(idempotency_key or "").strip(),
+        active_dedup_key="github_import",
+        trigger_source="user",
+    )
+    if created:
+        _wake_worker()
 
-    return _sse_response(queue)
+    cursor = _parse_cursor(last_event_id, after_id)
+    return _durable_sse_response(str(run["id"]), user_id, after_id=cursor)
 
 
 # --- Workspace copilot ---
@@ -1699,25 +1743,31 @@ def save_master_resume(
 
     plain_text = structured_cv_to_text(payload.data)
     serialized = serialize_master_cv(payload.data, theme=theme)
+    uploaded_paths = [p for p in (pdf_path, typ_path) if p]
 
-    supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
+    try:
+        supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
 
-    insert_res = (
-        supabase.table("resumes")
-        .insert(
-            {
-                "id": resume_id,
-                "user_id": user_id,
-                "name": (payload.name or "Master Resume").strip()[:120],
-                "pdf_storage_path": pdf_path,
-                "tex_storage_path": typ_path,
-                "latex_content": serialized,
-                "extracted_text": plain_text,
-                "is_active": True,
-            }
+        insert_res = (
+            supabase.table("resumes")
+            .insert(
+                {
+                    "id": resume_id,
+                    "user_id": user_id,
+                    "name": (payload.name or "Master Resume").strip()[:120],
+                    "pdf_storage_path": pdf_path,
+                    "tex_storage_path": typ_path,
+                    "latex_content": serialized,
+                    "extracted_text": plain_text,
+                    "is_active": True,
+                }
+            )
+            .execute()
         )
-        .execute()
-    )
+    except Exception:
+        if uploaded_paths:
+            delete_resume_objects(user_id, uploaded_paths)
+        raise
 
     if plain_text:
         supabase.table("user_profiles").update(

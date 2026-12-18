@@ -7,9 +7,12 @@ import { Button, SegmentedControl, Switch } from "glisse";
 import { WaveBars, type WaveBarsAnimation } from "@/components/ui/wave-bars";
 import { supabase, type DigestLog } from "@/lib/supabase";
 import {
+  cancelWorkflowRun,
   clearUserKey,
   fetchGroqModels,
   getUserKeys,
+  listWorkflowRuns,
+  resumeWorkflowRunStream,
   saveUserKeys,
   streamPipelineRun,
   testUserKey,
@@ -69,9 +72,11 @@ export default function SettingsPage() {
   const [savedKeysNotice, setSavedKeysNotice] = useState<string | null>(null);
   const [keysError, setKeysError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [channels, setChannels] = useState<string[]>(["tavily", "linkedin", "x"]);
   const [streamEvents, setStreamEvents] = useState<PipelineEvent[]>([]);
   const streamContainerRef = useRef<HTMLDivElement>(null);
+  const reconnectingRef = useRef(false);
 
   async function load() {
     const { data: userResp } = await supabase.auth.getUser();
@@ -116,6 +121,31 @@ export default function SettingsPage() {
       .order("sent_at", { ascending: false })
       .limit(15);
     setLogs((logRows as DigestLog[]) || []);
+
+    if (!reconnectingRef.current && !running) {
+      try {
+        const runs = await listWorkflowRuns("daily_pipeline");
+        const liveRun = runs.find((r) => r.status === "queued" || r.status === "running");
+        if (liveRun) {
+          reconnectingRef.current = true;
+          setActiveRunId(liveRun.id);
+          setRunning(true);
+          setStreamEvents([]);
+          try {
+            await resumeWorkflowRunStream<PipelineEvent>(liveRun.id, (evt) => {
+              if (evt.run_id) setActiveRunId(evt.run_id);
+              setStreamEvents((prev) => [...prev, evt]);
+            });
+          } finally {
+            setRunning(false);
+            setActiveRunId(null);
+            reconnectingRef.current = false;
+          }
+        }
+      } catch {
+        // ignore active-run polling errors when unmigrated
+      }
+    }
   }
 
   async function handleSaveKeys(e: React.FormEvent) {
@@ -293,9 +323,11 @@ export default function SettingsPage() {
   async function handleRunScraper() {
     if (channels.length === 0) return;
     setRunning(true);
+    setActiveRunId(null);
     setStreamEvents([]);
     try {
       await streamPipelineRun((evt) => {
+        if (evt.run_id) setActiveRunId(evt.run_id);
         setStreamEvents((prev) => [...prev, evt]);
       }, channels);
       await load();
@@ -306,7 +338,13 @@ export default function SettingsPage() {
       ]);
     } finally {
       setRunning(false);
+      setActiveRunId(null);
     }
+  }
+
+  async function handleCancelRun() {
+    if (!activeRunId) return;
+    await cancelWorkflowRun(activeRunId).catch(() => {});
   }
 
   return (
@@ -320,14 +358,26 @@ export default function SettingsPage() {
             Configure search criteria, daily email schedule, or stream a live scrape.
           </p>
         </div>
-        <button
-          onClick={handleRunScraper}
-          disabled={running || channels.length === 0}
-          className="origin-pill origin-btn-mono flex items-center gap-2 rounded-full bg-originDeep px-6 py-2.5 text-white hover:bg-originCerulean disabled:opacity-50"
-        >
-          <Play className="h-3.5 w-3.5 fill-current" />
-          {running ? "Streaming Agent..." : "Run Scraper Now"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {running && activeRunId && (
+            <button
+              type="button"
+              onClick={handleCancelRun}
+              className="origin-pill origin-btn-mono flex items-center gap-1.5 rounded-full border border-originDanger/30 bg-rose-50 px-4 py-2 text-xs text-originDanger hover:bg-rose-100"
+            >
+              <XCircle className="h-3.5 w-3.5" />
+              Cancel
+            </button>
+          )}
+          <button
+            onClick={handleRunScraper}
+            disabled={running || channels.length === 0}
+            className="origin-pill origin-btn-mono flex items-center gap-2 rounded-full bg-originDeep px-6 py-2.5 text-white hover:bg-originCerulean disabled:opacity-50"
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            {running ? "Streaming Agent..." : "Run Scraper Now"}
+          </button>
+        </div>
       </div>
 
       {/* Manual Run Channel Toggles */}

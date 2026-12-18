@@ -22,6 +22,8 @@ import {
 import {
   apiFetch,
   fetchJobResumeSuggestions,
+  listWorkflowRuns,
+  resumeWorkflowRunStream,
   streamJobChat,
   streamTailorResume,
   type ChatToolEvent,
@@ -119,6 +121,27 @@ function JobWorkspace({ id }: { id: string }) {
         setLowWeightSkills(cached.low_weight_skills || []);
         setSuggestionsLoaded(true);
       }
+
+      listWorkflowRuns("tailor_resume")
+        .then(async (runs) => {
+          const liveTailor = runs.find(
+            (r) =>
+              (r.status === "queued" || r.status === "running") &&
+              r.payload?.job_match_id === id
+          );
+          if (!liveTailor) return;
+          setTailoring(true);
+          setTailorEvents([]);
+          try {
+            await resumeWorkflowRunStream<TailorEvent>(liveTailor.id, (evt) => {
+              setTailorEvents((prev) => [...prev, evt]);
+              if (evt.saved_resume) setMappedResume(evt.saved_resume);
+            });
+          } finally {
+            setTailoring(false);
+          }
+        })
+        .catch(() => {});
     }).catch(err => setLoadError((err as Error).message));
   }, [id]);
 

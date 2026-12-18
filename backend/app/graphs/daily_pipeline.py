@@ -64,6 +64,8 @@ def _emit(config: RunnableConfig | None, event: dict) -> None:
 class PipelineState(TypedDict, total=False):
     user_profile: dict
     channels: list[str]
+    run_id: str
+    idempotency_key: str
     search_plan: dict
     search_queries: list[str]
     social_queries: list[str]
@@ -771,8 +773,40 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
         }
 
         try:
-            job_res = supabase.table("job_matches").insert(insert_payload).execute()
-            saved_job = job_res.data[0]
+            existing_job_rows = (
+                supabase.table("job_matches")
+                .select("*")
+                .eq("user_id", user_id)
+                .eq("url", job["url"])
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            if existing_job_rows:
+                saved_job = existing_job_rows[0]
+            else:
+                try:
+                    job_res = supabase.table("job_matches").insert(insert_payload).execute()
+                    saved_job = job_res.data[0]
+                except Exception as ins_exc:
+                    if "23505" in str(ins_exc).lower() or "duplicate" in str(ins_exc).lower():
+                        existing_job_rows = (
+                            supabase.table("job_matches")
+                            .select("*")
+                            .eq("user_id", user_id)
+                            .eq("url", job["url"])
+                            .limit(1)
+                            .execute()
+                            .data
+                            or []
+                        )
+                        if not existing_job_rows:
+                            raise
+                        saved_job = existing_job_rows[0]
+                    else:
+                        raise
+
             saved_job["location"] = job.get("location", "Not listed")
             saved_job["posting_year"] = job.get("posting_year", "Not listed")
             job_match_id = saved_job["id"]
@@ -782,16 +816,46 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
                 analysis.draft_answers or [],
                 job["jd_markdown"],
             )
-            for question, draft in grounded_pairs:
-                supabase.table("application_answers").insert(
-                    {
-                        "job_match_id": job_match_id,
-                        "user_id": user_id,
-                        "question": question,
-                        "draft_answer": draft,
-                        "final_answer": draft,
+            existing_questions: set[str] = set()
+            if grounded_pairs:
+                try:
+                    ans_rows = (
+                        supabase.table("application_answers")
+                        .select("question")
+                        .eq("job_match_id", job_match_id)
+                        .eq("user_id", user_id)
+                        .execute()
+                        .data
+                        or []
+                    )
+                    existing_questions = {
+                        re.sub(r"\s+", " ", (r.get("question") or "").strip().lower())
+                        for r in ans_rows
+                        if isinstance(r, dict)
                     }
-                ).execute()
+                except Exception:
+                    existing_questions = set()
+
+            for question, draft in grounded_pairs:
+                q_norm = re.sub(r"\s+", " ", question.strip().lower())
+                if q_norm in existing_questions:
+                    continue
+                answer_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"answer:{user_id}:{job_match_id}:{q_norm}"))
+                try:
+                    supabase.table("application_answers").insert(
+                        {
+                            "id": answer_id,
+                            "job_match_id": job_match_id,
+                            "user_id": user_id,
+                            "question": question,
+                            "draft_answer": draft,
+                            "final_answer": draft,
+                        }
+                    ).execute()
+                    existing_questions.add(q_norm)
+                except Exception as ans_exc:
+                    if "23505" not in str(ans_exc).lower() and "duplicate" not in str(ans_exc).lower():
+                        raise
 
             analyzed.append(saved_job)
             _emit(config, {
@@ -815,41 +879,70 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
 
 
 def send_digest_email_node(state: PipelineState, config: RunnableConfig) -> dict:
-    """Node 5: Send urgent HTML alert digest via the user's configured email sender (Gmail SMTP / Resend) and log run."""
+    """Node 5: Send urgent HTML alert digest idempotently via configured sender and log run."""
     settings = get_settings()
     supabase = get_supabase()
     profile = state["user_profile"]
-    keys = get_effective_keys(profile["user_id"])
+    user_id = profile["user_id"]
+    keys = get_effective_keys(user_id)
     analyzed = state.get("analyzed_jobs") or []
+    cfg_extra = (config or {}).get("configurable", {})
+    run_id = state.get("run_id") or cfg_extra.get("run_id")
+    idempotency_key = (state.get("idempotency_key") or cfg_extra.get("idempotency_key") or "").strip()
 
     status = "skipped_no_jobs"
     if analyzed:
-        _emit(config, {
-            "step": "email",
-            "status": "thinking",
-            "message": f"Sending Urgent Alert digest for {len(analyzed)} verified role(s)...",
-        })
-        try:
-            status = send_daily_digest_email(
-                to_email=profile.get("email", ""),
-                jobs=analyzed,
-                frontend_url=settings.FRONTEND_URL,
-                keys=keys,
-            )
-        except Exception as exc:
-            logger.error("Failed to send digest email: %s", exc)
-            status = f"error: {exc}"
+        already_sent = False
+        if idempotency_key:
+            try:
+                prev_sent = (
+                    supabase.table("digest_logs")
+                    .select("id, email_status")
+                    .eq("user_id", user_id)
+                    .eq("idempotency_key", idempotency_key)
+                    .like("email_status", "sent%")
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                )
+                already_sent = bool(prev_sent)
+            except Exception:
+                already_sent = False
 
-    try:
-        supabase.table("digest_logs").insert(
-            {
-                "user_id": profile["user_id"],
-                "jobs_found": len(analyzed),
-                "email_status": status,
-            }
-        ).execute()
-    except Exception as exc:
-        logger.error("Failed to log digest run: %s", exc)
+        if already_sent:
+            status = "already_sent"
+        else:
+            _emit(config, {
+                "step": "email",
+                "status": "thinking",
+                "message": f"Sending Urgent Alert digest for {len(analyzed)} verified role(s)...",
+            })
+            try:
+                status = send_daily_digest_email(
+                    to_email=profile.get("email", ""),
+                    jobs=analyzed,
+                    frontend_url=settings.FRONTEND_URL,
+                    keys=keys,
+                )
+            except Exception as exc:
+                logger.error("Failed to send digest email: %s", exc)
+                status = f"error: {exc}"
+
+    if status != "already_sent":
+        log_row = {
+            "user_id": user_id,
+            "jobs_found": len(analyzed),
+            "email_status": status,
+        }
+        if run_id:
+            log_row["run_id"] = run_id
+        if idempotency_key:
+            log_row["idempotency_key"] = idempotency_key
+        try:
+            supabase.table("digest_logs").insert(log_row).execute()
+        except Exception as exc:
+            logger.error("Failed to log digest run: %s", exc)
 
     _emit(config, {
         "step": "email",

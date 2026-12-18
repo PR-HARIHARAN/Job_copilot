@@ -2,7 +2,7 @@ import json
 import logging
 import re
 import uuid
-from typing import Callable, Literal, TypedDict
+from typing import Callable, Literal, NotRequired, TypedDict
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
@@ -12,7 +12,11 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.db import get_supabase
 from app.services.embeddings import embed_query
-from app.services.object_storage import create_resume_signed_url, upload_resume_object
+from app.services.object_storage import (
+    create_resume_signed_url,
+    delete_resume_objects,
+    upload_resume_object,
+)
 from app.services.rendercv_builder import (
     CleanSchemaModel,
     StructuredProject,
@@ -160,6 +164,7 @@ class KBBuilderAdviceOutput(CleanSchemaModel):
 class TailorState(TypedDict):
     user_id: str
     job_match_id: str
+    run_id: NotRequired[str]
     theme: SupportedTheme
     skills_to_add: list[str]
     skills_to_remove: list[str]
@@ -796,13 +801,15 @@ def compile_and_check_a4_node(state: TailorState, config: RunnableConfig) -> dic
 
 
 def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dict:
-    """Node 5: Upload RenderCV A4 PDF & Typst source to Supabase Storage and map to job_match_id."""
+    """Node 5: Idempotently upload RenderCV A4 PDF & Typst source and map to job_match_id with compensating cleanup."""
     supabase = get_supabase()
     user_id = state["user_id"]
     job_match_id = state["job_match_id"]
     job = state["job_match"]
     raw_theme = state.get("theme") or "engineeringresumes"
     theme: SupportedTheme = raw_theme if raw_theme in VALID_THEMES else "engineeringresumes"
+    cfg_extra = (config or {}).get("configurable", {})
+    run_id = state.get("run_id") or cfg_extra.get("run_id")
 
     _emit(config, {
         "step": "store",
@@ -810,50 +817,80 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
         "message": "Saving RenderCV A4 PDF to Supabase Storage & mapping to this job...",
     })
 
-    resume_id = str(uuid.uuid4())
+    if run_id:
+        try:
+            existing_rows = (
+                supabase.table("resumes")
+                .select("*")
+                .eq("user_id", user_id)
+                .eq("run_id", run_id)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            if existing_rows:
+                row = existing_rows[0]
+                if row.get("pdf_storage_path"):
+                    row["pdf_url"] = create_resume_signed_url(user_id, row["pdf_storage_path"], 3600)
+                return {"saved_resume": row}
+        except Exception:
+            pass
+
+    resume_id = (
+        str(uuid.uuid5(uuid.NAMESPACE_URL, f"tailor:{user_id}:{run_id}"))
+        if run_id
+        else str(uuid.uuid4())
+    )
     tex_path: str | None = None
     pdf_bytes = state["pdf_bytes"]
     if not pdf_bytes or not state["a4_fit"] or state["grounded_score"] != "pass":
         raise ValueError("The resume must pass review and fit one page before saving.")
+
+    uploaded_paths: list[str] = []
     pdf_path = upload_resume_object(
         user_id, f"{user_id}/{resume_id}.pdf", pdf_bytes, "application/pdf"
     )
     if not pdf_path:
         raise RuntimeError("Could not store the PDF. Check resume storage in Settings and retry.")
+    uploaded_paths.append(pdf_path)
 
-    typst_src = state.get("typst_source") or ""
-    if typst_src:
-        tex_path = upload_resume_object(
-            user_id,
-            f"{user_id}/{resume_id}.typ",
-            typst_src.encode("utf-8"),
-            "text/plain; charset=utf-8",
-        )
+    try:
+        typst_src = state.get("typst_source") or ""
+        if typst_src:
+            tex_path = upload_resume_object(
+                user_id,
+                f"{user_id}/{resume_id}.typ",
+                typst_src.encode("utf-8"),
+                "text/plain; charset=utf-8",
+            )
+            if tex_path:
+                uploaded_paths.append(tex_path)
 
-    parsed = StructuredResumeData.model_validate(state["structured_cv"])
-    extracted_text = structured_cv_to_text(parsed)
-    version_name = f"{job.get('company', 'Job')} — {job.get('title', 'Tailored')}"
+        parsed = StructuredResumeData.model_validate(state["structured_cv"])
+        extracted_text = structured_cv_to_text(parsed)
+        version_name = f"{job.get('company', 'Job')} — {job.get('title', 'Tailored')}"
 
-    saved_res = (
-        supabase.table("resumes")
-        .insert(
-            {
-                "id": resume_id,
-                "user_id": user_id,
-                "job_match_id": job_match_id,
-                "name": version_name[:120],
-                "pdf_storage_path": pdf_path,
-                "tex_storage_path": tex_path,
-                "latex_content": serialize_master_cv(parsed, theme=theme),
-                "extracted_text": extracted_text,
-                "is_active": False,
-            }
-        )
-        .execute()
-    )
+        insert_data = {
+            "id": resume_id,
+            "user_id": user_id,
+            "job_match_id": job_match_id,
+            "name": version_name[:120],
+            "pdf_storage_path": pdf_path,
+            "tex_storage_path": tex_path,
+            "latex_content": serialize_master_cv(parsed, theme=theme),
+            "extracted_text": extracted_text,
+            "is_active": False,
+        }
+        if run_id:
+            insert_data["run_id"] = run_id
 
-    row = saved_res.data[0]
-    row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
+        saved_res = supabase.table("resumes").insert(insert_data).execute()
+        row = saved_res.data[0]
+        row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
+    except Exception:
+        delete_resume_objects(user_id, uploaded_paths)
+        raise
 
     _emit(config, {
         "step": "store",
