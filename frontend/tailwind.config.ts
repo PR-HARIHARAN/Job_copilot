@@ -8,13 +8,13 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        originCerulean: "#c7f322",
-        originDeep: "#c7f322",
-        originSky: "#a78bfa",
+        originCerulean: "#dedddc",
+        originDeep: "#dedddc",
+        originSky: "#a7a9b2",
         originSlate: "#a9a6b5",
         originMist: "#393544",
-        originCanvas: "#101017",
-        originInk: "#f5f3fa",
+        originCanvas: "#141519",
+        originInk: "#efeff1",
         originSubtle: "#b9b5c1",
         originSuccess: "#9fe6bc",
         originWarn: "#ffd18d",
