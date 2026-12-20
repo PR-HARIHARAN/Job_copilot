@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
-import { ArrowUpRight, Check, FileText, MessageSquare, Plus, Sparkles, X } from "lucide-react";
+import { ArrowUpRight, BriefcaseBusiness, Check, FileText, MessageSquare, Plus, Sparkles, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { apiFetch, approveApplicationPacket, createApplicationPacket, recordApplicationOutcome, reviewTailoredResume, streamTailorResume, type ApplicationPacket, type TailorEvent } from "@/lib/api";
@@ -32,7 +32,7 @@ function JobPanel({id}:{id:string}){
   async function preparePacket(){setBusy(true);try{const result=await createApplicationPacket(id,resume?{resume_id:resume.id}:undefined);setPacket(result.packet);setNotice("Application prepared for review")}catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
   async function approvePacket(){if(!packet)return;setBusy(true);try{const result=await approveApplicationPacket(packet.id);setPacket(result.packet);setNotice("Application approved. Submit it at the destination, then record the outcome.")}catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
   async function outcome(value:"submitted"|"not_submitted"|"needs_follow_up"){if(!packet)return;setBusy(true);try{await recordApplicationOutcome(packet.id,{outcome:value});await load();setNotice(value==="submitted"?"Submission recorded":"Outcome recorded")}catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
-  if(!job)return <div className="panel-page">{error?<div className="chat-error">{error}</div>:"Opening job…"}<Link className="subtle-button" href="/scraped">Back to picks</Link></div>;
+  if(!job)return <div className="panel-page"><div className="panel-empty"><BriefcaseBusiness size={22}/><h2>{error?"Couldn’t open this role":"Opening job…"}</h2><p>{error||"Loading the role and its application details."}</p><Link className="subtle-button" href="/scraped">Back to picks</Link></div></div>;
   return <div className="panel-page job-page"><header className="panel-header"><div><Link href="/scraped" className="eyebrow-link">← Your picks</Link><h1>{job.title}</h1><p className="panel-intro">{job.company} · {job.compensation||"Compensation not listed"} · {job.source_ats}</p></div><div className="panel-header-actions"><Link className="subtle-button" href={`/copilot?job=${id}`}><MessageSquare size={14}/> Chat about this</Link><Link className="icon-button" href="/scraped" aria-label="Close"><X size={16}/></Link></div></header>
     {error&&<div className="chat-error" role="alert">{error}<button onClick={()=>setError("")}><X size={14}/></button></div>}{notice&&<div className="panel-notice"><Check size={13}/> {notice}</div>}
     <div className="panel-toolbar"><div className="segmented">{[["overview","Overview"],["answers","Answers"],["resume","Resume"],["apply","Apply"]].map(([key,label])=><button key={key} className={tab===key?"is-active":""} type="button" onClick={()=>setTab(key as typeof tab)}>{label}</button>)}</div><span className="score-pill">{job.match_score}% match</span><span className="status-pill">{job.status.replaceAll("_"," ")}</span></div>
