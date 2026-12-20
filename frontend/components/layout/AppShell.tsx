@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { Sidebar } from "./Sidebar";
+import { installGlobalErrorHandlers } from "@/lib/telemetry";
 
 const publicRoutes = ["/login", "/landing", "/auth/callback", "/auth/reset-password", "/onboarding"];
 
@@ -12,6 +13,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const [ready, setReady] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
+
+  useEffect(() => { installGlobalErrorHandlers(); }, []);
 
   useEffect(() => {
     let live = true;

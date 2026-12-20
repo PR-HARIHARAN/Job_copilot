@@ -1,4 +1,5 @@
 import { supabase, type ResumeVersion } from "./supabase";
+import { reportClientError } from "./telemetry";
 
 const BACKEND_URL = (
   process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000"
@@ -31,7 +32,8 @@ export async function apiFetch<T = unknown>(
 ): Promise<T> {
   const method = (options.method || "GET").toUpperCase();
   const maxAttempts = method === "GET" ? 2 : 1;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  let refreshedOnce = false;
+  for (let attempt = 0; attempt < maxAttempts + 1; attempt++) {
     const headers = await getAuthHeaders();
     const res = await fetch(`${BACKEND_URL}${path}`, {
       ...options,
@@ -51,6 +53,17 @@ export async function apiFetch<T = unknown>(
     if (isTransient && attempt < maxAttempts - 1) {
       await new Promise((r) => setTimeout(r, 350));
       continue;
+    }
+    if (res.status === 401 && !refreshedOnce) {
+      refreshedOnce = true;
+      const { data, error } = await supabase.auth.refreshSession();
+      if (!error && data.session?.access_token) {
+        continue;
+      }
+      throw new Error("Session expired — please sign in again.");
+    }
+    if (res.status >= 500) {
+      reportClientError("api_fetch", message, res.status);
     }
     throw new Error(message);
   }
