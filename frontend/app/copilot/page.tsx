@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
@@ -279,6 +279,214 @@ function ReasoningTrace({
   );
 }
 
+interface CopilotTurnItemProps {
+  turn: Turn;
+  turnJob?: JobMatch;
+  focusedJobId: string | null;
+  isStreamingTurn: boolean;
+  isCopied: boolean;
+  resolvingId: string | null;
+  onResolve: (proposal: CopilotProposal, approve: boolean) => void;
+  onCopy: (turnId: string, text: string) => void;
+}
+
+const CopilotTurnItem = memo(function CopilotTurnItem({
+  turn,
+  turnJob,
+  focusedJobId,
+  isStreamingTurn,
+  isCopied,
+  resolvingId,
+  onResolve,
+  onCopy,
+}: CopilotTurnItemProps) {
+  return (
+    <article
+      aria-label={turn.role === "user" ? "Your message" : "Copilot response"}
+      className={
+        turn.role === "user"
+          ? "flex justify-end"
+          : "group flex flex-col items-start"
+      }
+    >
+      {turn.role === "user" ? (
+        <div className="max-w-[85%] rounded-2xl rounded-br-md bg-originDeep px-4 py-3 text-white shadow-[0_4px_14px_-6px_rgba(4,89,145,0.45)] sm:max-w-[75%]">
+          <MarkdownRenderer content={turn.text} inverted />
+        </div>
+      ) : (
+        <div className="w-full">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="flex h-6 w-6 items-center justify-center rounded-lg bg-originDeep/10 text-originDeep"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+            </span>
+            <span className="text-xs font-semibold text-originInk">
+              Copilot
+            </span>
+            {turn.jobId && turn.jobId !== focusedJobId && (
+              <Link
+                href={`/jobs/${turn.jobId}`}
+                className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-originMist bg-originCanvas px-2.5 py-0.5 text-[11px] font-medium text-originDeep hover:border-originCerulean hover:underline"
+              >
+                <Briefcase className="h-3 w-3 shrink-0" />
+                <span className="truncate">
+                  {turnJob
+                    ? `${turnJob.company} · ${turnJob.title}`
+                    : "Linked application"}
+                </span>
+                {turnJob && (
+                  <span className="tabular-nums text-originSuccess">
+                    {turnJob.match_score}%
+                  </span>
+                )}
+              </Link>
+            )}
+          </div>
+
+          <div className="pl-0 sm:pl-8">
+            <ReasoningTrace
+              activity={turn.activity || []}
+              live={isStreamingTurn}
+            />
+
+            {turn.text ? (
+              <div className="text-[15px] leading-relaxed text-originInk">
+                <MarkdownRenderer content={turn.text} />
+              </div>
+            ) : isStreamingTurn ? (
+              <div
+                role="status"
+                className="inline-flex items-center gap-2 text-xs font-medium text-originSubtle"
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-originCerulean" />
+                <span>Composing grounded response…</span>
+              </div>
+            ) : null}
+
+            {turn.proposal && (
+              <div className="mt-4 overflow-hidden rounded-2xl border border-originCerulean/25 bg-[#f7fafd] text-sm shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-originMist/60 bg-white/80 px-4 py-2.5">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-originDeep">
+                    <ShieldCheck className="h-4 w-4 text-originCerulean" />
+                    {turn.proposal.detail ||
+                      (turn.proposal.action === "set_status"
+                        ? `Update stage to "${turn.proposal.payload.status}"`
+                        : "Save application answer")}
+                  </span>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                      turn.outcome === "Applied to workspace"
+                        ? "bg-teal-50 text-originSuccess"
+                        : turn.outcome
+                          ? "bg-originCanvas text-originSubtle"
+                          : "bg-amber-50 text-originWarn"
+                    }`}
+                  >
+                    {turn.outcome || "Pending approval"}
+                  </span>
+                </div>
+
+                <div className="space-y-3 p-4">
+                  {turn.proposal.action === "set_status" && (
+                    <p className="text-xs text-originSubtle">
+                      Target status:{" "}
+                      <span className="rounded-full bg-white px-2.5 py-0.5 font-semibold capitalize text-originInk ring-1 ring-originMist">
+                        {turn.proposal.payload.status}
+                      </span>
+                    </p>
+                  )}
+
+                  {turn.proposal.action === "save_answer" && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-semibold text-originInk">
+                        {turn.proposal.payload.question}
+                      </p>
+                      <div className="whitespace-pre-wrap rounded-xl border border-originMist/60 bg-white p-3 text-xs leading-relaxed text-originInk">
+                        {turn.proposal.payload.answer}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    {turn.outcome ? (
+                      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-originInk">
+                        {turn.outcome === "Applied to workspace" ? (
+                          <CheckCircle2 className="h-4 w-4 text-originSuccess" />
+                        ) : (
+                          <XCircle className="h-4 w-4 text-originSubtle" />
+                        )}
+                        {turn.outcome}
+                      </span>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="filled"
+                          loading={resolvingId === turn.proposal.id}
+                          onClick={() => onResolve(turn.proposal!, true)}
+                        >
+                          Approve &amp; Apply
+                        </Button>
+                        <Button
+                          size="sm"
+                          disabled={Boolean(resolvingId)}
+                          onClick={() => onResolve(turn.proposal!, false)}
+                        >
+                          Decline
+                        </Button>
+                      </div>
+                    )}
+
+                    <Link
+                      className="text-xs font-semibold text-originDeep hover:underline"
+                      href={`/jobs/${turn.proposal.job_match_id}`}
+                    >
+                      Open workspace →
+                    </Link>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {turn.text && !isStreamingTurn && (
+              <div className="mt-2 flex items-center gap-3 opacity-90 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
+                <button
+                  type="button"
+                  aria-label="Copy response"
+                  onClick={() => onCopy(turn.id, turn.text)}
+                  className="inline-flex min-h-[28px] items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-originSlate hover:bg-originCanvas hover:text-originDeep"
+                >
+                  {isCopied ? (
+                    <>
+                      <Check className="h-3 w-3 text-originSuccess" />
+                      Copied
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      Copy
+                    </>
+                  )}
+                </button>
+                {turn.jobId && (
+                  <Link
+                    href={`/jobs/${turn.jobId}`}
+                    className="inline-flex min-h-[28px] items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-originSlate hover:bg-originCanvas hover:text-originDeep"
+                  >
+                    Workspace →
+                  </Link>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </article>
+  );
+});
+
 function CopilotWorkspace() {
   const params = useSearchParams();
   const initialJob = params.get("job");
@@ -287,7 +495,9 @@ function CopilotWorkspace() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [threadFilter, setThreadFilter] = useState("");
-  const [input, setInput] = useState("");
+  const [input, setInput] = useState(() =>
+    typeof window !== "undefined" ? window.localStorage.getItem("copilot-draft") || "" : ""
+  );
   const [turns, setTurns] = useState<Turn[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -298,6 +508,16 @@ function CopilotWorkspace() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottom = useRef(true);
   const activeRef = useRef<string | null>(null);
+  const sendingRef = useRef(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (input) {
+      window.localStorage.setItem("copilot-draft", input);
+    } else {
+      window.localStorage.removeItem("copilot-draft");
+    }
+  }, [input]);
 
   const jobsById = useMemo(
     () => new Map(jobs.map((job) => [job.id, job])),
@@ -424,7 +644,8 @@ function CopilotWorkspace() {
 
   async function send(message: string) {
     const trimmed = message.trim();
-    if (busy || !trimmed) return;
+    if (busy || sendingRef.current || !trimmed) return;
+    sendingRef.current = true;
     setBusy(true);
     stickToBottom.current = true;
     setError("");
@@ -495,11 +716,12 @@ function CopilotWorkspace() {
         )
       );
     } finally {
+      sendingRef.current = false;
       setBusy(false);
     }
   }
 
-  async function resolve(proposal: CopilotProposal, approve: boolean) {
+  const resolve = useCallback(async (proposal: CopilotProposal, approve: boolean) => {
     setResolving(proposal.id);
     setError("");
     try {
@@ -523,9 +745,9 @@ function CopilotWorkspace() {
     } finally {
       setResolving(null);
     }
-  }
+  }, []);
 
-  async function copyReply(turnId: string, text: string) {
+  const copyReply = useCallback(async (turnId: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedTurnId(turnId);
@@ -533,7 +755,16 @@ function CopilotWorkspace() {
     } catch {
       setError("Clipboard access unavailable in this browser.");
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") setDrawerOpen(false);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawerOpen]);
 
   const WORKSPACE_LINKS = [
     { href: "/", label: "Overview", icon: LayoutDashboard },
@@ -789,7 +1020,10 @@ function CopilotWorkspace() {
               el.scrollHeight - el.scrollTop - el.clientHeight < 120;
           }}
           className="min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-8"
+          role="log"
+          aria-label="Conversation transcript"
           aria-live="polite"
+          aria-relevant="additions text"
         >
           <div className="mx-auto max-w-[740px] space-y-6">
             {turns.length === 0 && (
@@ -850,188 +1084,19 @@ function CopilotWorkspace() {
               </div>
             )}
 
-            {turns.map((turn, index) => {
-              const turnJob = turn.jobId ? jobsById.get(turn.jobId) : undefined;
-              const isStreamingTurn = busy && index === turns.length - 1;
-              return (
-                <div
-                  key={turn.id}
-                  className={
-                    turn.role === "user"
-                      ? "flex justify-end"
-                      : "group flex flex-col items-start"
-                  }
-                >
-                  {turn.role === "user" ? (
-                    <div className="max-w-[82%] rounded-2xl rounded-br-md bg-originDeep px-4 py-3 text-white shadow-[0_4px_14px_-6px_rgba(4,89,145,0.45)] sm:max-w-[75%]">
-                      <MarkdownRenderer content={turn.text} inverted />
-                    </div>
-                  ) : (
-                    <div className="w-full">
-                      <div className="mb-2 flex flex-wrap items-center gap-2">
-                        <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-originDeep/10 text-originDeep">
-                          <Sparkles className="h-3.5 w-3.5" />
-                        </span>
-                        <span className="text-xs font-semibold text-originInk">
-                          Copilot
-                        </span>
-                        {turn.jobId && turn.jobId !== jobId && (
-                          <Link
-                            href={`/jobs/${turn.jobId}`}
-                            className="inline-flex max-w-full items-center gap-1.5 truncate rounded-full border border-originMist bg-originCanvas px-2.5 py-0.5 text-[11px] font-medium text-originDeep hover:border-originCerulean hover:underline"
-                          >
-                            <Briefcase className="h-3 w-3 shrink-0" />
-                            <span className="truncate">
-                              {turnJob
-                                ? `${turnJob.company} · ${turnJob.title}`
-                                : "Linked application"}
-                            </span>
-                            {turnJob && (
-                              <span className="tabular-nums text-originSuccess">
-                                {turnJob.match_score}%
-                              </span>
-                            )}
-                          </Link>
-                        )}
-                      </div>
-
-                      <div className="pl-0 sm:pl-8">
-                        <ReasoningTrace
-                          activity={turn.activity || []}
-                          live={isStreamingTurn}
-                        />
-
-                        {turn.text ? (
-                          <div className="text-[15px] leading-relaxed text-originInk">
-                            <MarkdownRenderer content={turn.text} />
-                          </div>
-                        ) : isStreamingTurn ? (
-                          <div className="inline-flex items-center gap-2 text-xs font-medium text-originSubtle">
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-originCerulean" />
-                            <span>Composing grounded response…</span>
-                          </div>
-                        ) : null}
-
-                        {turn.proposal && (
-                          <div className="mt-4 overflow-hidden rounded-2xl border border-originCerulean/25 bg-[#f7fafd] text-sm shadow-sm">
-                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-originMist/60 bg-white/80 px-4 py-2.5">
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-originDeep">
-                                <ShieldCheck className="h-4 w-4 text-originCerulean" />
-                                {turn.proposal.detail ||
-                                  (turn.proposal.action === "set_status"
-                                    ? `Update stage to "${turn.proposal.payload.status}"`
-                                    : "Save application answer")}
-                              </span>
-                              <span
-                                className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                                  turn.outcome === "Applied to workspace"
-                                    ? "bg-teal-50 text-originSuccess"
-                                    : turn.outcome
-                                      ? "bg-originCanvas text-originSubtle"
-                                      : "bg-amber-50 text-originWarn"
-                                }`}
-                              >
-                                {turn.outcome || "Pending approval"}
-                              </span>
-                            </div>
-
-                            <div className="space-y-3 p-4">
-                              {turn.proposal.action === "set_status" && (
-                                <p className="text-xs text-originSubtle">
-                                  Target status:{" "}
-                                  <span className="rounded-full bg-white px-2.5 py-0.5 font-semibold capitalize text-originInk ring-1 ring-originMist">
-                                    {turn.proposal.payload.status}
-                                  </span>
-                                </p>
-                              )}
-
-                              {turn.proposal.action === "save_answer" && (
-                                <div className="space-y-2">
-                                  <p className="text-xs font-semibold text-originInk">
-                                    {turn.proposal.payload.question}
-                                  </p>
-                                  <div className="whitespace-pre-wrap rounded-xl border border-originMist/60 bg-white p-3 text-xs leading-relaxed text-originInk">
-                                    {turn.proposal.payload.answer}
-                                  </div>
-                                </div>
-                              )}
-
-                              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                                {turn.outcome ? (
-                                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-originInk">
-                                    {turn.outcome === "Applied to workspace" ? (
-                                      <CheckCircle2 className="h-4 w-4 text-originSuccess" />
-                                    ) : (
-                                      <XCircle className="h-4 w-4 text-originSubtle" />
-                                    )}
-                                    {turn.outcome}
-                                  </span>
-                                ) : (
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <Button
-                                      size="sm"
-                                      variant="filled"
-                                      loading={resolving === turn.proposal.id}
-                                      onClick={() => resolve(turn.proposal!, true)}
-                                    >
-                                      Approve &amp; Apply
-                                    </Button>
-                                    <Button
-                                      size="sm"
-                                      disabled={Boolean(resolving)}
-                                      onClick={() => resolve(turn.proposal!, false)}
-                                    >
-                                      Decline
-                                    </Button>
-                                  </div>
-                                )}
-
-                                <Link
-                                  className="text-xs font-semibold text-originDeep hover:underline"
-                                  href={`/jobs/${turn.proposal.job_match_id}`}
-                                >
-                                  Open workspace →
-                                </Link>
-                              </div>
-                            </div>
-                          </div>
-                        )}
-
-                        {turn.text && !isStreamingTurn && (
-                          <div className="mt-2 flex items-center gap-3 opacity-90 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
-                            <button
-                              type="button"
-                              onClick={() => void copyReply(turn.id, turn.text)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-originSlate hover:bg-originCanvas hover:text-originDeep"
-                            >
-                              {copiedTurnId === turn.id ? (
-                                <>
-                                  <Check className="h-3 w-3 text-originSuccess" />
-                                  Copied
-                                </>
-                              ) : (
-                                <>
-                                  <Copy className="h-3 w-3" />
-                                  Copy
-                                </>
-                              )}
-                            </button>
-                            {turn.jobId && (
-                              <Link
-                                href={`/jobs/${turn.jobId}`}
-                                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-originSlate hover:bg-originCanvas hover:text-originDeep"
-                              >
-                                Workspace →
-                              </Link>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+            {turns.map((turn, index) => (
+              <CopilotTurnItem
+                key={turn.id}
+                turn={turn}
+                turnJob={turn.jobId ? jobsById.get(turn.jobId) : undefined}
+                focusedJobId={jobId}
+                isStreamingTurn={busy && index === turns.length - 1}
+                isCopied={copiedTurnId === turn.id}
+                resolvingId={resolving}
+                onResolve={resolve}
+                onCopy={copyReply}
+              />
+            ))}
 
           </div>
         </div>

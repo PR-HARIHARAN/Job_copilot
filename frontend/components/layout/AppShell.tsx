@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { Sidebar } from "./Sidebar";
 import { CommandBar } from "./CommandBar";
+import { installGlobalErrorHandlers } from "@/lib/telemetry";
 
 const PUBLIC_PATHS = ["/login", "/landing", "/auth/callback", "/auth/reset-password"];
 
@@ -14,6 +15,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [checked, setChecked] = useState(false);
   const [hasSession, setHasSession] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
+
+  useEffect(() => {
+    installGlobalErrorHandlers();
+  }, []);
 
   const isBarePage =
     PUBLIC_PATHS.includes(pathname) ||

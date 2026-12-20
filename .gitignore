@@ -20,3 +20,11 @@ frontend/out/
 frontend/build/
 .DS_Store
 *.log
+
+# Private product research captures (may contain account data)
+/references/
+
+# Markdown docs (keep only root README.md)
+/*.md
+!/README.md
+/frontend/*.md
