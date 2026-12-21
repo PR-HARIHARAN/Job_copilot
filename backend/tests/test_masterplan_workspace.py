@@ -50,6 +50,64 @@ def test_copilot_workspace_default_conversation_and_action_enqueue():
     assert "run-123" in out["result"]
 
 
+def test_find_jobs_requires_review_before_enqueue():
+    proposal_id = str(uuid.uuid4())
+    profile = {"target_roles": ["AI Engineer"], "preferred_locations": ["Remote"],
+               "years_experience": 1, "min_compensation": "", "search_preferences": {}}
+    stored = {"id": proposal_id, "action": "find_jobs", "payload": None,
+              "status": "pending", "expires_at": "2099-01-01T00:00:00+00:00"}
+
+    class Table:
+        def __init__(self, name):
+            self.name = name
+            self.operation = "select"
+            self.value = None
+
+        def select(self, *_args): return self
+        def eq(self, *_args): return self
+        def limit(self, *_args): return self
+        def maybe_single(self): return self
+        def insert(self, value): self.operation, self.value = "insert", value; return self
+        def update(self, value): self.operation, self.value = "update", value; return self
+
+        def execute(self):
+            if self.name == "user_profiles": return MagicMock(data=profile)
+            if self.operation == "insert":
+                stored["payload"] = self.value["payload"]
+                return MagicMock(data=[dict(stored)])
+            if self.operation == "update":
+                stored.update(self.value)
+                return MagicMock(data=[dict(stored)])
+            return MagicMock(data=[dict(stored)])
+
+    db = MagicMock()
+    db.table.side_effect = Table
+    events = []
+    with patch("app.graphs.copilot.get_supabase", return_value=db), patch(
+        "app.graphs.copilot.enqueue_or_get_run"
+    ) as enqueue:
+        answer = copilot.propose({"user_id": "u-search", "conversation_id": str(uuid.uuid4()),
+                                  "decision": {"intent": "find_jobs"}}, events.append)
+        enqueue.assert_not_called()
+    assert "No listings have been searched" in answer["result"]
+    assert stored["payload"]["target_roles"] == ["AI Engineer"]
+    assert any(event.get("type") == "proposal" for event in events)
+
+    client = TestClient(app)
+    app.dependency_overrides[get_current_user_id] = lambda: "u-search"
+    try:
+        with patch("app.main.get_supabase", return_value=db), patch(
+            "app.main.enqueue_or_get_run", return_value=({"id": str(uuid.uuid4())}, True)
+        ) as enqueue:
+            response = client.post(f"/api/copilot/proposals/{proposal_id}/resolve", json={"approve": True})
+        assert response.status_code == 200
+        assert response.json()["result"]["status"] == "applied"
+        assert enqueue.call_args.kwargs["payload"]["profile_override"]["target_roles"] == ["AI Engineer"]
+        assert enqueue.call_args.kwargs["payload"]["send_digest"] is False
+    finally:
+        app.dependency_overrides.clear()
+
+
 def test_resume_review_and_application_packet_lifecycle():
     client = TestClient(app)
     job_id = str(uuid.uuid4())

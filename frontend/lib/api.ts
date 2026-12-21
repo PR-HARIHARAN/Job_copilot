@@ -79,10 +79,11 @@ export interface ChatToolEvent {
 
 export interface CopilotProposal {
   id: string;
-  job_match_id: string;
-  action: "set_status" | "save_answer";
+    job_match_id: string | null;
+    action: "set_status" | "save_answer" | "find_jobs";
   detail: string;
-  payload: { status?: string; question?: string; answer?: string };
+    status?: "pending" | "applied" | "rejected";
+    payload: { status?: string; question?: string; answer?: string; target_roles?: string[]; preferred_locations?: string[]; years_experience?: number; min_compensation?: string; search_preferences?: Record<string, unknown>; run_id?: string };
 }
 
 export interface CopilotEvent {
@@ -194,8 +195,8 @@ export async function streamWorkspaceCopilot(
   if (!completed) throw new Error("The connection ended before the copilot finished.");
 }
 
-export async function resolveCopilotProposal(id: string, approve: boolean): Promise<void> {
-  await apiFetch(`/api/copilot/proposals/${encodeURIComponent(id)}/resolve`, {
+export async function resolveCopilotProposal(id: string, approve: boolean): Promise<{result:{status:string;run_id?:string}}> {
+    return apiFetch(`/api/copilot/proposals/${encodeURIComponent(id)}/resolve`, {
     method: "POST", body: JSON.stringify({approve}),
   });
 }

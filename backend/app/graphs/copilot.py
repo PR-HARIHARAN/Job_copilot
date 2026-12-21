@@ -258,7 +258,7 @@ def load_context(state: CopilotState, writer: StreamWriter) -> dict:
 
 def next_step(state: CopilotState) -> str:
     intent = state["decision"]["intent"]
-    if intent in ("set_status", "save_answer"):
+    if intent in ("set_status", "save_answer", "find_jobs"):
         return "propose"
     if intent in ("find_jobs", "import_job", "tailor_resume"):
         return "execute_action"
@@ -356,13 +356,42 @@ def propose(state: CopilotState, writer: StreamWriter) -> dict:
     writer({"type": "node", "node": "propose", "status": "running", "detail": "Preparing a change for review"})
     choice = Decision.model_validate(state["decision"])
     uid = state["user_id"]
+    db = get_supabase()
+    if choice.intent == "find_jobs":
+        profile = (db.table("user_profiles").select(
+            "target_roles,preferred_locations,years_experience,min_compensation,search_preferences"
+        ).eq("user_id", uid).maybe_single().execute().data or {})
+        roles = profile.get("target_roles") or []
+        if not roles:
+            result = "Add at least one target role in Your search before I look for jobs."
+            writer({"type": "token", "token": result})
+            writer({"type": "node", "node": "propose", "status": "done", "detail": "Needs a target role"})
+            return {"result": result}
+        filters = {
+            "target_roles": roles[:8],
+            "preferred_locations": (profile.get("preferred_locations") or [])[:12],
+            "years_experience": profile.get("years_experience") or 0,
+            "min_compensation": profile.get("min_compensation") or "",
+            "search_preferences": profile.get("search_preferences") or {},
+        }
+        saved = db.table("copilot_proposals").insert({
+            "user_id": uid, "job_match_id": None, "conversation_id": state["conversation_id"],
+            "action": "find_jobs", "payload": filters,
+        }).execute().data[0]
+        writer({"type": "proposal", "proposal": {
+            "id": saved["id"], "job_match_id": None, "action": "find_jobs",
+            "payload": filters, "detail": "Review your search before it runs",
+        }})
+        result = "I prepared a search from your saved preferences and resume. No listings have been searched yet. Review the filters below, then approve to start."
+        writer({"type": "token", "token": result})
+        writer({"type": "node", "node": "propose", "status": "done", "detail": "Search ready for review"})
+        return {"result": result}
     job_id = state.get("job_match_id")
     if not job_id:
         result = "Which application do you mean? Tell me the company or role, and I can prepare the change for your review."
         writer({"type": "token", "token": result})
         writer({"type": "node", "node": "propose", "status": "done", "detail": "Needs an application"})
         return {"result": result}
-    db = get_supabase()
     rows = (db.table("job_matches").select("id,company,title,status").eq("user_id", uid)
             .eq("id", job_id).limit(1).execute().data or [])
     if not rows:

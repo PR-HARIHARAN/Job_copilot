@@ -920,6 +920,8 @@ def send_digest_email_node(state: PipelineState, config: RunnableConfig) -> dict
     user_id = profile["user_id"]
     keys = get_effective_keys(user_id)
     analyzed = state.get("analyzed_jobs") or []
+    if state.get("send_digest") is False:
+        return {"email_status": "skipped_interactive_search"}
     cfg_extra = (config or {}).get("configurable", {})
     run_id = state.get("run_id") or cfg_extra.get("run_id")
     idempotency_key = (state.get("idempotency_key") or cfg_extra.get("idempotency_key") or "").strip()

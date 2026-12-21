@@ -897,7 +897,7 @@ def list_jobs(
     page_offset = max(0, offset)
     cols = (
         "id, user_id, url, source_ats, company, title, compensation, match_score, "
-        "missing_keywords, summary, status, applied_at, notes, created_at"
+        "missing_keywords, summary, why_match, status, applied_at, notes, created_at"
     )
     if include_jd:
         cols = f"{cols}, jd_markdown, resume_suggestions"
@@ -1696,7 +1696,7 @@ def list_conversation_messages(conversation_id: uuid.UUID, user_id: str = Depend
            .eq("id", str(conversation_id)).limit(1).execute().data or [])
     if not own:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    rows = (db.table("copilot_messages").select("role,content,proposal_id,activity,job_match_id")
+    rows = (db.table("copilot_messages").select("role,content,proposal_id,activity,job_match_id,artifact_refs")
             .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
             .order("created_at", desc=False).limit(100).execute().data or [])
     proposals = (db.table("copilot_proposals").select("id,job_match_id,action,payload,status,expires_at")
@@ -2160,8 +2160,36 @@ async def stream_workspace_copilot(
 def resolve_copilot_proposal(
     proposal_id: uuid.UUID, payload: ProposalDecision, user_id: str = Depends(get_current_user_id),
 ):
+    db = get_supabase()
+    rows = (db.table("copilot_proposals").select("id,action,payload,status,expires_at")
+            .eq("id", str(proposal_id)).eq("user_id", user_id).limit(1).execute().data or [])
+    if not rows:
+        raise HTTPException(status_code=404, detail="Proposal not found.")
+    proposal = rows[0]
+    if proposal["action"] == "find_jobs":
+        expires_at = datetime.fromisoformat(proposal["expires_at"].replace("Z", "+00:00"))
+        if proposal["status"] != "pending" or expires_at <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=409, detail="Search plan expired or already resolved.")
+        if payload.approve:
+            filters = proposal["payload"] or {}
+            run, _ = enqueue_or_get_run(
+                user_id=user_id, workflow_type="daily_pipeline",
+                payload={"channels": ["tavily", "linkedin", "x"], "profile_override": filters,
+                         "send_digest": False},
+                idempotency_key=f"search-plan:{proposal_id}", trigger_source="user",
+            )
+            updated_payload = {**filters, "run_id": run["id"]}
+        else:
+            updated_payload = proposal["payload"] or {}
+        updated = (db.table("copilot_proposals")
+                   .update({"status": "applied" if payload.approve else "rejected", "payload": updated_payload})
+                   .eq("id", str(proposal_id)).eq("user_id", user_id).eq("status", "pending")
+                   .execute().data or [])
+        if not updated:
+            raise HTTPException(status_code=409, detail="Search plan already resolved.")
+        return {"result": {"status": updated[0]["status"], "run_id": updated_payload.get("run_id")}}
     try:
-        result = get_supabase().rpc("resolve_copilot_proposal", {
+        result = db.rpc("resolve_copilot_proposal", {
             "proposal_id": str(proposal_id), "owner_id": user_id, "approve": payload.approve,
         }).execute()
     except Exception as exc:
