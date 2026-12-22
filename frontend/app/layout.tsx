@@ -4,7 +4,7 @@ import "./globals.css";
 import { AppShell } from "@/components/layout/AppShell";
 
 export const metadata: Metadata = {
-  title: "Job Copilot — Proactive AI Career Studio",
+  title: "JobCopilot — Proactive AI Career Studio",
   description:
     "Discover matching roles, verify companies, and tailor A4 resumes with LangGraph.",
 };

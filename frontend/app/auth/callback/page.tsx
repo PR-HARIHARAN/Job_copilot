@@ -90,7 +90,7 @@ export default function AuthCallbackPage() {
 
   return <div className="auth-callback-page" role="status" aria-live="polite">
     <div className="auth-callback-mark"><Loader2 size={20} className="spin" /></div>
-    <span className="sidebar-wordmark">copilot<span>.</span></span>
+    <span className="sidebar-wordmark">JobCopilot<span>.</span></span>
     <p>{statusText}</p>
   </div>;
 }

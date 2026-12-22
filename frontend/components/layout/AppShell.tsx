@@ -25,14 +25,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       if (!session && !publicRoutes.includes(pathname) && pathname !== "/") {
         router.replace("/login");
       } else if (session && !publicRoutes.includes(pathname)) {
-        const { data } = await supabase.from("user_profiles").select("onboarding_completed").eq("user_id", session.user.id).maybeSingle();
-        if (live && data?.onboarding_completed === false) router.replace("/onboarding");
+        const { data, error } = await supabase.from("user_profiles").select("onboarding_completed").eq("user_id", session.user.id).maybeSingle();
+        if (live && !error && !data?.onboarding_completed) router.replace("/onboarding");
       }
       if (live) setReady(true);
     };
     void check();
-    const { data: listener } = supabase.auth.onAuthStateChange(() => void check());
-    return () => { live = false; listener.subscription.unsubscribe(); };
+    let authCheck: ReturnType<typeof setTimeout> | undefined;
+    const { data: listener } = supabase.auth.onAuthStateChange(() => {
+      clearTimeout(authCheck);
+      authCheck = setTimeout(() => void check(), 0);
+    });
+    return () => { live = false; clearTimeout(authCheck); listener.subscription.unsubscribe(); };
   }, [pathname, router]);
 
   const bare = publicRoutes.includes(pathname) || (pathname === "/" && !signedIn);

@@ -10,7 +10,7 @@ import { apiFetch } from "@/lib/api";
 type Thread = { id: string; title: string; updated_at: string };
 const links = [
   { href: "/copilot", label: "Chat", icon: MessageSquare },
-  { href: "/scraped", label: "Picks", icon: Inbox },
+  { href: "/scraped", label: "Jobs", icon: Inbox },
   { href: "/applications", label: "Tracker", icon: ChartNoAxesColumnIncreasing },
   { href: "/resume", label: "Resumes", icon: Files },
   { href: "/settings", label: "Your search", icon: SlidersHorizontal },
@@ -35,7 +35,7 @@ export function Sidebar() {
   return <>
     <aside className={`workspace-sidebar ${closed ? "is-closed" : ""}`}>
       <div className="sidebar-brand-row">
-        <Link href="/copilot" className="sidebar-wordmark" aria-label="Job Copilot home">copilot<span>.</span></Link>
+        <Link href="/copilot" className="sidebar-wordmark" aria-label="JobCopilot home">JobCopilot<span>.</span></Link>
         <button className="icon-button collapse-control" type="button" aria-label={closed ? "Expand sidebar" : "Collapse sidebar"} onClick={() => setClosed(!closed)}>{closed ? <PanelLeftOpen size={16}/> : <PanelLeftClose size={16}/>}</button>
       </div>
       <nav className="sidebar-navigation" aria-label="Workspace">

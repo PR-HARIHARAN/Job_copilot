@@ -2,6 +2,20 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Blue signals action. Iris identifies agent activity. */
+:root {
+  --action: #8db8f7;
+  --action-hover: #afceff;
+  --action-ink: #14243a;
+  --action-wash: #253348;
+  --action-line: #627fa8;
+  --agent: #c6b8f6;
+  --agent-wash: #30293e;
+  --agent-line: #63557c;
+  --positive: #a8d8ba;
+  --attention: #efcc94;
+}
+
 :root{color-scheme:dark;--font-sans:Inter,"Segoe UI",Arial,sans-serif;--font-serif:Georgia,serif;--font-mono:"Cascadia Code",Consolas,monospace;--canvas:#151519;--sidebar:#17171b;--surface:#222226;--surface-high:#29292e;--line:#37373d;--text:#ededee;--muted:#a5a5ad;--quiet:#777780;--accent:#dcdce0}
 *{box-sizing:border-box}
 html,body{height:100%;overflow-x:hidden}
@@ -129,3 +143,66 @@ a{text-decoration:none;color:inherit}
 .search-pixel-loader{display:grid;grid-template-columns:repeat(3,3px);gap:2px;flex:none}.search-pixel-loader i{width:3px;height:3px;border-radius:1px;background:#b6b3cf;animation:pixelBreathe 1.15s ease-in-out infinite}.search-pixel-loader i:nth-child(2n){animation-delay:.14s}.search-pixel-loader i:nth-child(3n){animation-delay:.28s}.search-pixel-loader i:nth-child(4n){animation-delay:.42s}@keyframes pixelBreathe{0%,100%{opacity:.25;transform:scale(.65)}50%{opacity:1;transform:scale(1)}}@media(prefers-reduced-motion:reduce){.search-pixel-loader i{animation:none;opacity:1}}
 .copilot-side-panel{position:absolute;z-index:15;right:0;top:0;bottom:0;width:min(43%,480px);display:flex;flex-direction:column;border-left:1px solid #414149;background:#29292f;box-shadow:-14px 0 40px #0003;animation:sidePanelEnter .34s cubic-bezier(.2,.7,.2,1) both}@keyframes sidePanelEnter{from{opacity:.45;transform:translateX(24px)}to{opacity:1;transform:none}}.side-panel-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:17px;border-bottom:1px solid #414149}.side-panel-header h2{margin:5px 0 0;font-size:18px;line-height:1.25;letter-spacing:-.04em}.side-panel-body{min-height:0;overflow:auto;padding:18px}.side-panel-body>section{margin-top:20px;padding-top:16px;border-top:1px solid #45454d}.side-panel-body h3{margin:0 0 7px;font-size:12px}.side-panel-body p{color:#b7b7bf;font-size:11px;line-height:1.7}.side-detail{display:grid;gap:5px;padding:12px 0;border-bottom:1px solid #44444c}.side-detail span{font-size:10px;color:#9b9ba5}.side-detail strong{font-size:12px;font-weight:550}.side-panel-body>.subtle-button{margin-top:18px}.side-company{display:flex;align-items:center;gap:10px}.side-company div{flex:1;min-width:0}.side-company strong,.side-company small{display:block}.side-company strong{font-size:12px}.side-company small{color:#a5a5af;font-size:10px}.side-panel-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}
 @media(max-width:860px){.chat-page.with-panel .chat-header,.chat-page.with-panel .chat-history,.chat-page.with-panel .composer-zone{width:100%}.copilot-side-panel{width:min(100%,540px);box-shadow:-18px 0 50px #0008}}@media(max-width:640px){.copilot-side-panel{width:100%}.search-flow-actions{flex-wrap:wrap}.search-pick .score-pill{display:none}}
+
+/* Shared color roles across the workspace and entry pages. */
+:focus-visible { outline-color: var(--action); }
+::selection { background: var(--action); color: var(--action-ink); }
+.sidebar-wordmark span { color: var(--action); }
+.sidebar-link.is-active,
+.sidebar-quiet-link.is-active,
+.workspace-mobile-nav a.is-active {
+  background: var(--action-wash);
+  color: var(--action);
+}
+.sidebar-link.is-active,
+.sidebar-quiet-link.is-active { box-shadow: inset 2px 0 var(--action); }
+.chat-header-actions .dark-button { box-shadow: none; }
+.dark-button,
+.landing-cta,
+.auth-submit,
+.send-button {
+  background: var(--action);
+  border-color: var(--action);
+  color: var(--action-ink);
+}
+.dark-button:not(:disabled):hover,
+.landing-cta:hover,
+.auth-submit:not(:disabled):hover,
+.send-button:not(:disabled):hover { background: var(--action-hover); color: var(--action-ink); }
+.dark-button:disabled, .auth-submit:disabled, .send-button:disabled { cursor: not-allowed; }
+.chat-header-actions .dark-button {
+  background: var(--surface-high);
+  border-color: var(--line);
+  color: var(--text);
+}
+.chat-header-actions .dark-button:not(:disabled):hover {
+  background: var(--action-wash);
+  color: var(--action);
+}
+.segmented button.is-active, .chip-selected {
+  background: var(--action-wash);
+  color: var(--action);
+}
+.chat-composer:focus-within { border-color: var(--action-line); }
+.welcome-mark, .agent-trace-mark {
+  background: var(--agent-wash);
+  border-color: var(--agent-line);
+  color: var(--agent);
+}
+.agent-trace-mark.working { box-shadow: 0 0 0 3px #c6b8f61a; }
+.agent-trace-shimmer {
+  background-image: linear-gradient(90deg, var(--agent) 25%, #f8f3ff 50%, var(--agent) 75%);
+}
+.search-pixel-loader i { background: var(--agent); }
+.search-filter-card:hover { border-color: var(--agent-line); background: var(--agent-wash); }
+.search-flow-dot.complete { background: var(--positive); border-color: var(--positive); }
+.approval-card, .search-flow-card:has(.search-flow-actions) .search-filter-card {
+  border-color: #66563c;
+}
+.approval-card > div:first-child span,
+.search-flow-card:has(.search-flow-actions) > .search-flow-step { color: var(--attention); }
+.approval-footer > span { color: var(--positive); }
+.auth-page { background: var(--canvas); }
+.auth-story { background: radial-gradient(ellipse at 12% 3%, var(--agent-wash), transparent 68%), var(--sidebar); }
+.landing-hero h1 em { color: var(--action); }
+.onboarding-progress span { background: var(--action); }
