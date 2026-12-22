@@ -42,16 +42,25 @@ def routing_models(api_key: str) -> list[str]:
     return preferred + [model for model in available if model not in preferred]
 
 
-def classify_request(api_key: str, prompt: list) -> tuple[RouteRequest, str]:
+def classify_request(api_key: str, prompt: list, writer: StreamWriter | None = None) -> tuple[RouteRequest, str]:
     for model_id in routing_models(api_key)[:3]:
         model = ChatGroq(api_key=api_key, model=model_id, temperature=0, timeout=15.0, max_retries=0)
+        if writer:
+            writer({"type": "tool", "tool": f"route:{model_id}", "status": "running",
+                    "detail": f"Calling RouteRequest with {model_id}"})
         try:
             response = model.bind_tools([RouteRequest], tool_choice="RouteRequest").invoke(prompt)
-            if len(response.tool_calls) != 1 or response.tool_calls[0]["name"] != "RouteRequest":
-                continue
-            return RouteRequest.model_validate(response.tool_calls[0]["args"]), model_id
+            if len(response.tool_calls) == 1 and response.tool_calls[0]["name"] == "RouteRequest":
+                decision = RouteRequest.model_validate(response.tool_calls[0]["args"])
+                if writer:
+                    writer({"type": "tool", "tool": f"route:{model_id}", "status": "done",
+                            "detail": f"{model_id} returned {decision.intent.replace('_', ' ')}"})
+                return decision, model_id
         except (BadRequestError, NotFoundError, RateLimitError, ValidationError):
             logger.info("Copilot routing unavailable with model %s; trying the next available model", model_id)
+        if writer:
+            writer({"type": "tool", "tool": f"route:{model_id}", "status": "error",
+                    "detail": f"No usable RouteRequest result from {model_id}"})
     raise ValueError("No available Groq model could route this request. Check your Groq model access and try again.")
 
 def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
@@ -102,7 +111,6 @@ def route_request(state: CopilotState, writer: StreamWriter) -> dict:
     if not keys.groq_api_key:
         timer.finish("error")
         raise ValueError("Add a Groq key in Settings before using the copilot.")
-    writer({"type": "tool", "tool": "route", "status": "running", "detail": "Understanding your request"})
     compact_jobs = [(j["id"], j.get("company"), j.get("title"), j.get("status")) for j in candidates[:20]]
     decision, router_model = classify_request(keys.groq_api_key, [
         SystemMessage(content=(
@@ -136,14 +144,14 @@ def route_request(state: CopilotState, writer: StreamWriter) -> dict:
             f"</untrusted_data>\n"
             f"Direct user request: {state.message}"
         )),
-    ])
+    ], writer)
     target_id = resolve_target(decision, candidates)
     if target_id:
         job = next(job for job in candidates if job["id"] == target_id)
         writer({"type": "focus", "job_match_id": target_id, "company": job.get("company"),
                 "title": job.get("title")})
-    writer({"type": "tool", "tool": "route", "status": "done", "detail": "Request understood"})
-    writer({"type": "node", "node": "route", "status": "done", "detail": "Request understood"})
+    writer({"type": "node", "node": "route", "status": "done",
+            "detail": f"Routed to {decision.intent.replace('_', ' ')}"})
     timer.model = router_model
     timer.finish("ok")
     if decision.intent in ("greeting", "help", "general_question", "review_tasks"):
@@ -251,9 +259,11 @@ def next_step(state: CopilotState) -> str:
 
 
 def greet(state: CopilotState, writer: StreamWriter) -> dict:
-    options = "Want to start a job search, review your resume, or check your recent tasks?"
-    result = f"Hi! {options}" if state.decision.intent == "greeting" else options
-    writer({"type": "suggestions"})
+    result = (
+        "Hi! How can I help?"
+        if state.decision.intent == "greeting"
+        else "I can help you find jobs, review your resume, or check your recent tasks. What would you like to do?"
+    )
     writer({"type": "token", "token": result})
     return {"result": result}
 
@@ -275,7 +285,6 @@ def review_tasks(state: CopilotState, writer: StreamWriter) -> dict:
         result = "Here are your most recent tasks:\n\n" + "\n".join(lines)
     else:
         result = "There are no recent tasks yet. You can start a job search or review your resume."
-        writer({"type": "suggestions"})
     writer({"type": "token", "token": result})
     writer({"type": "node", "node": "review_tasks", "status": "done", "detail": "Recent tasks checked"})
     return {"result": result}

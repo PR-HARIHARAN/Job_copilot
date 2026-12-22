@@ -1,9 +1,34 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 
 from app.graphs.copilot import CopilotState, Decision, next_step, propose, resolve_target
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_delete_chat_filters_by_conversation_and_owner(owned):
+    from app.main import delete_copilot_conversation
+
+    conversation_id = uuid4()
+    user_id = str(uuid4())
+    db = MagicMock()
+    query = db.table.return_value.delete.return_value
+    query.eq.return_value = query
+    query.execute.return_value.data = [{"id": str(conversation_id)}] if owned else []
+    with patch("app.main.get_supabase", return_value=db):
+        if owned:
+            assert delete_copilot_conversation(conversation_id, user_id) == {"deleted": True}
+        else:
+            with pytest.raises(HTTPException) as error:
+                delete_copilot_conversation(conversation_id, user_id)
+            assert error.value.status_code == 404
+    assert query.eq.call_args_list == [
+        (("id", str(conversation_id)), {}),
+        (("user_id", user_id), {}),
+    ]
 
 
 def test_target_resolution_requires_confident_owned_match():
@@ -104,7 +129,7 @@ def test_stream_copilot_persists_non_null_activity_for_both_turns(message, inten
 
 
 @pytest.mark.parametrize(("message", "intent"), [("Hi!", "greeting"), ("I could use some help", "help")])
-def test_model_tool_routes_openers_to_suggestions(message, intent):
+def test_model_tool_routes_openers_to_text_only(message, intent):
     from app.graphs import copilot
 
     db = MagicMock()
@@ -125,8 +150,12 @@ def test_model_tool_routes_openers_to_suggestions(message, intent):
     catalog.assert_called_once_with("gsk_fixture")
     assert model.call_args.kwargs["model"] == "llama-3.1-8b-instant"
     assert message in tool.invoke.call_args.args[0][-1].content
-    assert {"type": "suggestions"} in events
-    assert any("recent tasks" in event.get("token", "") for event in events)
+    assert not any(event["type"] == "suggestions" for event in events)
+    reply = "".join(event.get("token", "") for event in events)
+    if intent == "greeting":
+        assert reply == "Hi! How can I help?"
+    else:
+        assert "recent tasks" in reply
 
 
 def test_review_tasks_reads_owned_runs_after_tool_routes_it():

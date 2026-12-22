@@ -1689,6 +1689,16 @@ def create_copilot_conversation(payload: CopilotConversationRequest, user_id: st
     return {"conversation": row}
 
 
+@app.delete("/api/copilot/conversations/{conversation_id}")
+def delete_copilot_conversation(conversation_id: uuid.UUID, user_id: str = Depends(get_current_user_id)):
+    # The conversation foreign keys cascade to its messages and proposals.
+    rows = (get_supabase().table("copilot_conversations").delete()
+            .eq("id", str(conversation_id)).eq("user_id", user_id).execute().data or [])
+    if not rows:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return {"deleted": True}
+
+
 @app.get("/api/copilot/conversations/{conversation_id}/messages")
 def list_conversation_messages(conversation_id: uuid.UUID, user_id: str = Depends(get_current_user_id)):
     db = get_supabase()
