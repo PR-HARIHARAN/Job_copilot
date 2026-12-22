@@ -38,11 +38,12 @@ def test_copilot_workspace_default_conversation_and_action_enqueue():
     finally:
         app.dependency_overrides.clear()
 
-    # Non-blocking find_jobs & tailor_resume action enqueueing
+    # Resume tailoring queues a draft without blocking chat.
     events = []
     with patch("app.graphs.copilot.enqueue_or_get_run", return_value=({"id": "run-123", "status": "queued"}, True)) as enq:
         out = copilot.execute_action(
-            {"user_id": "u-ws", "message": "find jobs for me", "decision": {"intent": "find_jobs"}},
+            copilot.CopilotState(user_id="u-ws", conversation_id="chat", message="Tailor my resume",
+                                 job_match_id="job-1", decision=copilot.Decision(intent="tailor_resume")),
             events.append,
         )
     enq.assert_called_once()
@@ -86,8 +87,10 @@ def test_find_jobs_requires_review_before_enqueue():
     with patch("app.graphs.copilot.get_supabase", return_value=db), patch(
         "app.graphs.copilot.enqueue_or_get_run"
     ) as enqueue:
-        answer = copilot.propose({"user_id": "u-search", "conversation_id": str(uuid.uuid4()),
-                                  "decision": {"intent": "find_jobs"}}, events.append)
+        answer = copilot.propose(copilot.CopilotState(
+            user_id="u-search", conversation_id=str(uuid.uuid4()), message="Find jobs",
+            decision=copilot.Decision(intent="find_jobs"),
+        ), events.append)
         enqueue.assert_not_called()
     assert "No listings have been searched" in answer["result"]
     assert stored["payload"]["target_roles"] == ["AI Engineer"]

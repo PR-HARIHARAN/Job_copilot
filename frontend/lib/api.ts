@@ -86,8 +86,13 @@ export interface CopilotProposal {
     payload: { status?: string; question?: string; answer?: string; target_roles?: string[]; preferred_locations?: string[]; years_experience?: number; min_compensation?: string; search_preferences?: Record<string, unknown>; run_id?: string };
 }
 
+export type CopilotClarification = {
+  field: "target_roles" | "resume" | "job" | "job_url" | "stage" | "answer";
+  prompt: string;
+};
+
 export interface CopilotEvent {
-  type: "node" | "tool" | "focus" | "token" | "proposal" | "run.linked" | "job.card" | "done" | "error";
+  type: "node" | "tool" | "focus" | "token" | "proposal" | "run.linked" | "job.card" | "suggestions" | "clarification" | "done" | "error";
   conversation_id?: string;
   turn_id?: string;
   sequence?: number;
@@ -103,6 +108,7 @@ export interface CopilotEvent {
   token?: string;
   sources?: { id: string; title: string }[];
   proposal?: CopilotProposal;
+  request?: CopilotClarification;
   job?: import("./supabase").JobMatch;
   error?: string;
 }

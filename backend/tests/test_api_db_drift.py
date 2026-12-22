@@ -36,9 +36,9 @@ def test_ordered_migration_manifest_and_repeatable_guards():
 
     ordered = verify_migrations.load_ordered_migrations()
     versions = [m["version"] for m in ordered]
-    assert versions == [f"{i:04d}" for i in range(1, 11)]
+    assert versions == [f"{i:04d}" for i in range(1, 12)]
 
-    # Verify incremental migrations v2..v9 guard policies and indexes idempotently
+    # Verify incremental migrations guard policy creation idempotently.
     for entry in ordered[1:]:
         sql_lower = entry["sql"].lower()
         if "create policy " in sql_lower:

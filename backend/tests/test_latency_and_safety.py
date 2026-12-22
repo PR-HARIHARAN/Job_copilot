@@ -63,11 +63,11 @@ def test_copilot_deterministic_routing_skips_llm_on_focused_qa():
     }
     events = []
     with patch("app.graphs.copilot.ChatGroq") as model_cls:
-        out = copilot.route_request(state, events.append)
+        out = copilot.route_request(copilot.CopilotState.model_validate({**state, "conversation_id": "chat"}), events.append)
     model_cls.assert_not_called()
     assert out["job_match_id"] == "job-1"
-    assert out["decision"]["intent"] == "answer"
-    assert out["decision"]["target_confident"] is True
+    assert out["decision"].intent == "answer"
+    assert out["decision"].target_confident is True
 
     # Write intent or cross-company reference falls back to router model
     assert copilot._should_use_deterministic_route("Mark Acme as applied", "job-1", candidates) is False

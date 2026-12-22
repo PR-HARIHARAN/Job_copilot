@@ -6,7 +6,8 @@ Reference: [Beautiful UI](https://www.beautifului.dev/) and its [MIT source](htt
 | --- | --- | --- |
 | Copilot is routing, reading context, or calling tools | Thinking | Added an expandable activity trace connected to SSE node and tool status. It does not expose private model reasoning. |
 | Approved job search is running | Loading State | Added a restrained pixel loader while the durable run is active. Completion and failure use the actual run status. |
-| Search plan and application edits need consent | Approval Card / Task Plan | Keep the existing backend proposal checkpoint. Restyle its review card in a later pass without adopting the gallery's scripted demo questions. |
+| Missing input | Agent Ask | Show one focused question in chat. A reply can supply the missing detail, and the resume question links to the resume page. |
+| Search plan and application edits need consent | Approval Card / Task Plan | The approval card uses the persisted proposal. The same search card keeps the reviewed filters visible and shows the run state through completion. A detailed step list would need durable per-step events. |
 | Role fit needs evidence | Context Cards / Recommendation Card | Use real resume and knowledge evidence when the backend provides structured citations. Do not invent sources from a match score. |
 | Tailored resume changes need review | Diff Table | Add only when the backend returns a structured before/after diff. |
 | Application tracker and job list | Records Table / Filter Table | Consider after the agent moments; retain the current list and filter behavior for now. |

@@ -3,21 +3,33 @@
 import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { ArrowUp, ArrowUpRight, BriefcaseBusiness, ChevronDown, Check, Copy, FileText, LoaderCircle, Paperclip, Plus, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import { ArrowUp, ArrowUpRight, BriefcaseBusiness, ChevronDown, Check, ClipboardList, Copy, FileText, LoaderCircle, Paperclip, Plus, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { apiFetch, getCopilotWorkspace, resolveCopilotProposal, streamWorkspaceCopilot, type CopilotEvent, type CopilotProposal } from "@/lib/api";
+import { apiFetch, getCopilotWorkspace, resolveCopilotProposal, streamWorkspaceCopilot, type CopilotClarification, type CopilotEvent, type CopilotProposal } from "@/lib/api";
 import { supabase, type JobMatch } from "@/lib/supabase";
 import { AgentTrace, type TraceStep } from "@/components/ui/AgentTrace";
 
 type Conversation = { id: string; title: string; job_match_id: string | null; updated_at: string };
-type Message = { id: string; role: "user" | "assistant"; content: string; job_match_id?: string | null; proposal?: CopilotProposal & { status?: string }; activity?: string; trace?: TraceStep[]; outcome?: string };
+type Message = {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  job_match_id?: string | null;
+  proposal?: CopilotProposal;
+  trace?: TraceStep[];
+  outcome?: string;
+  suggestions?: boolean;
+  clarification?: CopilotClarification;
+};
 type SearchRun = { status: string; result?: { job_ids?: string[]; jobs_found?: number }; error?: string };
-type Stored = Omit<Message,"id">;
+type Stored = Omit<Message, "id"> & {
+  artifact_refs?: Array<{type: string; request?: CopilotClarification}>;
+};
 const actions = [
   { label: "Find jobs", prompt: "Find new matching jobs for my search profile.", icon: BriefcaseBusiness },
-  { label: "Review a resume", prompt: "Review my current master resume and highlight gaps.", icon: FileText },
-  { label: "Tailor to a job", prompt: "Tailor my resume for my top matched role.", icon: Sparkles },
+  { label: "Review resume", prompt: "Review my current master resume and highlight gaps.", icon: FileText },
+  { label: "Review tasks", prompt: "Review my recent tasks.", icon: ClipboardList },
 ];
 
 function SearchCard({proposal,run,jobs,resolving,onDecision,onOpenSearch,onOpenJob}:{
@@ -28,8 +40,12 @@ function SearchCard({proposal,run,jobs,resolving,onDecision,onOpenSearch,onOpenJ
   const picks=ids.map(id=>jobs.find(job=>job.id===id)).filter((job):job is JobMatch=>Boolean(job));
   const status=proposal.status||"pending";
   const done=run?.status==="succeeded";
+  const stopped=run?.status==="failed"||run?.status==="cancelled";
+  const phase=status==="pending"?"Waiting for your approval":status==="rejected"?"Search declined"
+    :done?"Search complete":run?.status==="failed"?"Search failed":run?.status==="cancelled"?"Search stopped"
+    :run?.status==="running"?"Searching for roles":"Search queued";
   return <div className="search-flow-card">
-    <div className="search-flow-step"><span className={`search-flow-dot ${status!=="pending"?"complete":""}`}/>{status==="pending"?"Prepared search filters":status==="rejected"?"Search cancelled":done?"Search complete":"Searching for roles"}</div>
+    <div className="search-flow-step" role="status"><span className={`search-flow-dot ${done?"complete":""}`}/>{phase}</div>
     <button type="button" className="search-filter-card" onClick={onOpenSearch}>
       <span>SEARCH PREFERENCES <ArrowUpRight size={13}/></span>
       <strong>{proposal.payload.target_roles?.join(" · ")||"Your target roles"}</strong>
@@ -37,7 +53,8 @@ function SearchCard({proposal,run,jobs,resolving,onDecision,onOpenSearch,onOpenJ
       <small>{proposal.payload.min_compensation?`From ${proposal.payload.min_compensation}`:"No compensation floor saved"}</small>
     </button>
     {status==="pending"&&<div className="search-flow-actions"><button type="button" className="dark-button" disabled={resolving} onClick={()=>onDecision(true)}>{resolving?"Starting…":"Looks good · Find jobs"}</button><button type="button" className="subtle-button" disabled={resolving} onClick={()=>onDecision(false)}>Not now</button></div>}
-    {status==="applied"&&<><div className="search-flow-step">{!done && !["failed","cancelled"].includes(run?.status || "") ? <span className="search-pixel-loader" aria-hidden="true">{Array.from({length:9},(_,i)=><i key={i}/>)}</span> : <span className="search-flow-dot complete"/>}{done?`${run?.result?.jobs_found??ids.length} new picks`:run?.status==="failed"?"Search failed":run?.status==="cancelled"?"Search stopped":"Reading roles against your resume…"}</div>
+    {status==="applied"&&<>
+      {!done && !stopped && <div className="search-flow-step"><span className="search-pixel-loader" aria-hidden="true">{Array.from({length:9},(_,i)=><i key={i}/>)}</span>{run?.status==="running"?"Checking listings against your profile…":"Waiting for the search to start…"}</div>}
       {run?.error&&<p className="search-flow-error">{run.error}</p>}
       {done&&<div className="search-picks"><div className="search-picks-heading"><strong>Your picks</strong><span>{picks.length} roles</span></div>{picks.length?picks.map(job=><button type="button" key={job.id} className="search-pick" onClick={()=>onOpenJob(job.id)}><span className="job-card-avatar">{job.company.slice(0,1)}</span><span><strong>{job.title}</strong><small>{job.company} · {job.compensation||"Pay not listed"}</small><small>{job.why_match||job.summary||"Open to review the match"}</small></span><span className="score-pill">{job.match_score}%</span></button>):<p className="search-empty">No new roles passed the checks this time. Your saved preferences are unchanged.</p>}</div>}
     </>}
@@ -78,7 +95,13 @@ function ChatWorkspace() {
     try {
       const result = await apiFetch<{ messages: Stored[] }>(`/api/copilot/conversations/${conversation.id}/messages`);
       if (active.current !== conversation.id) return;
-      setMessages((result.messages || []).map((m) => ({ ...m, id: crypto.randomUUID(), outcome: m.proposal?.status && m.proposal.status !== "pending" ? m.proposal.status : undefined })));
+      setMessages((result.messages || []).map((m) => ({
+        ...m,
+        id: crypto.randomUUID(),
+        outcome: m.proposal?.status && m.proposal.status !== "pending" ? m.proposal.status : undefined,
+        suggestions: m.artifact_refs?.some(ref => ref.type === "suggestions"),
+        clarification: m.artifact_refs?.find(ref => ref.type === "clarification")?.request,
+      })));
     } catch (cause) { setError((cause as Error).message); }
   }, []);
 
@@ -138,7 +161,7 @@ function ChatWorkspace() {
     if (!content || busy) return;
     setBusy(true); setError(""); setInput(""); setActionsOpen(false);
     const replyId = crypto.randomUUID();
-    setMessages((list) => [...list,{ id: crypto.randomUUID(),role:"user",content },{id:replyId,role:"assistant",content:"",activity:"Thinking",trace:[]}]);
+    setMessages((list) => [...list,{ id: crypto.randomUUID(),role:"user",content },{id:replyId,role:"assistant",content:"",trace:[]}]);
     try {
       let id = conversationId;
       if (!id) {
@@ -154,7 +177,8 @@ function ChatWorkspace() {
           content: event.type === "token" ? m.content+(event.token||"") : m.content,
           job_match_id: event.type === "focus" ? event.job_match_id : m.job_match_id,
           proposal: event.type === "proposal" ? event.proposal : m.proposal,
-          activity: event.type === "node" || event.type === "tool" ? event.detail || event.node || event.tool : m.activity,
+          suggestions: m.suggestions || event.type === "suggestions",
+          clarification: event.type === "clarification" ? event.request : m.clarification,
           trace: event.type === "node" || event.type === "tool" ? (() => {
             const key = `${event.type}:${event.node || event.tool || "step"}`;
             const previous = m.trace || [];
@@ -195,7 +219,18 @@ function ChatWorkspace() {
         {m.role==="user" ? <div className="user-bubble">{m.content}</div> : <div className="assistant-message">
           {m.job_match_id && jobs.find(j=>j.id===m.job_match_id) && <Link href={`/jobs/${m.job_match_id}`} className="inline-job-card"><div className="job-card-avatar">{jobs.find(j=>j.id===m.job_match_id)?.company.slice(0,1)}</div><div><strong>{jobs.find(j=>j.id===m.job_match_id)?.company}</strong><span>{jobs.find(j=>j.id===m.job_match_id)?.title}</span></div><span className="job-card-score">{jobs.find(j=>j.id===m.job_match_id)?.match_score}%</span></Link>}
           {(m.trace?.length || (busy && m===messages[messages.length-1])) ? <AgentTrace steps={m.trace || []} working={busy && m===messages[messages.length-1]} /> : null}
-          {m.content ? <div className="assistant-prose"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.proposal?.action==="find_jobs"&&m.proposal.status==="applied"?(m.proposal.payload.run_id&&searchRuns[m.proposal.payload.run_id]?.status==="succeeded"?"The search is complete. Review your picks below, then open a role to see the evidence and gaps.":"Search approved. I’m checking live roles against your resume and saved preferences."):m.content}</ReactMarkdown></div> : null}
+          {m.content && !m.clarification ? <div className="assistant-prose"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.proposal?.action==="find_jobs"&&m.proposal.status==="applied"?(m.proposal.payload.run_id&&searchRuns[m.proposal.payload.run_id]?.status==="succeeded"?"The search is complete. Review your picks below, then open a role to see the evidence and gaps.":"Search approved. I’m checking live roles against your resume and saved preferences."):m.content}</ReactMarkdown></div> : null}
+          {m.clarification && <section className="approval-card copilot-clarification">
+            <strong>{m.clarification.prompt}</strong>
+            {m === messages.at(-1) && <div className="approval-footer">
+              {m.clarification.field === "resume"
+                ? <Link href="/resume" className="subtle-button">Open Resumes</Link>
+                : <button type="button" className="subtle-button" onClick={() => editor.current?.focus()}>Reply in chat</button>}
+            </div>}
+          </section>}
+          {m.suggestions && m === messages.at(-1) && <div className="welcome-actions">
+            {actions.map(({label, prompt, icon: Icon}) => <button type="button" key={label} disabled={busy} onClick={() => void send(prompt)}><Icon size={15}/>{label}</button>)}
+          </div>}
           {m.proposal?.action==="find_jobs"&&<SearchCard proposal={m.proposal} run={m.proposal.payload.run_id?searchRuns[m.proposal.payload.run_id]:undefined} jobs={jobs} resolving={resolving===m.proposal.id} onDecision={approve=>void decide(m.proposal!,approve)} onOpenSearch={()=>{setPanelJob(null);setPanelSearch(m.proposal!)}} onOpenJob={id=>{setPanelSearch(null);setPanelJob(id)}}/>}
           {m.proposal&&m.proposal.action!=="find_jobs"&&<div className="approval-card"><div><span>Review this action</span><strong>{m.proposal.detail || (m.proposal.action==="set_status" ? `Move to ${m.proposal.payload.status}` : "Save application answer")}</strong></div>{m.proposal.action==="save_answer" && <p>{m.proposal.payload.answer}</p>}<div className="approval-footer">{m.outcome ? <span><Check size={14}/>{m.outcome}</span> : <><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,true)} className="dark-button">{resolving===m.proposal.id?"Saving…":"Approve"}</button><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,false)} className="subtle-button">Decline</button></>}</div></div>}
           {m.content && <button type="button" className="copy-answer" onClick={async()=>{await navigator.clipboard.writeText(m.content);setCopied(m.id);setTimeout(()=>setCopied(null),1200)}}>{copied===m.id?<Check size={13}/>:<Copy size={13}/>} {copied===m.id?"Copied":"Copy"}</button>}
