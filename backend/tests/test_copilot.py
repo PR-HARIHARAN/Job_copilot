@@ -68,9 +68,13 @@ def test_stream_copilot_persists_non_null_activity_for_both_turns(message, inten
         def __init__(self, **kw):
             pass
 
-        def with_structured_output(self, _cls):
+        def bind_tools(self, tools, *, tool_choice):
+            assert tools == [copilot.RouteRequest]
+            assert tool_choice == "RouteRequest"
             runner = MagicMock()
-            runner.invoke.return_value = Decision(intent=intent)
+            runner.invoke.return_value = SimpleNamespace(tool_calls=[
+                {"name": "RouteRequest", "args": {"intent": intent}},
+            ])
             return runner
 
         async def astream(self, _prompt):
@@ -81,7 +85,9 @@ def test_stream_copilot_persists_non_null_activity_for_both_turns(message, inten
 
     with patch.object(copilot, "get_supabase", return_value=db), patch.object(
         copilot, "get_effective_keys", return_value=keys
-    ), patch.object(copilot, "ChatGroq", FakeModel):
+    ), patch.object(copilot, "ChatGroq", FakeModel), patch.object(
+        copilot, "fetch_available_groq_models", return_value={"models": [{"id": "llama-3.1-8b-instant"}]},
+    ):
         asyncio.run(collect())
 
     inserted_rows = tables["copilot_messages"].insert.call_args.args[0]
@@ -97,32 +103,70 @@ def test_stream_copilot_persists_non_null_activity_for_both_turns(message, inten
         tables["resumes"].select.assert_not_called()
 
 
-def test_greeting_needs_no_workspace_or_model():
+@pytest.mark.parametrize(("message", "intent"), [("Hi!", "greeting"), ("I could use some help", "help")])
+def test_model_tool_routes_openers_to_suggestions(message, intent):
     from app.graphs import copilot
 
-    with patch.object(copilot, "get_supabase") as db, patch.object(copilot, "get_effective_keys") as keys:
-        events = list(copilot.copilot_graph.stream(
-            {"user_id": "u", "conversation_id": "chat", "message": "Hi!"},
-            stream_mode="custom",
-        ))
-    db.assert_not_called()
-    keys.assert_not_called()
+    db = MagicMock()
+    db.table.return_value.select.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+    db.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+    with (
+        patch.object(copilot, "get_supabase", return_value=db),
+        patch.object(copilot, "get_effective_keys", return_value=SimpleNamespace(groq_api_key="gsk_fixture")),
+        patch.object(copilot, "fetch_available_groq_models", return_value={
+            "models": [{"id": "openai/gpt-oss-20b"}, {"id": "llama-3.1-8b-instant"}],
+        }) as catalog,
+        patch.object(copilot, "ChatGroq") as model,
+    ):
+        tool = model.return_value.bind_tools.return_value
+        tool.invoke.return_value = SimpleNamespace(tool_calls=[{"name": "RouteRequest", "args": {"intent": intent}}])
+        events = list(copilot.copilot_graph.stream({"user_id": "u", "conversation_id": "chat", "message": message},
+                                                  stream_mode="custom"))
+    catalog.assert_called_once_with("gsk_fixture")
+    assert model.call_args.kwargs["model"] == "llama-3.1-8b-instant"
+    assert message in tool.invoke.call_args.args[0][-1].content
     assert {"type": "suggestions"} in events
     assert any("recent tasks" in event.get("token", "") for event in events)
 
 
-def test_review_tasks_reads_owned_runs_without_router():
+def test_review_tasks_reads_owned_runs_after_tool_routes_it():
     from app.graphs import copilot
 
-    with patch.object(copilot, "list_user_runs", return_value=[
-        {"workflow_type": "tailor_resume", "status": "queued"},
-    ]) as runs, patch.object(copilot, "ChatGroq") as model:
+    with (
+        patch.object(copilot, "get_supabase"),
+        patch.object(copilot, "get_effective_keys", return_value=SimpleNamespace(groq_api_key="gsk_fixture")),
+        patch.object(copilot, "classify_request", return_value=(
+            copilot.RouteRequest(intent="review_tasks"), "llama-3.1-8b-instant",
+        )) as router,
+        patch.object(copilot, "list_user_runs", return_value=[
+            {"workflow_type": "tailor_resume", "status": "queued"},
+        ]) as runs,
+    ):
         result = copilot.copilot_graph.invoke(
             {"user_id": "u", "conversation_id": "chat", "message": "Review tasks"},
         )
     runs.assert_called_once_with("u", limit=5)
-    model.assert_not_called()
+    router.assert_called_once()
     assert "Resume tailoring · queued" in result["result"]
+
+
+def test_router_skips_unlisted_models_and_falls_back_after_invalid_tool_args():
+    from app.graphs import copilot
+
+    with (
+        patch.object(copilot, "fetch_available_groq_models", return_value={
+            "models": [{"id": "openai/gpt-oss-120b"}, {"id": "openai/gpt-oss-20b"}],
+        }),
+        patch.object(copilot, "ChatGroq") as model,
+    ):
+        model.return_value.bind_tools.return_value.invoke.side_effect = [
+            SimpleNamespace(tool_calls=[{"name": "RouteRequest", "args": {}}]),
+            SimpleNamespace(tool_calls=[{"name": "RouteRequest", "args": {"intent": "general_question"}}]),
+        ]
+        decision, used_model = copilot.classify_request("gsk_fixture", [])
+    assert [call.kwargs["model"] for call in model.call_args_list] == ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    assert used_model == "openai/gpt-oss-120b"
+    assert decision.intent == "general_question"
 
 
 def test_search_with_missing_role_asks_before_creating_a_proposal():

@@ -5,7 +5,7 @@ from typing_extensions import NotRequired, TypedDict
 
 
 Intent = Literal[
-    "greeting", "general_question", "answer", "explain_match", "review_resume", "review_tasks",
+    "greeting", "help", "general_question", "answer", "explain_match", "review_resume", "review_tasks",
     "find_jobs", "import_job", "tailor_resume", "set_status", "save_answer",
 ]
 
@@ -27,6 +27,12 @@ class Decision(BaseModel):
 class Clarification(BaseModel):
     field: Literal["target_roles", "resume", "job", "job_url", "stage", "answer"]
     prompt: str
+
+
+class RouteRequest(Decision):
+    """Classify the current Copilot message and capture explicitly supplied inputs."""
+
+    intent: Intent
 
 
 class CandidateJob(TypedDict):
