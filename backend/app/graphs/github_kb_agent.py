@@ -55,6 +55,10 @@ def _github_headers(token: str = "") -> dict[str, str]:
     return headers
 
 
+class GitHubCredentialsError(ValueError):
+    """GitHub rejected a supplied credential."""
+
+
 def list_github_repos(username: str = "", token: str = "") -> tuple[str, list[dict]]:
     """Fetch public (and private if token provided) repositories for a GitHub user."""
     headers = _github_headers(token)
@@ -63,6 +67,8 @@ def list_github_repos(username: str = "", token: str = "") -> tuple[str, list[di
     with httpx.Client(timeout=15.0, follow_redirects=True) as client:
         if token.strip():
             me_resp = client.get("https://api.github.com/user", headers=headers)
+            if me_resp.status_code == 401:
+                raise GitHubCredentialsError("GitHub authorization expired or was revoked. Reconnect GitHub.")
             if me_resp.status_code == 200:
                 resolved_username = me_resp.json().get("login") or resolved_username
             repos_resp = client.get(
@@ -79,9 +85,10 @@ def list_github_repos(username: str = "", token: str = "") -> tuple[str, list[di
         else:
             raise ValueError("Provide a GitHub username or connect your GitHub account.")
 
+        if token.strip() and repos_resp.status_code == 401:
+            raise GitHubCredentialsError("GitHub authorization expired or was revoked. Reconnect GitHub.")
         if repos_resp.status_code >= 400:
-            detail = repos_resp.text[:300]
-            raise ValueError(f"GitHub API error ({repos_resp.status_code}): {detail}")
+            raise ValueError(f"Could not load GitHub repositories (HTTP {repos_resp.status_code}).")
 
         raw_repos = repos_resp.json() or []
 
@@ -95,6 +102,7 @@ def list_github_repos(username: str = "", token: str = "") -> tuple[str, list[di
             "language": r.get("language") or "",
             "topics": r.get("topics") or [],
             "stargazers_count": r.get("stargazers_count", 0),
+            "forks_count": r.get("forks_count", 0),
             "private": bool(r.get("private", False)),
             "updated_at": r.get("updated_at") or "",
         }

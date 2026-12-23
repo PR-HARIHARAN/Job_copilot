@@ -1,407 +1,102 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import {
-  AlertTriangle,
-  ArrowUpRight,
-  Check,
-  CheckCircle2,
-  ExternalLink,
-  Link2,
-  Loader2,
-  Plus,
-  Sparkles,
-  Trash2,
-  X,
-  XCircle,
-} from "lucide-react";
+import { JobSourceCard } from "@/components/JobSourceCard";
+import { ArrowUpRight, Inbox, Plus, Search, X, LoaderCircle, Trash2, Bookmark } from "lucide-react";
 import { supabase, type JobMatch } from "@/lib/supabase";
 import { apiFetch, streamManualJobSubmission, type PipelineEvent } from "@/lib/api";
-import { WaveBars } from "@/components/ui/wave-bars";
-import { Button } from "glisse";
 
-export default function ScrapedPage() {
-  const [jobs, setJobs] = useState<JobMatch[]>([]);
-  const [atsFilter, setAtsFilter] = useState<string>("all");
-  const [statusFilter, setStatusFilter] = useState<string>("active");
-  const [minScore, setMinScore] = useState<number>(0);
-  const [search, setSearch] = useState("");
-
-  const [showAddForm, setShowAddForm] = useState(false);
-  const [applicationUrl, setApplicationUrl] = useState("");
-  const [jdUrl, setJdUrl] = useState("");
-  const [pastedJdText, setPastedJdText] = useState("");
-  const [submittingManual, setSubmittingManual] = useState(false);
-  const [manualEvents, setManualEvents] = useState<PipelineEvent[]>([]);
-  const [manualJobId, setManualJobId] = useState<string | null>(null);
-
-  async function loadJobs() {
-    const { data } = await supabase
-      .from("job_matches")
-      .select("*")
-      .order("created_at", { ascending: false });
-    setJobs((data as JobMatch[]) || []);
-  }
-
+export default function JobsPage() {
+  const [jobs,setJobs]=useState<JobMatch[]>([]);
+  const [search,setSearch]=useState("");
+  const [filter,setFilter]=useState("all");
+  const [adding,setAdding]=useState(false);
+  const [url,setUrl]=useState("");
+  const [description,setDescription]=useState("");
+  const [working,setWorking]=useState(false);
+  const [progress,setProgress]=useState("");
+  const [error,setError]=useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [deleteTargets, setDeleteTargets] = useState<JobMatch[]>([]);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const [notice, setNotice] = useState("");
+  const confirmDialog = useRef<HTMLDialogElement>(null);
+  const selectAll = useRef<HTMLInputElement>(null);
+  const load=async()=>{const {data,error}=await supabase.from("job_matches").select("*").order("created_at",{ascending:false});if(error)setError(error.message);else setJobs((data as JobMatch[])||[])};
+  useEffect(()=>{void load()},[]);
+  const visible=useMemo(()=>jobs.filter(j=>(filter==="all"||j.status===filter)&&`${j.company} ${j.title}`.toLowerCase().includes(search.toLowerCase())),[jobs,filter,search]);
+  async function add(e:React.FormEvent){e.preventDefault();if(!url.trim()&&!description.trim())return;setWorking(true);setError("");setProgress("Reading the opportunity…");try{await streamManualJobSubmission({application_url:url||undefined,jd_text:description||undefined},(evt:PipelineEvent)=>{setProgress(evt.message);if(evt.job)setJobs(v=>[evt.job!,...v.filter(j=>j.id!==evt.job!.id)])});await load();setAdding(false);setUrl("");setDescription("")}catch(cause){setError((cause as Error).message)}finally{setWorking(false)}}
+  async function save(job:JobMatch){const status=job.status==="saved"?"new":"saved";try{await apiFetch(`/api/jobs/${job.id}`,{method:"PATCH",body:JSON.stringify({status})});setJobs(list=>list.map(j=>j.id===job.id?{...j,status}:j))}catch(cause){setError((cause as Error).message)}}
+  const selectedJobs = visible.filter(job => selected.includes(job.id));
+  const allSelected = visible.length > 0 && selectedJobs.length === visible.length;
+  const someSelected = selectedJobs.length > 0 && !allSelected;
   useEffect(() => {
-    loadJobs();
-  }, []);
+    if (selectAll.current) selectAll.current.indeterminate = someSelected;
+  }, [someSelected]);
 
-  async function handleManualSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const appLink = applicationUrl.trim();
-    const jdLink = jdUrl.trim();
-    const jdBody = pastedJdText.trim();
-    if ((!appLink && !jdLink && !jdBody) || submittingManual) return;
+  function requestDelete(targets: JobMatch[]) {
+    if (!targets.length || deleting) return;
+    setDeleteTargets(targets);
+    setDeleteError("");
+    confirmDialog.current?.showModal();
+  }
 
-    setSubmittingManual(true);
-    setManualEvents([]);
-    setManualJobId(null);
-
-    try {
-      await streamManualJobSubmission(
-        {
-          application_url: appLink || undefined,
-          jd_url: jdLink || undefined,
-          jd_text: jdBody || undefined,
-        },
-        (evt) => {
-          setManualEvents((prev) => [...prev, evt]);
-          if (evt.job_id) {
-            setManualJobId(evt.job_id);
-          }
-          if (evt.job) {
-            const saved = evt.job;
-            setJobs((prev) => [saved, ...prev.filter((j) => j.id !== saved.id)]);
-          }
-        }
-      );
-      await loadJobs();
-      setApplicationUrl("");
-      setJdUrl("");
-      setPastedJdText("");
-    } catch (err) {
-      setManualEvents((prev) => [
-        ...prev,
-        { step: "error", status: "error", message: (err as Error).message },
-      ]);
-    } finally {
-      setSubmittingManual(false);
+  async function confirmDelete() {
+    if (deleting || !deleteTargets.length) return;
+    setDeleting(true);
+    setDeleteError("");
+    setNotice("");
+    const removed = new Set<string>();
+    const failed: JobMatch[] = [];
+    let failure = "";
+    for (const job of deleteTargets) {
+      try {
+        await apiFetch(`/api/jobs/${job.id}`, { method: "DELETE" });
+        removed.add(job.id);
+      } catch (cause) {
+        failed.push(job);
+        failure = cause instanceof Error ? cause.message : "Request failed.";
+      }
     }
+    setJobs(list => list.filter(job => !removed.has(job.id)));
+    setSelected(ids => ids.filter(id => !removed.has(id)));
+    if (removed.size) setNotice(`Deleted ${removed.size} ${removed.size === 1 ? "job" : "jobs"}.`);
+    setDeleteTargets(failed);
+    if (failed.length) setDeleteError(`Could not delete ${failed.length} ${failed.length === 1 ? "job" : "jobs"}. ${failure}`);
+    else confirmDialog.current?.close();
+    setDeleting(false);
   }
-
-  async function updateJobStatus(jobId: string, status: JobMatch["status"]) {
-    await apiFetch(`/api/jobs/${jobId}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status }),
-    });
-    setJobs((prev) =>
-      prev.map((j) => (j.id === jobId ? { ...j, status } : j))
-    );
-  }
-
-  async function deleteJob(jobId: string) {
-    await apiFetch(`/api/jobs/${jobId}`, { method: "DELETE" });
-    setJobs((prev) => prev.filter((j) => j.id !== jobId));
-  }
-
-  const filtered = jobs.filter((j) => {
-    if (statusFilter === "active" && j.status === "rejected") return false;
-    if (statusFilter === "rejected" && j.status !== "rejected") return false;
-    if (statusFilter === "applied" && j.status !== "applied") return false;
-    if (atsFilter !== "all" && j.source_ats !== atsFilter) return false;
-    if (j.match_score < minScore) return false;
-    if (
-      search &&
-      !`${j.title} ${j.company}`.toLowerCase().includes(search.toLowerCase())
-    ) {
-      return false;
-    }
-    return true;
-  });
-
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="font-serif text-3xl font-light tracking-tight text-originInk sm:text-4xl">
-            Discover Opportunities
-          </h1>
-          <p className="mt-1 text-sm text-originSubtle">
-            Verified roles across ATS boards, LinkedIn, X.com, and startups.
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2.5">
-          <span className="origin-btn-mono rounded-full border border-originMist bg-white px-4 py-1.5 text-originDeep">
-            {filtered.length} Role(s)
-          </span>
-          <button
-            type="button"
-            onClick={() => setShowAddForm((prev) => !prev)}
-            className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originDeep px-4 py-2 text-white hover:bg-originCerulean"
-          >
-            {showAddForm ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-            {showAddForm ? "Close" : "Add Opportunity Link"}
-          </button>
-        </div>
+  return <div className="panel-page"><header className="panel-header"><h1>Jobs</h1><div className="panel-header-actions"><button type="button" className="subtle-button" onClick={()=>setAdding(!adding)}>{adding?<X size={14}/>:<Plus size={14}/>} {adding?"Close":"Add job"}</button><Link className="icon-button" href="/copilot" aria-label="Back to chat"><X size={16}/></Link></div></header>
+    {adding&&<form className="preference-card" onSubmit={add}><h2>Add an opportunity</h2><div className="preference-row"><label htmlFor="job-url">Job or application link</label><input id="job-url" type="url" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://company.com/careers/…"/></div><div className="preference-row"><label htmlFor="job-description">Description or questions</label><textarea id="job-description" rows={4} value={description} onChange={e=>setDescription(e.target.value)} placeholder="Paste text if the site requires a login"/></div><button className="dark-button" type="submit" disabled={working}>{working?<LoaderCircle size={14} className="spin"/>:<Plus size={14}/>} {working?"Analyzing…":"Add job"}</button>{working&&<p className="panel-intro" style={{margin:"10px 0 0"}}>{progress}</p>}</form>}
+    {error&&<div className="chat-error" role="alert">{error}<button onClick={()=>setError("")} aria-label="Dismiss"><X size={14}/></button></div>}
+    <div className="panel-toolbar"><div className="segmented">{[["all","All"],["new","New"],["saved","Saved"]].map(([key,label])=><button type="button" key={key} className={filter===key?"is-active":""} onClick={()=>{setFilter(key);setSelected([])}}>{label}</button>)}</div><input className="panel-search" value={search} onChange={e=>{setSearch(e.target.value);setSelected([])}} placeholder="Search roles or companies" aria-label="Search jobs"/></div>
+    {notice && <p className="panel-notice" role="status">{notice}</p>}
+    {visible.length > 0 && <div className="jobs-selection">
+      <label><input ref={selectAll} type="checkbox" checked={allSelected}
+        onChange={() => setSelected(allSelected ? [] : visible.map(job => job.id))} /> Select all shown</label>
+      {selectedJobs.length > 0 && <>
+        <span aria-live="polite">{selectedJobs.length} selected</span>
+        <button type="button" className="subtle-button" onClick={() => setSelected([])}>Clear</button>
+        <button type="button" className="subtle-button chat-delete-confirm" disabled={working}
+          onClick={() => requestDelete(selectedJobs)}><Trash2 size={14} /> Delete selected</button>
+      </>}
+    </div>}
+    {visible.length===0?<div className="panel-empty"><Inbox size={20}/><h2>{jobs.length?"No matching jobs":"No jobs yet"}</h2><p>{jobs.length?"Try another search or filter.":"Jobs your agent finds for you appear here."}</p>{!jobs.length&&<button className="dark-button" onClick={()=>setAdding(true)}>Add a job</button>}</div>:<div className="pick-stack">{visible.map(job=><div className={`pick-card ${selected.includes(job.id) ? "is-selected" : ""}`} key={job.id}><input type="checkbox" className="jobs-row-checkbox" aria-label={`Select ${job.title} at ${job.company}`} checked={selected.includes(job.id)} onChange={e=>{const checked=e.target.checked;setSelected(ids=>checked?[...ids,job.id]:ids.filter(id=>id!==job.id))}}/><div className="job-card-avatar">{job.company.slice(0,1).toUpperCase()}</div><div className="list-row-main job-list-details"><Link href={`/jobs/${job.id}`}><strong>{job.title}</strong><small>{job.company} · {job.compensation||"Compensation not listed"}</small></Link><JobSourceCard job={job} /></div><span className="score-pill">{job.match_score}% match</span><button type="button" className="icon-button" onClick={()=>void save(job)} title={job.status==="saved"?"Unsave":"Save"} aria-label={job.status==="saved"?"Unsave":"Save"}><Bookmark size={15} fill={job.status==="saved"?"currentColor":"none"}/></button><button type="button" className="icon-button" disabled={working} onClick={()=>requestDelete([job])} title="Delete job" aria-label={`Delete ${job.title} at ${job.company}`}><Trash2 size={15}/></button><Link className="icon-button" href={`/jobs/${job.id}`} aria-label={`Open ${job.title}`}><ArrowUpRight size={16}/></Link></div>)}</div>}
+    <dialog ref={confirmDialog} className="chat-delete-dialog" aria-labelledby="jobs-delete-title"
+      aria-describedby="jobs-delete-description" onCancel={event => { if (deleting) event.preventDefault(); }}>
+      <h2 id="jobs-delete-title">{deleteTargets.length === 1 ? "Delete job?" : `Delete ${deleteTargets.length} jobs?`}</h2>
+      <p id="jobs-delete-description">
+        {deleteTargets.length === 1 ? `“${deleteTargets[0].title}” at ${deleteTargets[0].company} will be permanently deleted. ` : "The selected jobs will be permanently deleted. "}
+        Related application records, tailored resumes, and job chats may also be removed.
+      </p>
+      {deleteError && <p className="chat-delete-error" role="alert">{deleteError}</p>}
+      <div className="chat-delete-actions">
+        <button type="button" className="subtle-button" autoFocus disabled={deleting} onClick={() => confirmDialog.current?.close()}>Cancel</button>
+        <button type="button" className="subtle-button chat-delete-confirm" disabled={deleting || !deleteTargets.length}
+          onClick={() => void confirmDelete()}>{deleting ? "Deleting…" : "Delete"}</button>
       </div>
-
-      {/* Found an Opportunity Yourself? */}
-      {showAddForm && (
-        <form onSubmit={handleManualSubmit} className="origin-card space-y-4 p-6">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <h2 className="flex items-center gap-2 font-serif text-2xl font-normal text-originInk">
-                <Link2 className="h-5 w-5 text-originCerulean" />
-                Found an Opportunity Yourself?
-              </h2>
-              <p className="mt-0.5 text-xs text-originSubtle">
-                Paste the Application Form link, the Job Description link, or both. Compare the role with your resume and projects, then review the match and its application questions.
-              </p>
-            </div>
-          </div>
-
-          <div className="grid gap-4 md:grid-cols-2">
-            <div className="space-y-1.5">
-              <label className="origin-btn-mono block text-originSlate">
-                Application Form Link (Optional)
-              </label>
-              <input
-                type="url"
-                value={applicationUrl}
-                onChange={(e) => setApplicationUrl(e.target.value)}
-                placeholder="https://boards.greenhouse.io/... or https://forms.gle/..."
-                className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2.5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="origin-btn-mono block text-originSlate">
-                Job Description Link (Optional)
-              </label>
-              <input
-                type="url"
-                value={jdUrl}
-                onChange={(e) => setJdUrl(e.target.value)}
-                placeholder="https://www.linkedin.com/jobs/... or careers page"
-                className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2.5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
-              />
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <label className="origin-btn-mono block text-originSlate">
-              JD / Form Questions Text (Optional fallback if link blocks scrapers)
-            </label>
-            <textarea
-              rows={3}
-              value={pastedJdText}
-              onChange={(e) => setPastedJdText(e.target.value)}
-              placeholder="Paste the job description or custom form questions here if the link requires login..."
-              className="w-full rounded-2xl border border-originSlate/25 bg-originCanvas p-3.5 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-xs text-originSlate">
-              Provide either link (or paste text if login-walled).
-            </span>
-            <button
-              type="submit"
-              disabled={submittingManual || (!applicationUrl.trim() && !jdUrl.trim() && !pastedJdText.trim())}
-              className="origin-pill origin-btn-mono inline-flex items-center gap-2 rounded-full bg-originDeep px-6 py-2.5 text-white hover:bg-originCerulean disabled:opacity-50"
-            >
-              {submittingManual ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" />
-              )}
-              {submittingManual ? "Extracting & Scoring..." : "Analyze & Match"}
-            </button>
-          </div>
-
-          {manualEvents.length > 0 && (
-            <div className="origin-surface space-y-2 p-4 font-mono text-xs">
-              {submittingManual && (
-                <div className="flex items-center gap-2 pb-1 text-originDeep">
-                  <WaveBars
-                    animation="search"
-                    bars={7}
-                    barWidth={3}
-                    gap={2}
-                    minHeight={5}
-                    maxHeight={16}
-                    size={24}
-                    color="#045991"
-                    label="Extracting & Matching Opportunity"
-                  />
-                  <span className="text-[11px] font-medium">
-                    Preparing your application workspace…
-                  </span>
-                </div>
-              )}
-              {manualEvents.map((evt, idx) => (
-                <div key={idx} className="flex items-start gap-2">
-                  {evt.status === "error" || evt.status === "warning" || evt.status === "reject" ? (
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-originWarn" />
-                  ) : evt.status === "done" || evt.status === "keep" ? (
-                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-originSuccess" />
-                  ) : (
-                    <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-originCerulean" />
-                  )}
-                  <span className="text-originSubtle">
-                    <strong className="uppercase text-originInk">[{evt.step}]</strong> {evt.message}
-                  </span>
-                </div>
-              ))}
-              {manualJobId && (
-                <div className="pt-2">
-                  <Link
-                    href={`/jobs/${manualJobId}`}
-                    className="origin-pill origin-btn-mono inline-flex items-center gap-1.5 rounded-full bg-originSuccess px-5 py-2 text-white"
-                  >
-                    Open Copilot Workspace <ArrowUpRight className="h-3.5 w-3.5" />
-                  </Link>
-                </div>
-              )}
-            </div>
-          )}
-        </form>
-      )}
-
-      {/* Filters */}
-      <div className="origin-card flex flex-col gap-3 p-4 sm:flex-row sm:flex-wrap sm:items-center">
-        <input
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Filter by company or title..."
-          className="w-full flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep sm:min-w-[220px]"
-        />
-        <select
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none sm:w-auto"
-        >
-          <option value="active">Active (Hide Rejected)</option>
-          <option value="all">All Statuses</option>
-          <option value="applied">Applied Only</option>
-          <option value="rejected">Rejected Only</option>
-        </select>
-        <select
-          value={atsFilter}
-          onChange={(e) => setAtsFilter(e.target.value)}
-          className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none sm:w-auto"
-        >
-          <option value="all">All Sources</option>
-          <option value="greenhouse">Greenhouse</option>
-          <option value="lever">Lever</option>
-          <option value="ashby">Ashby</option>
-          <option value="other">Social / Startup</option>
-        </select>
-        <select
-          value={minScore}
-          onChange={(e) => setMinScore(Number(e.target.value))}
-          className="w-full rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm font-medium text-originInk outline-none sm:w-auto"
-        >
-          <option value={0}>Any Match %</option>
-          <option value={60}>60%+ Match</option>
-          <option value={80}>80%+ Match</option>
-        </select>
-      </div>
-
-      {/* Job Feed */}
-      <div className="space-y-4">
-        {filtered.map((job) => (
-          <div
-            key={job.id}
-            className={`origin-card flex flex-col justify-between gap-4 p-6 sm:flex-row sm:items-center ${
-              job.status === "rejected" ? "opacity-55" : ""
-            }`}
-          >
-            <div className="space-y-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="origin-btn-mono rounded-full border border-originMist bg-originCanvas px-3 py-1 text-originSlate">
-                  {job.company}
-                </span>
-                <span className="origin-btn-mono rounded-full bg-originMist/45 px-3 py-1 text-originDeep">
-                  {job.source_ats}
-                </span>
-                <span
-                  className={`tabular-nums rounded-full px-3 py-1 font-mono text-xs font-medium ${
-                    job.match_score >= 80
-                      ? "bg-teal-50 text-originSuccess"
-                      : job.match_score >= 60
-                      ? "bg-originMist/45 text-originDeep"
-                      : "bg-amber-50 text-originWarn"
-                  }`}
-                >
-                  {job.match_score}% Match
-                </span>
-                {job.status === "rejected" && (
-                  <span className="origin-btn-mono rounded-full bg-red-50 px-3 py-1 text-originDanger">
-                    Rejected
-                  </span>
-                )}
-              </div>
-              <h3 className="font-serif text-2xl font-normal tracking-tight text-originInk">
-                {job.title}
-              </h3>
-              <p className="text-sm text-originSubtle">{job.summary}</p>
-              <div className="flex flex-wrap gap-1.5 pt-1">
-                {(job.missing_keywords || []).slice(0, 5).map((kw) => (
-                  <span
-                    key={kw}
-                    className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-[11px] font-medium text-originWarn"
-                  >
-                    + {kw}
-                  </span>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
-              <a href={job.url} target="_blank" rel="noreferrer" aria-label="Open original posting">
-                <Button size="sm" icon={<ExternalLink />} aria-label="Open original posting" />
-              </a>
-              <Button
-                size="sm"
-                icon={<Check />}
-                onClick={() => updateJobStatus(job.id, "applied")}
-                disabled={job.status === "applied"}
-              >
-                {job.status === "applied" ? "Applied" : "Mark Applied"}
-              </Button>
-              <Button
-                size="sm"
-                tint="#b45309"
-                icon={<XCircle />}
-                onClick={() => updateJobStatus(job.id, "rejected")}
-                disabled={job.status === "rejected"}
-              >
-                Reject
-              </Button>
-              <Button
-                size="sm"
-                destructive
-                icon={<Trash2 />}
-                onClick={() => deleteJob(job.id)}
-                aria-label="Delete permanently"
-              />
-              <Link href={`/jobs/${job.id}`}>
-                <Button size="sm" variant="filled" icon={<ArrowUpRight />}>
-                  Open Copilot
-                </Button>
-              </Link>
-            </div>
-          </div>
-        ))}
-        {filtered.length === 0 && (
-          <div className="origin-card p-10 text-center text-sm text-originSubtle">
-            No jobs match your current filters.
-          </div>
-        )}
-      </div>
-    </div>
-  );
+    </dialog>
+  </div>
 }

@@ -8,17 +8,17 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        originCerulean: "#0c649c",
-        originDeep: "#045991",
-        originSky: "#84b4cc",
-        originSlate: "#658ba5",
-        originMist: "#bcd1de",
-        originCanvas: "#f6f9fc",
-        originInk: "#0b1926",
-        originSubtle: "#4d6478",
-        originSuccess: "#0f766e",
-        originWarn: "#b45309",
-        originDanger: "#b91c1c",
+        originCerulean: "#dedddc",
+        originDeep: "#dedddc",
+        originSky: "#a7a9b2",
+        originSlate: "#a9a6b5",
+        originMist: "#393544",
+        originCanvas: "#141519",
+        originInk: "#efeff1",
+        originSubtle: "#b9b5c1",
+        originSuccess: "#9fe6bc",
+        originWarn: "#ffd18d",
+        originDanger: "#ff9ea1",
       },
       fontFamily: {
         serif: ["var(--font-serif)", "Georgia", "serif"],

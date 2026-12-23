@@ -20,3 +20,8 @@ frontend/out/
 frontend/build/
 .DS_Store
 *.log
+
+# Private product research captures (may contain account data)
+/references/
+/plan.md 
+/masterplan.md

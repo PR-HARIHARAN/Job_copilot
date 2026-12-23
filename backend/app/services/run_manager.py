@@ -517,6 +517,14 @@ def _run_workflow_dispatch(
         from app.graphs.daily_pipeline import daily_pipeline_graph
 
         profile = _load_profile(user_id)
+        override = payload.get("profile_override") or {}
+        if override:
+            profile = {**profile, **{
+                key: override[key] for key in (
+                    "target_roles", "preferred_locations", "years_experience",
+                    "min_compensation", "search_preferences",
+                ) if key in override
+            }}
         channels = payload.get("channels") or ["tavily", "linkedin", "x"]
         res = daily_pipeline_graph.invoke(
             {
@@ -533,12 +541,14 @@ def _run_workflow_dispatch(
                 "jobs_to_analyze": [],
                 "analyzed_jobs": [],
                 "email_status": "pending",
+                "send_digest": payload.get("send_digest", True),
             },
             config={"configurable": {"emit": emit, "run_id": run_id, "idempotency_key": idempotency_key}},
         )
         jobs_found = len(res.get("analyzed_jobs") or [])
         email_status = res.get("email_status", "unknown")
-        result = {"jobs_found": jobs_found, "email_status": email_status}
+        result = {"jobs_found": jobs_found, "email_status": email_status,
+                  "job_ids": [job["id"] for job in (res.get("analyzed_jobs") or []) if job.get("id")]}
         complete_event = {
             "step": "complete",
             "status": "done",

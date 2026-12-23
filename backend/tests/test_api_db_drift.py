@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from postgrest.exceptions import APIError
 
 from app.db import get_current_user_id
 from app.main import app
@@ -36,9 +37,9 @@ def test_ordered_migration_manifest_and_repeatable_guards():
 
     ordered = verify_migrations.load_ordered_migrations()
     versions = [m["version"] for m in ordered]
-    assert versions == [f"{i:04d}" for i in range(1, 10)]
+    assert versions == [f"{i:04d}" for i in range(1, 14)]
 
-    # Verify incremental migrations v2..v9 guard policies and indexes idempotently
+    # Verify incremental migrations guard policy creation idempotently.
     for entry in ordered[1:]:
         sql_lower = entry["sql"].lower()
         if "create policy " in sql_lower:
@@ -49,7 +50,7 @@ def test_paginated_selective_reads_for_jobs_resumes_and_conversations():
     client = TestClient(app)
 
     jobs_q = MagicMock()
-    for m in ("select", "eq", "order", "range", "gte"):
+    for m in ("select", "eq", "in_", "order", "range", "gte"):
         getattr(jobs_q, m).return_value = jobs_q
     jobs_q.execute.return_value.data = [{"id": "j1"}, {"id": "j2"}]
 
@@ -83,6 +84,19 @@ def test_paginated_selective_reads_for_jobs_resumes_and_conversations():
             res_jobs_jd = client.get("/api/jobs?include_jd=true")
             assert res_jobs_jd.status_code == 200
             assert "jd_markdown" in jobs_q.select.call_args.args[0]
+
+            job_id = "52f20f21-b422-4c1a-9e24-7a56378d3d55"
+            jobs_q.execute.side_effect = [
+                APIError({"code": "42703", "message": "column job_matches.discovery_source_url does not exist"}),
+                SimpleNamespace(data=[{"id": job_id, "company": "Acme"}]),
+            ]
+            run_jobs = client.get("/api/jobs", params={"job_ids": job_id, "include_jd": "true"})
+            assert run_jobs.status_code == 200
+            assert run_jobs.json()["jobs"] == [{"id": job_id, "company": "Acme"}]
+            jobs_q.eq.assert_called_with("user_id", "u-page")
+            jobs_q.in_.assert_called_with("id", [job_id])
+            assert "discovery_source_url" not in jobs_q.select.call_args.args[0]
+            assert client.get("/api/jobs?job_ids=invalid").status_code == 422
 
             res_resumes = client.get("/api/resumes?limit=10&offset=0")
             assert res_resumes.status_code == 200

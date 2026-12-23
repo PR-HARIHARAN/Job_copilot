@@ -14,13 +14,14 @@ from urllib.parse import urlencode, urlparse
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from postgrest.exceptions import APIError
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.db import get_current_user_id, get_supabase
-from app.graphs.github_kb_agent import list_github_repos
+from app.graphs.github_kb_agent import GitHubCredentialsError, list_github_repos
 from app.graphs.job_chat import stream_job_chat
-from app.graphs.copilot import stream_copilot
+from app.graphs.copilot import ensure_default_conversation, stream_copilot
 from app.graphs.resume_tailor import (
     generate_resume_suggestions,
     load_master_resume_record,
@@ -180,7 +181,17 @@ class KBItemUpdate(BaseModel):
 
 
 class JobUpdate(BaseModel):
-    status: Literal["new", "saved", "applied", "shortlisted", "interview", "rejected"] | None = None
+    status: Literal[
+        "new",
+        "saved",
+        "ready_to_apply",
+        "applied",
+        "shortlisted",
+        "interview",
+        "offer",
+        "closed",
+        "rejected",
+    ] | None = None
     notes: str | None = Field(default=None, max_length=10000)
 
 
@@ -881,33 +892,46 @@ def list_jobs(
     limit: int = 50,
     offset: int = 0,
     include_jd: bool = False,
+    job_ids: str | None = None,
     user_id: str = Depends(get_current_user_id),
 ):
     page_limit = max(1, min(limit, 100))
     page_offset = max(0, offset)
     cols = (
         "id, user_id, url, source_ats, company, title, compensation, match_score, "
-        "missing_keywords, summary, status, applied_at, notes, created_at"
+        "missing_keywords, summary, why_match, status, applied_at, notes, created_at"
     )
     if include_jd:
         cols = f"{cols}, jd_markdown, resume_suggestions"
 
     supabase = get_supabase()
-    query = (
-        supabase.table("job_matches")
-        .select(cols)
-        .eq("user_id", user_id)
-        .order("created_at", desc=True)
-        .range(page_offset, page_offset + page_limit - 1)
-    )
-    if status_filter:
-        query = query.eq("status", status_filter)
-    if source_ats:
-        query = query.eq("source_ats", source_ats)
-    if min_score is not None:
-        query = query.gte("match_score", min_score)
+    requested_ids = []
+    if job_ids is not None:
+        try:
+            requested_ids = [str(uuid.UUID(value)) for value in job_ids.split(",")]
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid job IDs") from exc
+        if len(requested_ids) > 100:
+            raise HTTPException(status_code=422, detail="Request up to 100 job IDs")
 
-    resp = query.execute()
+    def fetch(columns: str):
+        query = supabase.table("job_matches").select(columns).eq("user_id", user_id)
+        if requested_ids:
+            query = query.in_("id", requested_ids)
+        if status_filter:
+            query = query.eq("status", status_filter)
+        if source_ats:
+            query = query.eq("source_ats", source_ats)
+        if min_score is not None:
+            query = query.gte("match_score", min_score)
+        return query.order("created_at", desc=True).range(page_offset, page_offset + page_limit - 1).execute()
+
+    try:
+        resp = fetch(f"{cols}, discovery_source_url")
+    except APIError as exc:
+        if exc.code not in {"42703", "PGRST204"} or "discovery_source_url" not in str(exc):
+            raise
+        resp = fetch(cols)
     rows = resp.data or []
     return {
         "jobs": rows,
@@ -1574,6 +1598,8 @@ def connect_github_and_list_repos(
 
     try:
         resolved_username, repos = list_github_repos(username=username, token=token)
+    except GitHubCredentialsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1679,24 +1705,483 @@ def create_copilot_conversation(payload: CopilotConversationRequest, user_id: st
     return {"conversation": row}
 
 
+@app.delete("/api/copilot/conversations/{conversation_id}")
+def delete_copilot_conversation(conversation_id: uuid.UUID, user_id: str = Depends(get_current_user_id)):
+    # The conversation foreign keys cascade to its messages and proposals.
+    rows = (get_supabase().table("copilot_conversations").delete()
+            .eq("id", str(conversation_id)).eq("user_id", user_id).execute().data or [])
+    if not rows:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return {"deleted": True}
+
+
 @app.get("/api/copilot/conversations/{conversation_id}/messages")
-def list_conversation_messages(conversation_id: uuid.UUID, user_id: str = Depends(get_current_user_id)):
+def list_conversation_messages(
+    conversation_id: uuid.UUID, user_id: str = Depends(get_current_user_id),
+    limit: int = 100, offset: int = 0,
+):
     db = get_supabase()
-    own = (db.table("copilot_conversations").select("id").eq("user_id", user_id)
+    own = (db.table("copilot_conversations").select("id,title,job_match_id,updated_at").eq("user_id", user_id)
            .eq("id", str(conversation_id)).limit(1).execute().data or [])
     if not own:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    rows = (db.table("copilot_messages").select("role,content,proposal_id,activity,job_match_id")
+    return _conversation_history(db, user_id, own[0], limit, offset)
+
+
+@app.get("/api/copilot/default-conversation/messages")
+def list_default_conversation_messages(
+    user_id: str = Depends(get_current_user_id), limit: int = 100, offset: int = 0,
+):
+    conversation = ensure_default_conversation(user_id)
+    return _conversation_history(get_supabase(), user_id, conversation, limit, offset)
+
+
+def _conversation_history(db, user_id: str, conversation: dict, limit: int, offset: int):
+    conversation_id = conversation["id"]
+    page_size = max(1, min(limit, 100))
+    page_offset = max(0, offset)
+    newest = (db.table("copilot_messages").select("id,role,content,proposal_id,activity,job_match_id,artifact_refs")
             .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
-            .order("created_at", desc=False).limit(100).execute().data or [])
-    proposals = (db.table("copilot_proposals").select("id,job_match_id,action,payload,status,expires_at")
-                 .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
-                 .limit(100).execute().data or [])
+            .order("created_at", desc=True).order("sequence", desc=True).order("id", desc=True)
+            .range(page_offset, page_offset + page_size).execute().data or [])
+    rows = list(reversed(newest[:page_size]))
+    proposal_ids = sorted({row["proposal_id"] for row in rows if row.get("proposal_id")})
+    proposals = []
+    if proposal_ids:
+        proposals = (db.table("copilot_proposals").select("id,job_match_id,action,payload,status,expires_at")
+                     .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
+                     .in_("id", proposal_ids).execute().data or [])
     by_id = {row["id"]: row for row in proposals}
     for row in rows:
         if row.get("proposal_id") in by_id:
             row["proposal"] = by_id[row["proposal_id"]]
-    return {"messages": rows}
+    return {"conversation": conversation, "messages": rows,
+            "next_offset": page_offset + page_size if len(newest) > page_size else None}
+
+
+class ResumeReviewRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+
+
+class ApplicationPacketRequest(BaseModel):
+    resume_id: uuid.UUID | None = None
+    destination_url: str | None = Field(default=None, max_length=2048)
+
+
+class ApplicationOutcomeRequest(BaseModel):
+    outcome: Literal["submitted", "not_submitted", "needs_follow_up"]
+    receipt_url: str | None = Field(default=None, max_length=2048)
+    note: str = Field(default="", max_length=2000)
+
+
+class CopilotTurnRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=8000)
+    conversation_id: uuid.UUID | None = None
+    job_match_id: str | None = Field(default=None, max_length=100)
+
+
+@app.get("/api/copilot/workspace")
+def get_copilot_workspace(user_id: str = Depends(get_current_user_id)):
+    """Return default workspace conversation, conversations, top Picks, active runs, and pending reviews."""
+    db = get_supabase()
+    default_conv = ensure_default_conversation(user_id)
+    convs = (
+        db.table("copilot_conversations")
+        .select("id,title,job_match_id,created_at,updated_at")
+        .eq("user_id", user_id)
+        .order("updated_at", desc=True)
+        .limit(50)
+        .execute()
+        .data
+        or []
+    )
+    picks = (
+        db.table("job_matches")
+        .select("id,company,title,status,match_score,compensation,summary,missing_keywords,created_at")
+        .eq("user_id", user_id)
+        .in_("status", ["new", "saved", "ready_to_apply"])
+        .order("match_score", desc=True)
+        .order("created_at", desc=True)
+        .limit(6)
+        .execute()
+        .data
+        or []
+    )
+    active_runs = [
+        r
+        for r in list_user_runs(user_id, limit=15)
+        if r.get("status") in ("queued", "running")
+    ]
+    proposals = (
+        db.table("copilot_proposals")
+        .select("id,job_match_id,action,payload,created_at")
+        .eq("user_id", user_id)
+        .eq("status", "pending")
+        .gt("expires_at", datetime.now(timezone.utc).isoformat())
+        .order("created_at", desc=True)
+        .limit(20)
+        .execute()
+        .data
+        or []
+    )
+    return {
+        "default_conversation": default_conv,
+        "conversations": convs,
+        "recent_cards": picks,
+        "active_runs": active_runs,
+        "pending_proposals": proposals,
+    }
+
+
+@app.get("/api/copilot/turns")
+def list_copilot_turns(
+    conversation_id: uuid.UUID | None = None,
+    after: int = 0,
+    limit: int = 100,
+    user_id: str = Depends(get_current_user_id),
+):
+    db = get_supabase()
+    cid = str(conversation_id) if conversation_id else str(ensure_default_conversation(user_id)["id"])
+    own = (
+        db.table("copilot_conversations")
+        .select("id")
+        .eq("user_id", user_id)
+        .eq("id", cid)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    if not own:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    rows = (
+        db.table("copilot_messages")
+        .select("role,content,proposal_id,activity,job_match_id,created_at")
+        .eq("user_id", user_id)
+        .eq("conversation_id", cid)
+        .order("created_at", desc=False)
+        .range(max(0, after), max(0, after) + max(1, min(limit, 200)) - 1)
+        .execute()
+        .data
+        or []
+    )
+    return {"conversation_id": cid, "turns": rows}
+
+
+@app.post("/api/copilot/turns/stream")
+async def stream_copilot_turn(
+    payload: CopilotTurnRequest,
+    request: Request,
+    user_id: str = Depends(get_current_user_id),
+):
+    enforce_user_rate_limit(request, user_id, "copilot_chat", 30, window_seconds=60)
+    cid = str(payload.conversation_id) if payload.conversation_id else str(ensure_default_conversation(user_id)["id"])
+
+    async def events():
+        try:
+            async for event in stream_copilot(user_id, payload.message, payload.job_match_id, cid):
+                yield f"data: {json.dumps(event)}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'conversation_id': cid})}\n\n"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Workspace copilot turn failed: %s", exc)
+            yield f"data: {json.dumps({'type': 'error', 'error': _safe_stream_error(exc)})}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers=_SSE_HEADERS)
+
+
+@app.get("/api/resumes/{resume_id}/changes")
+def get_resume_changes(resume_id: str, user_id: str = Depends(get_current_user_id)):
+    """Return original/tailored resume comparison and change-set metadata."""
+    db = get_supabase()
+    rows = (
+        db.table("resumes")
+        .select("id,user_id,job_match_id,name,extracted_text,pdf_storage_path,latex_content,created_at")
+        .eq("id", resume_id)
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="Resume version not found.")
+    tailored = rows[0]
+    try:
+        meta = (
+            db.table("resumes")
+            .select("source_resume_id,review_status,change_set,approved_at")
+            .eq("id", resume_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if meta:
+            tailored.update(meta[0])
+    except Exception:
+        pass
+
+    original = None
+    src_id = tailored.get("source_resume_id")
+    if src_id:
+        src_rows = (
+            db.table("resumes")
+            .select("id,name,extracted_text,pdf_storage_path,created_at")
+            .eq("id", src_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        original = src_rows[0] if src_rows else None
+    if original and original.get("pdf_storage_path"):
+        original["pdf_url"] = create_resume_signed_url(user_id, original["pdf_storage_path"], 3600)
+    if tailored.get("pdf_storage_path"):
+        tailored["pdf_url"] = create_resume_signed_url(user_id, tailored["pdf_storage_path"], 3600)
+
+    return {
+        "resume": tailored,
+        "original": original,
+        "change_set": tailored.get("change_set") or [],
+        "review_status": tailored.get("review_status") or "approved",
+    }
+
+
+@app.post("/api/resumes/{resume_id}/review")
+def review_tailored_resume(
+    resume_id: str,
+    payload: ResumeReviewRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Explicitly approve or reject a tailored resume version."""
+    db = get_supabase()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    new_status = "approved" if payload.decision == "approve" else "rejected"
+    upd = {
+        "review_status": new_status,
+        "approved_at": now_iso if payload.decision == "approve" else None,
+        "updated_at": now_iso,
+    }
+    res = (
+        db.table("resumes")
+        .update(upd)
+        .eq("id", resume_id)
+        .eq("user_id", user_id)
+        .execute()
+    )
+    if not (res.data or []):
+        raise HTTPException(status_code=404, detail="Resume version not found.")
+    return {"resume": res.data[0]}
+
+
+@app.post("/api/jobs/{job_id}/application-packet")
+def create_or_refresh_application_packet(
+    job_id: str,
+    payload: ApplicationPacketRequest | None = None,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Create or refresh a hash-locked reviewable application packet for a job."""
+    db = get_supabase()
+    job_rows = (
+        db.table("job_matches")
+        .select("id,url,company,title,status")
+        .eq("id", job_id)
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    if not job_rows:
+        raise HTTPException(status_code=404, detail="Job match not found.")
+    job = job_rows[0]
+
+    resume_id = str(payload.resume_id) if (payload and payload.resume_id) else None
+    if not resume_id:
+        mapped = (
+            db.table("resumes")
+            .select("id")
+            .eq("user_id", user_id)
+            .eq("job_match_id", job_id)
+            .order("created_at", desc=True)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if mapped:
+            resume_id = mapped[0]["id"]
+        else:
+            active_res = (
+                db.table("resumes")
+                .select("id")
+                .eq("user_id", user_id)
+                .eq("is_active", True)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            resume_id = active_res[0]["id"] if active_res else None
+    else:
+        own_res = (
+            db.table("resumes")
+            .select("id")
+            .eq("id", resume_id)
+            .eq("user_id", user_id)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if not own_res:
+            raise HTTPException(status_code=404, detail="Selected resume not found.")
+
+    answers = (
+        db.table("application_answers")
+        .select("id,question,final_answer,draft_answer")
+        .eq("user_id", user_id)
+        .eq("job_match_id", job_id)
+        .order("id", desc=False)
+        .execute()
+        .data
+        or []
+    )
+    snapshot = [
+        {"id": a["id"], "question": a["question"], "answer": a.get("final_answer") or a.get("draft_answer") or ""}
+        for a in answers
+    ]
+    dest_url = ((payload.destination_url if payload else None) or job.get("url") or "").strip()
+    if dest_url:
+        try:
+            dest_url = validate_public_web_url(dest_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    hash_input = json.dumps(
+        {"resume_id": resume_id or "", "answers": snapshot, "destination_url": dest_url},
+        sort_keys=True,
+    )
+    packet_hash = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    row = {
+        "user_id": user_id,
+        "job_match_id": job_id,
+        "resume_id": resume_id,
+        "answers_snapshot": snapshot,
+        "destination_url": dest_url,
+        "packet_hash": packet_hash,
+        "status": "draft",
+        "approved_at": None,
+        "updated_at": now_iso,
+    }
+    inserted = db.table("application_packets").insert(row).execute()
+    return {"packet": inserted.data[0]}
+
+
+@app.post("/api/application-packets/{packet_id}/approve")
+def approve_application_packet(
+    packet_id: uuid.UUID,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Lock reviewed packet as ready for external ATS submission."""
+    db = get_supabase()
+    rows = (
+        db.table("application_packets")
+        .select("*")
+        .eq("id", str(packet_id))
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="Application packet not found.")
+    packet = rows[0]
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updated = (
+        db.table("application_packets")
+        .update({"status": "ready", "approved_at": now_iso, "updated_at": now_iso})
+        .eq("id", str(packet_id))
+        .eq("user_id", user_id)
+        .execute()
+    )
+    db.table("job_matches").update({"status": "ready_to_apply"}).eq("id", packet["job_match_id"]).eq("user_id", user_id).execute()
+    return {"packet": updated.data[0]}
+
+
+@app.post("/api/application-packets/{packet_id}/outcome")
+def record_application_packet_outcome(
+    packet_id: uuid.UUID,
+    payload: ApplicationOutcomeRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Record user-attested outcome after external ATS step; only sets 'applied' on 'submitted'."""
+    db = get_supabase()
+    rows = (
+        db.table("application_packets")
+        .select("*")
+        .eq("id", str(packet_id))
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    if not rows:
+        raise HTTPException(status_code=404, detail="Application packet not found.")
+    packet = rows[0]
+    job_id = packet["job_match_id"]
+    job_rows = (
+        db.table("job_matches")
+        .select("id,status,applied_at")
+        .eq("id", job_id)
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    job = job_rows[0] if job_rows else {}
+    if payload.outcome == "submitted" and job.get("status") == "applied":
+        raise HTTPException(status_code=409, detail="This application was already marked as submitted.")
+
+    receipt_url = (payload.receipt_url or "").strip()
+    if receipt_url:
+        try:
+            receipt_url = validate_public_web_url(receipt_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    db.table("application_packets").update({"status": payload.outcome, "updated_at": now_iso}).eq("id", str(packet_id)).eq("user_id", user_id).execute()
+
+    new_job_status = (
+        "applied"
+        if payload.outcome == "submitted"
+        else ("ready_to_apply" if payload.outcome == "not_submitted" else job.get("status") or "applied")
+    )
+    job_upd: dict = {"status": new_job_status}
+    if payload.outcome == "submitted":
+        job_upd["applied_at"] = job.get("applied_at") or now_iso
+    db.table("job_matches").update(job_upd).eq("id", job_id).eq("user_id", user_id).execute()
+
+    ev = db.table("application_events").insert({
+        "user_id": user_id,
+        "job_match_id": job_id,
+        "packet_id": str(packet_id),
+        "status": payload.outcome,
+        "actor": "user",
+        "source": "manual_attestation",
+        "receipt_url": receipt_url,
+        "note": payload.note.strip(),
+    }).execute()
+    return {"outcome": payload.outcome, "job_status": new_job_status, "event": ev.data[0]}
 
 
 @app.post("/api/copilot/stream")
@@ -1725,8 +2210,24 @@ async def stream_workspace_copilot(
 def resolve_copilot_proposal(
     proposal_id: uuid.UUID, payload: ProposalDecision, user_id: str = Depends(get_current_user_id),
 ):
+    db = get_supabase()
+    rows = (db.table("copilot_proposals").select("id,action,payload,status,expires_at")
+            .eq("id", str(proposal_id)).eq("user_id", user_id).limit(1).execute().data or [])
+    if not rows:
+        raise HTTPException(status_code=404, detail="Proposal not found.")
+    proposal = rows[0]
+    if proposal["action"] == "find_jobs":
+        try:
+            result = db.rpc("resolve_search_proposal", {
+                "p_proposal_id": str(proposal_id), "p_user_id": user_id, "p_approve": payload.approve,
+            }).execute()
+        except APIError as exc:
+            if exc.code == "P0001":
+                raise HTTPException(status_code=409, detail="Search plan expired or already resolved.") from exc
+            raise
+        return {"result": result.data}
     try:
-        result = get_supabase().rpc("resolve_copilot_proposal", {
+        result = db.rpc("resolve_copilot_proposal", {
             "proposal_id": str(proposal_id), "owner_id": user_id, "approve": payload.approve,
         }).execute()
     except Exception as exc:

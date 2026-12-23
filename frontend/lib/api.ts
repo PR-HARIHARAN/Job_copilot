@@ -1,4 +1,5 @@
 import { supabase, type ResumeVersion } from "./supabase";
+import { reportClientError } from "./telemetry";
 
 const BACKEND_URL = (
   process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000"
@@ -31,7 +32,8 @@ export async function apiFetch<T = unknown>(
 ): Promise<T> {
   const method = (options.method || "GET").toUpperCase();
   const maxAttempts = method === "GET" ? 2 : 1;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  let refreshedOnce = false;
+  for (let attempt = 0; attempt < maxAttempts + 1; attempt++) {
     const headers = await getAuthHeaders();
     const res = await fetch(`${BACKEND_URL}${path}`, {
       ...options,
@@ -52,6 +54,17 @@ export async function apiFetch<T = unknown>(
       await new Promise((r) => setTimeout(r, 350));
       continue;
     }
+    if (res.status === 401 && !refreshedOnce) {
+      refreshedOnce = true;
+      const { data, error } = await supabase.auth.refreshSession();
+      if (!error && data.session?.access_token) {
+        continue;
+      }
+      throw new Error("Session expired — please sign in again.");
+    }
+    if (res.status >= 500) {
+      reportClientError("api_fetch", message, res.status);
+    }
     throw new Error(message);
   }
   throw new Error("Request failed");
@@ -66,14 +79,25 @@ export interface ChatToolEvent {
 
 export interface CopilotProposal {
   id: string;
-  job_match_id: string;
-  action: "set_status" | "save_answer";
+    job_match_id: string | null;
+    action: "set_status" | "save_answer" | "find_jobs";
   detail: string;
-  payload: { status?: string; question?: string; answer?: string };
+    status?: "pending" | "applied" | "rejected";
+    payload: { status?: string; question?: string; answer?: string; target_roles?: string[]; preferred_locations?: string[]; years_experience?: number; min_compensation?: string; search_preferences?: Record<string, unknown>; run_id?: string };
 }
 
+export type CopilotClarification = {
+  field: "target_roles" | "resume" | "job" | "job_url" | "stage" | "answer";
+  prompt: string;
+};
+
 export interface CopilotEvent {
-  type: "node" | "tool" | "focus" | "token" | "proposal" | "done" | "error";
+  type: "node" | "tool" | "focus" | "token" | "proposal" | "run.linked" | "job.card" | "suggestions" | "clarification" | "done" | "error";
+  conversation_id?: string;
+  turn_id?: string;
+  sequence?: number;
+  run_id?: string;
+  workflow_type?: string;
   job_match_id?: string;
   company?: string;
   title?: string;
@@ -84,16 +108,88 @@ export interface CopilotEvent {
   token?: string;
   sources?: { id: string; title: string }[];
   proposal?: CopilotProposal;
+  request?: CopilotClarification;
+  job?: import("./supabase").JobMatch;
   error?: string;
+}
+
+export interface ApplicationPacket {
+  id: string;
+  user_id: string;
+  job_match_id: string;
+  resume_id: string | null;
+  answers_snapshot: Array<{ id: string; question: string; answer: string }>;
+  destination_url: string;
+  packet_hash: string;
+  status: "draft" | "ready" | "submitted" | "needs_follow_up" | "not_submitted";
+  approved_at?: string | null;
+  created_at: string;
+}
+
+export async function getCopilotWorkspace(): Promise<{
+  default_conversation: { id: string; title: string; job_match_id: string | null; updated_at: string };
+  conversations: Array<{ id: string; title: string; job_match_id: string | null; created_at?: string; updated_at: string }>;
+  recent_cards: import("./supabase").JobMatch[];
+  active_runs: WorkflowRun[];
+  pending_proposals: CopilotProposal[];
+}> {
+  return apiFetch("/api/copilot/workspace");
+}
+
+export async function getResumeChanges(resumeId: string): Promise<{
+  resume: import("./supabase").ResumeVersion;
+  original: import("./supabase").ResumeVersion | null;
+  change_set: Array<{ section: string; before: string; after: string; evidence: string; confidence: string }>;
+  review_status: string;
+}> {
+  return apiFetch(`/api/resumes/${encodeURIComponent(resumeId)}/changes`);
+}
+
+export async function reviewTailoredResume(
+  resumeId: string,
+  decision: "approve" | "reject"
+): Promise<{ resume: import("./supabase").ResumeVersion }> {
+  return apiFetch(`/api/resumes/${encodeURIComponent(resumeId)}/review`, {
+    method: "POST",
+    body: JSON.stringify({ decision }),
+  });
+}
+
+export async function createApplicationPacket(
+  jobId: string,
+  payload?: { resume_id?: string; destination_url?: string }
+): Promise<{ packet: ApplicationPacket }> {
+  return apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/application-packet`, {
+    method: "POST",
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+export async function approveApplicationPacket(
+  packetId: string
+): Promise<{ packet: ApplicationPacket }> {
+  return apiFetch(`/api/application-packets/${encodeURIComponent(packetId)}/approve`, {
+    method: "POST",
+  });
+}
+
+export async function recordApplicationOutcome(
+  packetId: string,
+  payload: { outcome: "submitted" | "not_submitted" | "needs_follow_up"; receipt_url?: string; note?: string }
+): Promise<{ outcome: string; job_status: string }> {
+  return apiFetch(`/api/application-packets/${encodeURIComponent(packetId)}/outcome`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function streamWorkspaceCopilot(
   message: string, jobId: string | null, conversationId: string,
-  onEvent: (event: CopilotEvent) => void
+  onEvent: (event: CopilotEvent) => void, signal?: AbortSignal,
 ): Promise<void> {
   const headers = await getAuthHeaders();
   const response = await fetch(`${BACKEND_URL}/api/copilot/stream`, {
-    method: "POST", headers, body: JSON.stringify({message, job_match_id: jobId, conversation_id: conversationId}),
+    method: "POST", headers, signal, body: JSON.stringify({message, job_match_id: jobId, conversation_id: conversationId}),
   });
   if (!response.ok) throw new Error(_extractErrorMessage(await response.text(), response.status));
   let completed = false;
@@ -105,8 +201,8 @@ export async function streamWorkspaceCopilot(
   if (!completed) throw new Error("The connection ended before the copilot finished.");
 }
 
-export async function resolveCopilotProposal(id: string, approve: boolean): Promise<void> {
-  await apiFetch(`/api/copilot/proposals/${encodeURIComponent(id)}/resolve`, {
+export async function resolveCopilotProposal(id: string, approve: boolean): Promise<{result:{status:string;run_id?:string}}> {
+    return apiFetch(`/api/copilot/proposals/${encodeURIComponent(id)}/resolve`, {
     method: "POST", body: JSON.stringify({approve}),
   });
 }
@@ -652,6 +748,7 @@ export interface GitHubRepo {
   language: string;
   topics: string[];
   stargazers_count: number;
+  forks_count?: number;
   private: boolean;
   updated_at: string;
 }

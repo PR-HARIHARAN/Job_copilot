@@ -1,7 +1,101 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
-from app.graphs.copilot import Decision, next_step, propose, resolve_target
+import pytest
+from fastapi import HTTPException
+
+from app.graphs.copilot import CopilotState, Decision, next_step, propose, resolve_target
+from app.graphs.daily_pipeline import discover_jobs
+
+
+@pytest.mark.parametrize("key", ["", "tvly-test"])
+def test_discovery_reports_whether_tavily_was_used(key):
+    with (
+        patch("app.graphs.daily_pipeline.get_effective_keys",
+              return_value=SimpleNamespace(tavily_api_key=key, apify_api_token="")),
+        patch("app.graphs.daily_pipeline.get_supabase") as db,
+        patch("app.graphs.daily_pipeline.TavilyClient") as tavily,
+    ):
+        db.return_value.table.return_value.select.return_value.eq.return_value.execute.return_value.data = []
+        tavily.return_value.search.return_value = {"results": []}
+        events = []
+        discover_jobs(
+            {"user_profile": {"user_id": "owner"}, "channels": ["tavily"], "search_queries": ["software jobs"]},
+            {"configurable": {"emit": events.append}},
+        )
+    provider_events = [event for event in events if event.get("provider") == "tavily"]
+    if key:
+        tavily.assert_called_once_with(api_key=key)
+        tavily.return_value.search.assert_called_once()
+        assert provider_events[-1]["message"] == "Tavily returned 0 potential postings."
+    else:
+        tavily.assert_not_called()
+        assert provider_events[-1]["message"] == "Tavily skipped: no saved key."
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_delete_chat_filters_by_conversation_and_owner(owned):
+    from app.main import delete_copilot_conversation
+
+    conversation_id = uuid4()
+    user_id = str(uuid4())
+    db = MagicMock()
+    query = db.table.return_value.delete.return_value
+    query.eq.return_value = query
+    query.execute.return_value.data = [{"id": str(conversation_id)}] if owned else []
+    with patch("app.main.get_supabase", return_value=db):
+        if owned:
+            assert delete_copilot_conversation(conversation_id, user_id) == {"deleted": True}
+        else:
+            with pytest.raises(HTTPException) as error:
+                delete_copilot_conversation(conversation_id, user_id)
+            assert error.value.status_code == 404
+    assert query.eq.call_args_list == [
+        (("id", str(conversation_id)), {}),
+        (("user_id", user_id), {}),
+    ]
+
+
+def test_conversation_history_returns_recent_messages_in_turn_order():
+    from app.main import list_conversation_messages
+
+    conversation_id = uuid4()
+    db = MagicMock()
+    owner_query, history_query, proposal_query = MagicMock(), MagicMock(), MagicMock()
+    db.table.side_effect = {
+        "copilot_conversations": owner_query,
+        "copilot_messages": history_query,
+        "copilot_proposals": proposal_query,
+    }.__getitem__
+    for query in (owner_query, history_query, proposal_query):
+        for method in ("select", "eq", "order", "limit", "in_", "range"):
+            getattr(query, method).return_value = query
+    owner_query.execute.return_value.data = [{"id": str(conversation_id)}]
+    history_query.execute.return_value.data = [
+        {"role": "assistant", "proposal_id": "latest"},
+        {"role": "user", "proposal_id": None},
+    ]
+    proposal_query.execute.return_value.data = [{"id": "latest", "status": "applied"}]
+    with patch("app.main.get_supabase", return_value=db):
+        result = list_conversation_messages(conversation_id, "owner")
+    assert result["conversation"]["id"] == str(conversation_id)
+    messages = result["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    assert messages[-1]["proposal"]["status"] == "applied"
+    assert history_query.order.call_args_list == [
+        (("created_at",), {"desc": True}),
+        (("sequence",), {"desc": True}),
+        (("id",), {"desc": True}),
+    ]
+    proposal_query.in_.assert_called_once_with("id", ["latest"])
+    history_query.range.assert_called_once_with(0, 100)
+
+    with patch("app.main.get_supabase", return_value=db):
+        first_page = list_conversation_messages(conversation_id, "owner", limit=1)
+    assert first_page["next_offset"] == 1
+    assert [message["role"] for message in first_page["messages"]] == ["assistant"]
+    history_query.range.assert_called_with(0, 1)
 
 
 def test_target_resolution_requires_confident_owned_match():
@@ -14,8 +108,10 @@ def test_target_resolution_requires_confident_owned_match():
 
 def test_proposal_requires_selected_owned_job_and_never_applies_it():
     events = []
-    state = {"user_id": "person", "conversation_id": "chat", "message": "mark applied", "job_match_id": "selected",
-             "decision": {"intent": "set_status", "job_match_id": "other", "status": "applied"}}
+    state = CopilotState(
+        user_id="person", conversation_id="chat", message="mark applied", job_match_id="selected",
+        decision=Decision(intent="set_status", job_match_id="other", status="applied"),
+    )
     db = MagicMock()
     db.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
         {"id": "selected", "company": "Acme", "title": "Engineer", "status": "saved"}
@@ -33,7 +129,11 @@ def test_proposal_requires_selected_owned_job_and_never_applies_it():
     db.table.return_value.update.assert_not_called()
 
 
-def test_stream_copilot_persists_non_null_activity_for_both_turns():
+@pytest.mark.parametrize(("message", "intent"), [
+    ("Summarize my top matches", "answer"),
+    ("What is an informational interview?", "general_question"),
+])
+def test_stream_copilot_persists_non_null_activity_for_both_turns(message, intent):
     import asyncio
     from app.graphs import copilot
 
@@ -60,20 +160,26 @@ def test_stream_copilot_persists_non_null_activity_for_both_turns():
         def __init__(self, **kw):
             pass
 
-        def with_structured_output(self, _cls):
+        def bind_tools(self, tools, *, tool_choice):
+            assert tools == [copilot.RouteRequest]
+            assert tool_choice == "RouteRequest"
             runner = MagicMock()
-            runner.invoke.return_value = Decision(intent="answer", job_match_id="", target_confident=False)
+            runner.invoke.return_value = SimpleNamespace(tool_calls=[
+                {"name": "RouteRequest", "args": {"intent": intent}},
+            ])
             return runner
 
         async def astream(self, _prompt):
             yield SimpleNamespace(content="Here is your match summary.")
 
     async def collect():
-        return [e async for e in copilot.stream_copilot("user-1", "Summarize my top matches", None, "chat-1")]
+        return [e async for e in copilot.stream_copilot("user-1", message, None, "chat-1")]
 
     with patch.object(copilot, "get_supabase", return_value=db), patch.object(
         copilot, "get_effective_keys", return_value=keys
-    ), patch.object(copilot, "ChatGroq", FakeModel):
+    ), patch.object(copilot, "ChatGroq", FakeModel), patch.object(
+        copilot, "fetch_available_groq_models", return_value={"models": [{"id": "llama-3.1-8b-instant"}]},
+    ):
         asyncio.run(collect())
 
     inserted_rows = tables["copilot_messages"].insert.call_args.args[0]
@@ -83,4 +189,96 @@ def test_stream_copilot_persists_non_null_activity_for_both_turns():
     assert inserted_rows[0]["proposal_id"] is None
     assert isinstance(inserted_rows[1]["activity"], list) and len(inserted_rows[1]["activity"]) > 0
     update_payload = tables["copilot_conversations"].update.call_args.args[0]
-    assert update_payload["title"] == "Summarize my top matches"
+    assert update_payload["title"] == message
+    if intent == "general_question":
+        tables["user_profiles"].select.assert_not_called()
+        tables["resumes"].select.assert_not_called()
+
+
+@pytest.mark.parametrize(("message", "intent"), [("Hi!", "greeting"), ("I could use some help", "help")])
+def test_model_tool_routes_openers_to_text_only(message, intent):
+    from app.graphs import copilot
+
+    db = MagicMock()
+    db.table.return_value.select.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+    history_query = db.table.return_value.select.return_value.eq.return_value.eq.return_value
+    history_query.order.return_value = history_query
+    history_query.limit.return_value.execute.return_value.data = []
+    with (
+        patch.object(copilot, "get_supabase", return_value=db),
+        patch.object(copilot, "get_effective_keys", return_value=SimpleNamespace(groq_api_key="gsk_fixture")),
+        patch.object(copilot, "fetch_available_groq_models", return_value={
+            "models": [{"id": "openai/gpt-oss-20b"}, {"id": "llama-3.1-8b-instant"}],
+        }) as catalog,
+        patch.object(copilot, "ChatGroq") as model,
+    ):
+        tool = model.return_value.bind_tools.return_value
+        tool.invoke.return_value = SimpleNamespace(tool_calls=[{"name": "RouteRequest", "args": {"intent": intent}}])
+        events = list(copilot.copilot_graph.stream({"user_id": "u", "conversation_id": "chat", "message": message},
+                                                  stream_mode="custom"))
+    catalog.assert_called_once_with("gsk_fixture")
+    assert model.call_args.kwargs["model"] == "llama-3.1-8b-instant"
+    assert message in tool.invoke.call_args.args[0][-1].content
+    assert not any(event["type"] == "suggestions" for event in events)
+    reply = "".join(event.get("token", "") for event in events)
+    if intent == "greeting":
+        assert reply == "Hi! How can I help?"
+    else:
+        assert "recent tasks" in reply
+
+
+def test_review_tasks_reads_owned_runs_after_tool_routes_it():
+    from app.graphs import copilot
+
+    with (
+        patch.object(copilot, "get_supabase"),
+        patch.object(copilot, "get_effective_keys", return_value=SimpleNamespace(groq_api_key="gsk_fixture")),
+        patch.object(copilot, "classify_request", return_value=(
+            copilot.RouteRequest(intent="review_tasks"), "llama-3.1-8b-instant",
+        )) as router,
+        patch.object(copilot, "list_user_runs", return_value=[
+            {"workflow_type": "tailor_resume", "status": "queued"},
+        ]) as runs,
+    ):
+        result = copilot.copilot_graph.invoke(
+            {"user_id": "u", "conversation_id": "chat", "message": "Review tasks"},
+        )
+    runs.assert_called_once_with("u", limit=5)
+    router.assert_called_once()
+    assert "Resume tailoring · queued" in result["result"]
+
+
+def test_router_skips_unlisted_models_and_falls_back_after_invalid_tool_args():
+    from app.graphs import copilot
+
+    with (
+        patch.object(copilot, "fetch_available_groq_models", return_value={
+            "models": [{"id": "openai/gpt-oss-120b"}, {"id": "openai/gpt-oss-20b"}],
+        }),
+        patch.object(copilot, "ChatGroq") as model,
+    ):
+        model.return_value.bind_tools.return_value.invoke.side_effect = [
+            SimpleNamespace(tool_calls=[{"name": "RouteRequest", "args": {}}]),
+            SimpleNamespace(tool_calls=[{"name": "RouteRequest", "args": {"intent": "general_question"}}]),
+        ]
+        decision, used_model = copilot.classify_request("gsk_fixture", [])
+    assert [call.kwargs["model"] for call in model.call_args_list] == ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    assert used_model == "openai/gpt-oss-120b"
+    assert decision.intent == "general_question"
+
+
+def test_search_with_missing_role_asks_before_creating_a_proposal():
+    from app.graphs import copilot
+
+    db = MagicMock()
+    db.table.return_value.select.return_value.eq.return_value.maybe_single.return_value.execute.return_value.data = {}
+    with patch.object(copilot, "get_supabase", return_value=db), patch.object(copilot, "enqueue_or_get_run") as enqueue:
+        events = []
+        result = copilot.propose(CopilotState(
+            user_id="user", conversation_id="chat", message="Find jobs",
+            decision=Decision(intent="find_jobs"),
+        ), events.append)
+    enqueue.assert_not_called()
+    db.table.return_value.insert.assert_not_called()
+    assert result["clarification"].field == "target_roles"
+    assert next(event for event in events if event["type"] == "clarification")["request"]["field"] == "target_roles"

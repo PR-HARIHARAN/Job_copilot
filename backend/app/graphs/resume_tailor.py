@@ -871,6 +871,47 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
         extracted_text = structured_cv_to_text(parsed)
         version_name = f"{job.get('company', 'Job')} — {job.get('title', 'Tailored')}"
 
+        source_resume_id = None
+        change_set: list[dict] = []
+        try:
+            master_rows = (
+                supabase.table("resumes")
+                .select("id, latex_content")
+                .eq("user_id", user_id)
+                .is_("job_match_id", "null")
+                .order("is_active", desc=True)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            if master_rows:
+                source_resume_id = master_rows[0].get("id")
+                master_cv, _t = parse_master_cv(master_rows[0].get("latex_content") or "")
+                if master_cv:
+                    before_skills = "; ".join(f"{s.label}: {s.details}" for s in master_cv.skills)
+                    after_skills = "; ".join(f"{s.label}: {s.details}" for s in parsed.skills)
+                    if before_skills != after_skills:
+                        change_set.append({
+                            "section": "Skills",
+                            "before": before_skills[:600],
+                            "after": after_skills[:600],
+                            "evidence": f"Tailored for {job.get('title', 'target role')} (+{len(state.get('skills_to_add') or [])}/-{len(state.get('skills_to_remove') or [])})",
+                            "confidence": "high",
+                        })
+                    before_projs = ", ".join(p.name for p in master_cv.projects)
+                    after_projs = ", ".join(p.name for p in parsed.projects)
+                    if before_projs != after_projs:
+                        change_set.append({
+                            "section": "Projects",
+                            "before": before_projs[:400],
+                            "after": after_projs[:400],
+                            "evidence": "Selected from Knowledge Base project entries",
+                            "confidence": "high",
+                        })
+        except Exception:
+            pass
+
         insert_data = {
             "id": resume_id,
             "user_id": user_id,
@@ -881,11 +922,20 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
             "latex_content": serialize_master_cv(parsed, theme=theme),
             "extracted_text": extracted_text,
             "is_active": False,
+            "review_status": "needs_review",
+            "change_set": change_set,
         }
+        if source_resume_id:
+            insert_data["source_resume_id"] = source_resume_id
         if run_id:
             insert_data["run_id"] = run_id
 
-        saved_res = supabase.table("resumes").insert(insert_data).execute()
+        try:
+            saved_res = supabase.table("resumes").insert(insert_data).execute()
+        except Exception:
+            for k in ("review_status", "change_set", "source_resume_id"):
+                insert_data.pop(k, None)
+            saved_res = supabase.table("resumes").insert(insert_data).execute()
         row = saved_res.data[0]
         row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
     except Exception:

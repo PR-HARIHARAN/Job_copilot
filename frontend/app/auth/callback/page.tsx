@@ -56,10 +56,10 @@ export default function AuthCallbackPage() {
         return;
       }
 
-      // If signed in via GitHub OAuth, sync GitHub token in background for Knowledge Base
+      // Save the refreshed token before Knowledge loads its repository list.
       if (session.provider_token) {
         setStatusText("Syncing GitHub connection...");
-        connectGitHubAndListRepos({
+        await connectGitHubAndListRepos({
           github_token: session.provider_token,
         }).catch(() => {});
       }
@@ -79,7 +79,7 @@ export default function AuthCallbackPage() {
         .maybeSingle();
 
       if (!active) return;
-      router.replace(profile?.onboarding_completed ? "/" : "/onboarding");
+      router.replace(profile?.onboarding_completed ? "/copilot" : "/onboarding");
     }
 
     completeAuth();
@@ -88,20 +88,9 @@ export default function AuthCallbackPage() {
     };
   }, [router]);
 
-  return (
-    <div
-      className="flex min-h-dvh items-center justify-center p-4"
-      style={{
-        background:
-          "linear-gradient(180deg, #045991 0%, #0c649c 48%, #84b4cc 100%)",
-      }}
-    >
-      <div className="origin-card flex flex-col items-center gap-3 p-8 text-center shadow-2xl">
-        <Loader2 className="h-7 w-7 animate-spin text-originDeep" />
-        <p className="font-serif text-xl font-normal text-originInk">
-          {statusText}
-        </p>
-      </div>
-    </div>
-  );
+  return <div className="auth-callback-page" role="status" aria-live="polite">
+    <div className="auth-callback-mark"><Loader2 size={20} className="spin" /></div>
+    <span className="sidebar-wordmark">JobCopilot<span>.</span></span>
+    <p>{statusText}</p>
+  </div>;
 }

@@ -61,9 +61,19 @@ def test_build_digest_html():
     assert "Senior AI Engineer" in html
     assert "ACME AI" in html
     assert "88% MATCH" in html
-    assert "PROACTIVE DIGEST" in html
+    assert "1 High-Priority Role Found Today" in html
     assert "OPEN COPILOT &amp; TAILOR" in html
+    assert "background-color:#151519" in html
     assert "https://app.example.com/jobs/job-1" in html
+
+    preview = build_digest_html(
+        [{"id": "job-2", "company": "<Acme>", "url": "javascript:alert(1)"}],
+        "https://app.example.com",
+        preview=True,
+    )
+    assert "Digest preview" in preview
+    assert "&lt;ACME&gt;" in preview
+    assert "javascript:" not in preview
 
 
 def test_user_key_encryption_and_masking():
@@ -199,6 +209,20 @@ def test_upstash_project_only_filter():
     assert len(projects) == 1
     assert projects[0]["category"] == "project"
     assert projects[0]["title"] == "Agentic Travel"
+
+
+def test_github_rejected_token_has_reconnect_message():
+    import httpx
+    import pytest
+    from unittest.mock import patch
+    from app.graphs.github_kb_agent import GitHubCredentialsError, list_github_repos
+
+    with patch("app.graphs.github_kb_agent.httpx.Client") as client:
+        get = client.return_value.__enter__.return_value.get
+        get.return_value = httpx.Response(401, json={"message": "Bad credentials"})
+        with pytest.raises(GitHubCredentialsError, match="Reconnect GitHub"):
+            list_github_repos(token="expired-token")
+        get.assert_called_once()
 
 
 def test_rendercv_faang_pdf_build():

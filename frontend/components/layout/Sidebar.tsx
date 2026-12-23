@@ -1,138 +1,108 @@
 "use client";
 
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import {
-  LogOut,
-  Search,
-  LayoutDashboard,
-  Radar,
-  Kanban,
-  BookOpen,
-  FileText,
-  Sparkles,
-  Settings,
-} from "lucide-react";
-import { Glass, TabBar, Toolbar } from "glisse";
+import { MessageSquare, Inbox, ChartNoAxesColumnIncreasing, Files, SlidersHorizontal, PanelLeftClose, PanelLeftOpen, LogOut, BookOpen, Plus, Trash2 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { apiFetch } from "@/lib/api";
 
-const NAV_ITEMS = [
-  { href: "/", label: "Overview", mobileLabel: "Home", icon: <LayoutDashboard className="h-4 w-4" /> },
-  { href: "/copilot", label: "Copilot", mobileLabel: "Chat", icon: <Sparkles className="h-4 w-4" /> },
-  { href: "/scraped", label: "Discover", mobileLabel: "Discover", icon: <Radar className="h-4 w-4" /> },
-  { href: "/applications", label: "Tracker", mobileLabel: "Tracker", icon: <Kanban className="h-4 w-4" /> },
-  { href: "/knowledge", label: "Knowledge", mobileLabel: "KB", icon: <BookOpen className="h-4 w-4" /> },
-  { href: "/resume", label: "Resume", mobileLabel: "Resume", icon: <FileText className="h-4 w-4" /> },
-  { href: "/settings", label: "Settings", mobileLabel: "Settings", icon: <Settings className="h-4 w-4" /> },
+type Thread = { id: string; title: string; updated_at: string };
+const links = [
+  { href: "/copilot", label: "Chat", icon: MessageSquare },
+  { href: "/scraped", label: "Jobs", icon: Inbox },
+  { href: "/applications", label: "Tracker", icon: ChartNoAxesColumnIncreasing },
+  { href: "/resume", label: "Resumes", icon: Files },
+  { href: "/settings", label: "Your search", icon: SlidersHorizontal },
 ];
 
-export function Sidebar({ onOpenCommand }: { onOpenCommand?: () => void }) {
+export function Sidebar() {
   const pathname = usePathname();
   const router = useRouter();
+  const [closed, setClosed] = useState(false);
+  const [name, setName] = useState("Account");
+  const [threads, setThreads] = useState<Thread[]>([]);
+  const [selected, setSelected] = useState<Thread | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const dialog = useRef<HTMLDialogElement>(null);
+  const requestId = useRef(0);
 
-  async function handleSignOut() {
-    await supabase.auth.signOut();
-    router.push("/login");
+  const refreshThreads = useCallback(async () => {
+    const id = ++requestId.current;
+    try {
+      const data = await apiFetch<{ conversations: Thread[] }>("/api/copilot/conversations?limit=5");
+      if (id === requestId.current) setThreads(data.conversations || []);
+    } catch { /* Keep the last loaded list if refresh fails. */ }
+  }, []);
+
+  useEffect(() => {
+    supabase.auth.getUser().then(({ data }) => {
+      const user = data.user;
+      if (user) setName(user.user_metadata?.full_name || user.user_metadata?.name || user.email?.split("@")[0] || "Account");
+    });
+    void refreshThreads();
+    window.addEventListener("copilot:threads-changed", refreshThreads);
+    return () => {
+      requestId.current++;
+      window.removeEventListener("copilot:threads-changed", refreshThreads);
+    };
+  }, [pathname, refreshThreads]);
+
+  async function deleteThread() {
+    if (!selected || deleting) return;
+    setDeleting(true);
+    setDeleteError("");
+    try {
+      await apiFetch(`/api/copilot/conversations/${selected.id}`, { method: "DELETE" });
+      requestId.current++;
+      setThreads(items => items.filter(thread => thread.id !== selected.id));
+      window.dispatchEvent(new CustomEvent("copilot:thread-deleted", { detail: selected.id }));
+      dialog.current?.close();
+      void refreshThreads();
+    } catch (cause) {
+      setDeleteError(cause instanceof Error ? cause.message : "Could not delete this chat.");
+    } finally {
+      setDeleting(false);
+    }
   }
-
-  const activeHref =
-    NAV_ITEMS.find((item) =>
-      item.href === "/" ? pathname === "/" : pathname.startsWith(item.href)
-    )?.href || "/";
-
-  const toolbarActions = [
-    ...(onOpenCommand
-      ? [
-          {
-            label: "Search ⌘K",
-            icon: <Search />,
-            onSelect: onOpenCommand,
-          },
-        ]
-      : []),
-    {
-      label: "Sign Out",
-      icon: <LogOut />,
-      onSelect: handleSignOut,
-    },
-  ];
-
-  const compactMobileToolbarActions = [
-    ...(onOpenCommand
-      ? [
-          {
-            label: "⌘K",
-            icon: <Search />,
-            onSelect: onOpenCommand,
-          },
-        ]
-      : []),
-    {
-      label: "Exit",
-      icon: <LogOut />,
-      onSelect: handleSignOut,
-    },
-  ];
-
-  return (
-    <>
-      <header className="no-print sticky top-3 z-30 mx-auto mb-5 max-w-[1200px] px-3 sm:mb-6 sm:px-6">
-        <div className="flex items-center justify-between gap-2 sm:gap-3">
-          {/* Brand Pill (non-interactive Glass inside Link) */}
-          <Link href="/" className="shrink-0">
-            <Glass
-              style={{ borderRadius: 9999 }}
-              className="flex items-center gap-2 px-3 py-1.5 sm:gap-2.5 sm:px-4 sm:py-2"
-            >
-              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-originDeep font-serif text-xs font-medium text-white">
-                O
-              </span>
-              <span className="font-serif text-base font-normal tracking-tight text-originInk sm:text-lg">
-                Job Copilot
-              </span>
-            </Glass>
-          </Link>
-
-          {/* Desktop Liquid Glass TabBar (springing & hovering lens) */}
-          <div className="hidden lg:block">
-            <TabBar
-              link={Link}
-              value={activeHref}
-              onValueChange={(val) => router.push(val)}
-              items={NAV_ITEMS.map((item) => ({
-                value: item.href,
-                label: item.label,
-                href: item.href,
-              }))}
-            />
-          </div>
-
-          {/* Right Liquid Glass Toolbar */}
-          <div className="shrink-0">
-            <div className="hidden sm:block">
-              <Toolbar aria-label="Workspace actions" items={[toolbarActions]} />
-            </div>
-            <div className="sm:hidden">
-              <Toolbar aria-label="Workspace actions" items={[compactMobileToolbarActions]} />
-            </div>
-          </div>
-        </div>
-      </header>
-
-      {/* Mobile Liquid Glass Spring TabBar */}
-      <div className="mobile-glisse-tabbar no-print fixed inset-x-2 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-40 flex justify-center lg:hidden">
-        <TabBar
-          link={Link}
-          value={activeHref}
-          onValueChange={(val) => router.push(val)}
-          items={NAV_ITEMS.map((item) => ({
-            value: item.href,
-            label: item.mobileLabel,
-            icon: item.icon,
-            href: item.href,
-          }))}
-        />
+  const active = pathname.startsWith("/jobs/") ? "/copilot" : pathname;
+  return <>
+    <aside className={`workspace-sidebar ${closed ? "is-closed" : ""}`}>
+      <div className="sidebar-brand-row">
+        <Link href="/copilot" className="sidebar-wordmark" aria-label="JobCopilot home">JobCopilot<span>.</span></Link>
+        <button className="icon-button collapse-control" type="button" aria-label={closed ? "Expand sidebar" : "Collapse sidebar"} onClick={() => setClosed(!closed)}>{closed ? <PanelLeftOpen size={16}/> : <PanelLeftClose size={16}/>}</button>
       </div>
-    </>
-  );
+      <nav className="sidebar-navigation" aria-label="Workspace">
+        {links.map(({href,label,icon:Icon}) => <Link href={href} key={href} className={`sidebar-link ${active===href ? "is-active" : ""}`} title={label} aria-current={active===href ? "page" : undefined}><Icon size={16}/><span>{label}</span></Link>)}
+      </nav>
+      <div className="sidebar-threads">
+        <div className="sidebar-section-title"><span>Recent</span><Link href="/copilot?new=1" title="New chat" aria-label="New chat"><Plus size={14}/></Link></div>
+        {threads.map(thread => <div className="sidebar-thread-row" key={thread.id}>
+          <Link className="sidebar-thread" href={`/copilot?conversation=${thread.id}`} title={thread.title}>{thread.title || "New conversation"}</Link>
+          <button type="button" className="icon-button sidebar-thread-delete" aria-label={`Delete chat: ${thread.title || "New conversation"}`} title="Delete chat"
+            onClick={() => { setSelected(thread); setDeleteError(""); dialog.current?.showModal(); }}>
+            <Trash2 size={13} />
+          </button>
+        </div>)}
+      </div>
+      <div className="sidebar-bottom">
+        <Link href="/knowledge" className={`sidebar-quiet-link ${active==="/knowledge" ? "is-active" : ""}`}><BookOpen size={15}/><span>Knowledge</span></Link>
+        <div className="sidebar-account"><div className="sidebar-avatar">{name.charAt(0).toUpperCase()}</div><span className="sidebar-account-name">{name}</span><button type="button" className="icon-button" title="Sign out" aria-label="Sign out" onClick={async()=>{await supabase.auth.signOut();router.push("/login")}}><LogOut size={15}/></button></div>
+      </div>
+    </aside>
+    <dialog ref={dialog} className="chat-delete-dialog" aria-labelledby="chat-delete-title" aria-describedby="chat-delete-description"
+      onClose={() => setSelected(null)} onCancel={event => { if (deleting) event.preventDefault(); }}>
+      <h2 id="chat-delete-title">Delete chat?</h2>
+      <p id="chat-delete-description">“{selected?.title || "New conversation"}” and its messages will be permanently deleted.</p>
+      {deleteError && <p className="chat-delete-error" role="alert">{deleteError}</p>}
+      <div className="chat-delete-actions">
+        <button type="button" className="subtle-button" autoFocus disabled={deleting} onClick={() => dialog.current?.close()}>Cancel</button>
+        <button type="button" className="subtle-button chat-delete-confirm" disabled={deleting} onClick={() => void deleteThread()}>
+          {deleting ? "Deleting…" : "Delete chat"}
+        </button>
+      </div>
+    </dialog>
+    <nav className="workspace-mobile-nav" aria-label="Workspace mobile navigation">{links.map(({href,label,icon:Icon})=><Link href={href} key={href} aria-label={label} className={active===href?"is-active":""}><Icon size={19}/><span>{label}</span></Link>)}</nav>
+  </>;
 }
