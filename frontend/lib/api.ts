@@ -748,6 +748,7 @@ export interface GitHubRepo {
   language: string;
   topics: string[];
   stargazers_count: number;
+  forks_count?: number;
   private: boolean;
   updated_at: string;
 }

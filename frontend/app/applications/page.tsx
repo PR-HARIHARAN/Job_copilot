@@ -127,8 +127,8 @@ export default function TrackerPage() {
     </div>
     {jobs.length === 0 ? <div className="panel-empty">
       <ChartNoAxesColumnIncreasing size={21} /><h2>Your tracker is ready</h2>
-      <p>Save a role from Picks and it will appear here.</p>
-      <Link className="dark-button" href="/scraped"><Plus size={13} /> Browse picks</Link>
+      <p>Save a role from Jobs and it will appear here.</p>
+      <Link className="dark-button" href="/scraped"><Plus size={13} /> Browse jobs</Link>
     </div> : view === "board" ? <div className="board-grid">
       {stages.map(stage => {
         const cards = visible.filter(job => stageOf(job.status) === stage.key);

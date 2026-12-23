@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.config import get_settings
 from app.db import get_current_user_id, get_supabase
-from app.graphs.github_kb_agent import list_github_repos
+from app.graphs.github_kb_agent import GitHubCredentialsError, list_github_repos
 from app.graphs.job_chat import stream_job_chat
 from app.graphs.copilot import ensure_default_conversation, stream_copilot
 from app.graphs.resume_tailor import (
@@ -892,6 +892,7 @@ def list_jobs(
     limit: int = 50,
     offset: int = 0,
     include_jd: bool = False,
+    job_ids: str | None = None,
     user_id: str = Depends(get_current_user_id),
 ):
     page_limit = max(1, min(limit, 100))
@@ -904,21 +905,33 @@ def list_jobs(
         cols = f"{cols}, jd_markdown, resume_suggestions"
 
     supabase = get_supabase()
-    query = (
-        supabase.table("job_matches")
-        .select(cols)
-        .eq("user_id", user_id)
-        .order("created_at", desc=True)
-        .range(page_offset, page_offset + page_limit - 1)
-    )
-    if status_filter:
-        query = query.eq("status", status_filter)
-    if source_ats:
-        query = query.eq("source_ats", source_ats)
-    if min_score is not None:
-        query = query.gte("match_score", min_score)
+    requested_ids = []
+    if job_ids is not None:
+        try:
+            requested_ids = [str(uuid.UUID(value)) for value in job_ids.split(",")]
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid job IDs") from exc
+        if len(requested_ids) > 100:
+            raise HTTPException(status_code=422, detail="Request up to 100 job IDs")
 
-    resp = query.execute()
+    def fetch(columns: str):
+        query = supabase.table("job_matches").select(columns).eq("user_id", user_id)
+        if requested_ids:
+            query = query.in_("id", requested_ids)
+        if status_filter:
+            query = query.eq("status", status_filter)
+        if source_ats:
+            query = query.eq("source_ats", source_ats)
+        if min_score is not None:
+            query = query.gte("match_score", min_score)
+        return query.order("created_at", desc=True).range(page_offset, page_offset + page_limit - 1).execute()
+
+    try:
+        resp = fetch(f"{cols}, discovery_source_url")
+    except APIError as exc:
+        if exc.code not in {"42703", "PGRST204"} or "discovery_source_url" not in str(exc):
+            raise
+        resp = fetch(cols)
     rows = resp.data or []
     return {
         "jobs": rows,
@@ -1585,6 +1598,8 @@ def connect_github_and_list_repos(
 
     try:
         resolved_username, repos = list_github_repos(username=username, token=token)
+    except GitHubCredentialsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1701,17 +1716,35 @@ def delete_copilot_conversation(conversation_id: uuid.UUID, user_id: str = Depen
 
 
 @app.get("/api/copilot/conversations/{conversation_id}/messages")
-def list_conversation_messages(conversation_id: uuid.UUID, user_id: str = Depends(get_current_user_id)):
+def list_conversation_messages(
+    conversation_id: uuid.UUID, user_id: str = Depends(get_current_user_id),
+    limit: int = 100, offset: int = 0,
+):
     db = get_supabase()
-    own = (db.table("copilot_conversations").select("id").eq("user_id", user_id)
+    own = (db.table("copilot_conversations").select("id,title,job_match_id,updated_at").eq("user_id", user_id)
            .eq("id", str(conversation_id)).limit(1).execute().data or [])
     if not own:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    newest = (db.table("copilot_messages").select("role,content,proposal_id,activity,job_match_id,artifact_refs")
+    return _conversation_history(db, user_id, own[0], limit, offset)
+
+
+@app.get("/api/copilot/default-conversation/messages")
+def list_default_conversation_messages(
+    user_id: str = Depends(get_current_user_id), limit: int = 100, offset: int = 0,
+):
+    conversation = ensure_default_conversation(user_id)
+    return _conversation_history(get_supabase(), user_id, conversation, limit, offset)
+
+
+def _conversation_history(db, user_id: str, conversation: dict, limit: int, offset: int):
+    conversation_id = conversation["id"]
+    page_size = max(1, min(limit, 100))
+    page_offset = max(0, offset)
+    newest = (db.table("copilot_messages").select("id,role,content,proposal_id,activity,job_match_id,artifact_refs")
             .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
             .order("created_at", desc=True).order("sequence", desc=True).order("id", desc=True)
-            .limit(100).execute().data or [])
-    rows = list(reversed(newest))
+            .range(page_offset, page_offset + page_size).execute().data or [])
+    rows = list(reversed(newest[:page_size]))
     proposal_ids = sorted({row["proposal_id"] for row in rows if row.get("proposal_id")})
     proposals = []
     if proposal_ids:
@@ -1722,7 +1755,8 @@ def list_conversation_messages(conversation_id: uuid.UUID, user_id: str = Depend
     for row in rows:
         if row.get("proposal_id") in by_id:
             row["proposal"] = by_id[row["proposal_id"]]
-    return {"messages": rows}
+    return {"conversation": conversation, "messages": rows,
+            "next_offset": page_offset + page_size if len(newest) > page_size else None}
 
 
 class ResumeReviewRequest(BaseModel):

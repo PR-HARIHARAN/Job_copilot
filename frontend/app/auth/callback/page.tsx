@@ -56,10 +56,10 @@ export default function AuthCallbackPage() {
         return;
       }
 
-      // If signed in via GitHub OAuth, sync GitHub token in background for Knowledge Base
+      // Save the refreshed token before Knowledge loads its repository list.
       if (session.provider_token) {
         setStatusText("Syncing GitHub connection...");
-        connectGitHubAndListRepos({
+        await connectGitHubAndListRepos({
           github_token: session.provider_token,
         }).catch(() => {});
       }

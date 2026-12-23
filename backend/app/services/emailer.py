@@ -1,184 +1,149 @@
 import html
 from datetime import datetime, timezone
+from urllib.parse import quote, urlsplit
+
 import resend
-from app.config import get_settings
 
 
-def _score_styles(score: int) -> tuple[str, str, str]:
-    """Return (text_color, bg_color, border_color) harmonized with Origin palette."""
-    if score >= 80:
-        return "#0f766e", "#f0fdfa", "#99f6e4"
-    if score >= 65:
-        return "#045991", "#eef6fb", "#bcd1de"
-    return "#b45309", "#fffbeb", "#fde68a"
+FONT = "Inter,'Segoe UI',Arial,sans-serif"
+DISPLAY = "Georgia,'Times New Roman',serif"
+MONO = "'Cascadia Code',Consolas,monospace"
+TEXT = "#ededee"
+MUTED = "#a5a5ad"
+CANVAS = "#151519"
+SURFACE = "#222226"
+LINE = "#37373d"
+BLUE = "#8db8f7"
+ACTION_WASH = "#253348"
 
 
-def build_digest_html(jobs: list[dict], frontend_url: str) -> str:
-    """Render Origin-inspired cerulean sky & editorial serif HTML digest."""
-    base_url = frontend_url.rstrip("/")
-    date_label = datetime.now(timezone.utc).strftime("%b %d").upper()
-    cards_html = []
+def _pill(text: str, ink: str = MUTED, background: str = "#29292e") -> str:
+    return (
+        f'<span style="display:inline-block;background-color:{background};color:{ink};'
+        f'border:1px solid {LINE};border-radius:999px;padding:5px 11px;margin:0 6px 6px 0;font-size:12px;">'
+        f'{html.escape(text)}</span>'
+    )
 
-    for job in jobs:
-        job_id = html.escape(str(job.get("id", "")))
-        title = html.escape(str(job.get("title", "Role")))
-        company_raw = str(job.get("company") or "Company").strip()
-        company = html.escape(company_raw.upper())
-        monogram = html.escape(company_raw[:1].upper() if company_raw else "C")
-        score = int(job.get("match_score", 0))
-        comp = html.escape(str(job.get("compensation") or "Not disclosed"))
-        location = html.escape(str(job.get("location") or "Remote"))
-        posting_year = html.escape(str(job.get("posting_year") or "Recently posted"))
-        summary = html.escape(str(job.get("summary", "")))
-        missing = [str(k) for k in (job.get("missing_keywords") or []) if str(k).strip()]
-        apply_url = html.escape(str(job.get("url") or f"{base_url}/jobs/{job_id}"))
-        deep_link = f"{base_url}/jobs/{job_id}"
 
-        score_color, score_bg, score_border = _score_styles(score)
+def _safe_posting_url(raw: str) -> str | None:
+    try:
+        url = urlsplit(raw)
+        if url.scheme in ("https", "http") and url.hostname and not url.username and not url.password:
+            return html.escape(raw, quote=True)
+    except ValueError:
+        pass
+    return None
 
-        visible_kw = missing[:6]
-        extra_count = max(0, len(missing) - 6)
-        keywords_html = "".join(
-            f'<span style="display:inline-block;font-family:\'Roboto Mono\',ui-monospace,SFMono-Regular,Menlo,monospace;'
-            f'background:#ffffff;color:#b45309;border:1px solid #fde68a;'
-            f'border-radius:999px;padding:4px 10px;font-size:11px;font-weight:500;margin:0 6px 6px 0;">'
-            f'+ {html.escape(kw)}</span>'
-            for kw in visible_kw
-        )
-        if extra_count > 0:
-            keywords_html += (
-                f'<span style="display:inline-block;font-family:\'Roboto Mono\',ui-monospace,monospace;'
-                f'background:#f0f5f9;color:#4d6478;border:1px solid #bcd1de;'
-                f'border-radius:999px;padding:4px 10px;font-size:11px;margin:0 0 6px 0;">'
-                f'+{extra_count} more</span>'
-            )
 
-        ats_box = (
-            f"""
-            <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:14px;padding:14px;margin-top:16px;">
-              <div style="font-family:'Roboto Mono',ui-monospace,monospace;font-size:11px;font-weight:600;color:#b45309;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:10px;">
-                MISSING ATS KEYWORDS &mdash; ADD BEFORE APPLYING
-              </div>
-              <div>{keywords_html}</div>
-            </div>
-            """
-            if keywords_html
-            else ""
-        )
-
-        cards_html.append(
-            f"""
-            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#ffffff;border:1px solid #bcd1de;border-radius:20px;margin-bottom:16px;">
+def _job_card(job: dict, base_url: str, *, preview: bool) -> str:
+    job_id = quote(str(job.get("id") or ""), safe="")
+    workspace_url = html.escape(f"{base_url}/jobs/{job_id}" if job_id else f"{base_url}/scraped", quote=True)
+    posting_url = _safe_posting_url(str(job.get("url") or ""))
+    title = html.escape(str(job.get("title") or "Role"))
+    company_name = str(job.get("company") or "Company").strip() or "Company"
+    company = html.escape(company_name.upper())
+    initial = html.escape(company_name[0].upper())
+    score = int(job.get("match_score") or 0)
+    score_ink, score_surface = (
+        ("#a8d8ba", "#21392f") if score >= 80 else
+        (BLUE, ACTION_WASH) if score >= 65 else ("#efcc94", "#3b3022")
+    )
+    score_pill = _pill(f"{score}% MATCH", score_ink, score_surface)
+    metadata = "".join(
+        _pill(str(value)) for value in (job.get("location"), job.get("compensation"), job.get("posting_year"))
+        if value and value != "Not listed"
+    )
+    summary = html.escape(str(job.get("why_match") or job.get("summary") or ""))
+    fit = f"""
+      <p style="margin:0 0 8px;color:{BLUE};font:12px {MONO};letter-spacing:.05em;">AI FIT SUMMARY</p>
+      <p style="margin:0 0 18px;color:{TEXT};font-size:15px;line-height:1.65;">{summary}</p>
+    """ if summary else ""
+    keywords = [str(word).strip() for word in job.get("missing_keywords") or [] if str(word).strip()]
+    keyword_pills = "".join(_pill(word, "#efcc94", "#3b3022") for word in keywords[:6])
+    if len(keywords) > 6:
+        keyword_pills += _pill(f"+{len(keywords) - 6} more")
+    gaps = f"""
+      <div style="margin:0 0 16px;padding:13px 14px;background-color:#2d2723;border:1px solid #594934;border-radius:12px;">
+        <p style="margin:0 0 8px;color:#efcc94;font:12px {MONO};letter-spacing:.04em;">MISSING ATS KEYWORDS</p>
+        <div>{keyword_pills}</div>
+      </div>
+    """ if keyword_pills else ""
+    status = "" if preview else " &nbsp; <span style='color:#a8d8ba;'>&#9679; Verified Open</span>"
+    posting_link = f"""
+      <a href="{posting_url}" style="display:inline-block;margin:0 0 8px;padding:9px 12px;border:1px solid {LINE};
+        border-radius:999px;color:{BLUE};text-decoration:none;font:12px {MONO};">VIEW ORIGINAL POSTING &#8599;</a>
+    """ if posting_url else ""
+    return f"""
+      <tr><td style="padding:0 0 20px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="{SURFACE}"
+          style="background-color:{SURFACE};border:1px solid {LINE};border-radius:20px;">
+          <tr><td style="padding:26px;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
               <tr>
-                <td style="padding:26px;">
-                  <!-- Header Row -->
-                  <table width="100%" cellpadding="0" cellspacing="0" border="0">
-                    <tr>
-                      <td align="left" valign="middle">
-                        <span style="display:inline-block;width:26px;height:26px;line-height:26px;text-align:center;background:#045991;border-radius:999px;color:#ffffff;font-family:Georgia,'Times New Roman',serif;font-size:13px;font-weight:500;vertical-align:middle;margin-right:8px;">
-                          {monogram}
-                        </span>
-                        <span style="font-family:'Roboto Mono',ui-monospace,monospace;font-size:11px;font-weight:500;color:#4d6478;letter-spacing:0.06em;vertical-align:middle;">
-                          {company}
-                        </span>
-                        <span style="color:#84b4cc;font-size:12px;margin:0 6px;vertical-align:middle;">&middot;</span>
-                        <span style="font-size:12px;font-weight:600;color:#0f766e;vertical-align:middle;">
-                          &#9679; Verified Open
-                        </span>
-                      </td>
-                      <td align="right" valign="middle">
-                        <span style="display:inline-block;font-family:'Roboto Mono',ui-monospace,SFMono-Regular,Menlo,monospace;background:{score_bg};color:{score_color};border:1px solid {score_border};border-radius:999px;padding:4px 12px;font-size:11px;font-weight:600;">
-                          {score}% MATCH
-                        </span>
-                      </td>
-                    </tr>
-                  </table>
-
-                  <!-- Job Title (Editorial Serif) -->
-                  <h2 style="margin:14px 0 12px 0;font-family:Georgia,'Times New Roman',serif;font-size:24px;font-weight:400;line-height:1.2;letter-spacing:-0.01em;color:#0b1926;">
-                    {title}
-                  </h2>
-
-                  <!-- Metadata Pills -->
-                  <div style="margin-bottom:16px;">
-                    <span style="display:inline-block;background:#f0f5f9;border:1px solid #bcd1de;border-radius:999px;padding:4px 11px;font-size:12px;font-weight:500;color:#0b1926;margin:0 6px 6px 0;">
-                      {location}
-                    </span>
-                    <span style="display:inline-block;background:#f0f5f9;border:1px solid #bcd1de;border-radius:999px;padding:4px 11px;font-size:12px;font-weight:500;color:#4d6478;margin:0 6px 6px 0;">
-                      {comp}
-                    </span>
-                    <span style="display:inline-block;background:#f0f5f9;border:1px solid #bcd1de;border-radius:999px;padding:4px 11px;font-size:12px;font-weight:500;color:#4d6478;margin:0 0 6px 0;">
-                      {posting_year}
-                    </span>
-                  </div>
-
-                  <!-- Divider -->
-                  <div style="height:1px;background:#e2ecf3;margin-bottom:16px;"></div>
-
-                  <!-- AI Fit Summary -->
-                  <div style="font-family:'Roboto Mono',ui-monospace,monospace;font-size:11px;font-weight:500;color:#658ba5;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:6px;">
-                    AI FIT SUMMARY
-                  </div>
-                  <p style="margin:0;font-size:14px;line-height:1.6;color:#4d6478;">
-                    {summary}
-                  </p>
-
-                  {ats_box}
-
-                  <!-- Action Footer -->
-                  <div style="margin-top:22px;">
-                    <a href="{deep_link}" style="display:inline-block;background:#045991;color:#ffffff;text-decoration:none;border-radius:999px;padding:11px 20px;font-family:'Roboto Mono',ui-monospace,monospace;font-size:12px;font-weight:500;letter-spacing:0.05em;text-transform:uppercase;margin:0 8px 8px 0;">
-                      OPEN COPILOT &amp; TAILOR &rarr;
-                    </a>
-                    <a href="{apply_url}" style="display:inline-block;background:#ffffff;color:#045991;text-decoration:none;border:1px solid #658ba5;border-radius:999px;padding:10px 18px;font-family:'Roboto Mono',ui-monospace,monospace;font-size:12px;font-weight:500;letter-spacing:0.05em;text-transform:uppercase;margin:0 0 8px 0;">
-                      DIRECT APPLY &#8599;
-                    </a>
-                  </div>
+                <td valign="top" style="padding:0 8px 0 0;color:{MUTED};font-size:13px;line-height:1.5;">
+                  <span style="display:inline-block;background-color:{ACTION_WASH};color:{BLUE};border-radius:999px;
+                    text-align:center;line-height:28px;width:28px;font:700 14px/28px {DISPLAY};margin-right:8px;">{initial}</span>
+                  <span style="font:12px {MONO};letter-spacing:.07em;">{company}</span>{status}
                 </td>
+                <td align="right" valign="top" style="white-space:nowrap;">{score_pill}</td>
               </tr>
             </table>
-            """
-        )
+            <h2 style="margin:15px 0 13px;color:{TEXT};font:400 27px/1.24 {DISPLAY};">{title}</h2>
+            <div style="margin:0 0 14px;">{metadata}</div>
+            <div style="border-top:1px solid {LINE};padding-top:17px;">{fit}{gaps}</div>
+            <a href="{workspace_url}" style="display:inline-block;margin:0 8px 8px 0;padding:11px 15px;
+              background-color:{BLUE};color:#14243a;border-radius:999px;text-decoration:none;
+              font:600 12px {MONO};">OPEN COPILOT &amp; TAILOR &rarr;</a>
+            {posting_link}
+          </td></tr>
+        </table>
+      </td></tr>
+    """
 
-    body_cards = "\n".join(cards_html)
+
+def build_digest_html(jobs: list[dict], frontend_url: str, *, preview: bool = False) -> str:
+    """Render the JobCopilot digest with inline styles for email clients."""
+    base_url = frontend_url.rstrip("/")
+    cards = "".join(_job_card(job, base_url, preview=preview) for job in jobs)
+    date_label = datetime.now(timezone.utc).strftime("%b %d").upper()
     role_word = "Role" if len(jobs) == 1 else "Roles"
+    heading = f"{len(jobs)} Recent Matching {role_word}" if preview else f"{len(jobs)} High-Priority {role_word} Found Today"
+    subtitle = (
+        "A preview using recent matches from your Jobs list."
+        if preview else "Verified open postings matched to your master resume and Knowledge Base."
+    )
+    label = "Digest preview" if preview else "Proactive digest"
+    jobs_url = html.escape(f"{base_url}/scraped", quote=True)
     return f"""
-    <!DOCTYPE html>
-    <html>
-      <body style="margin:0;padding:28px 16px;background:#f6f9fc;font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#0b1926;">
-        <table width="100%" cellpadding="0" cellspacing="0" border="0">
-          <tr>
-            <td align="center">
-              <table width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;">
-                <tr>
-                  <td>
-                    <!-- Origin Cerulean Sky Marquee Hero -->
-                    <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background:linear-gradient(180deg, #045991 0%, #0c649c 62%, #84b4cc 100%);background-color:#0c649c;border-radius:24px;margin-bottom:20px;">
-                      <tr>
-                        <td align="center" style="padding:34px 26px;">
-                          <div style="display:inline-block;font-family:'Roboto Mono',ui-monospace,monospace;background:rgba(255,255,255,0.16);border:1px solid rgba(255,255,255,0.35);border-radius:999px;padding:5px 14px;font-size:11px;font-weight:500;letter-spacing:0.06em;text-transform:uppercase;color:#ffffff;margin-bottom:16px;">
-                            PROACTIVE DIGEST &middot; {date_label} &middot; {len(jobs)} {role_word.upper()}
-                          </div>
-                          <h1 style="margin:0 0 10px 0;font-family:Georgia,'Times New Roman',serif;font-size:34px;font-weight:300;line-height:1.15;letter-spacing:-0.01em;color:#ffffff;">
-                            {len(jobs)} High-Priority {role_word} Found Today
-                          </h1>
-                          <p style="margin:0 auto;max-width:440px;font-size:14px;line-height:1.55;color:rgba(255,255,255,0.88);">
-                            Verified open postings matched to your master resume and Knowledge Base. Apply early before cohorts close.
-                          </p>
-                        </td>
-                      </tr>
-                    </table>
-
-                    {body_cards}
-
-                    <p style="text-align:center;font-family:'Roboto Mono',ui-monospace,monospace;font-size:11px;letter-spacing:0.06em;text-transform:uppercase;color:#658ba5;margin-top:20px;">
-                      Job Copilot &middot; Proactive AI Career Studio
-                    </p>
-                  </td>
-                </tr>
-              </table>
-            </td>
-          </tr>
+    <!doctype html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>@media only screen and (max-width:480px) {{ .digest-hero {{ padding:24px 16px !important; }} .digest-heading {{ font-size:30px !important; }} }}</style>
+        <title>JobCopilot {label}</title>
+      </head>
+      <body bgcolor="{CANVAS}" style="margin:0;padding:0;background-color:{CANVAS};color:{TEXT};font-family:{FONT};">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="{CANVAS}">
+          <tr><td align="center" style="padding:24px 12px;">
+            <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:660px;">
+              <tr><td align="center" class="digest-hero" bgcolor="{ACTION_WASH}"
+                style="padding:34px 26px;background-color:{ACTION_WASH};
+                  background-image:linear-gradient(180deg,#222226 0%,{ACTION_WASH} 70%,#344b69 100%);
+                  border:1px solid #627fa8;border-radius:24px;">
+                <p style="display:inline-block;margin:0 0 17px;padding:6px 13px;border:1px solid #627fa8;
+                  border-radius:999px;background-color:{ACTION_WASH};color:{TEXT};font:12px {MONO};
+                  letter-spacing:.04em;text-transform:uppercase;">{label} &middot; {date_label} &middot; {len(jobs)} {role_word}</p>
+                <h1 class="digest-heading" style="margin:0 0 11px;color:{TEXT};font:400 37px/1.16 {DISPLAY};">{heading}</h1>
+                <p style="margin:0 auto;max-width:490px;color:{TEXT};font-size:15px;line-height:1.55;">{subtitle}</p>
+              </td></tr>
+              <tr><td height="22" style="font-size:0;line-height:0;">&nbsp;</td></tr>
+              {cards}
+              <tr><td align="center" style="padding:4px 0 8px;font-size:13px;">
+                <a href="{jobs_url}" style="color:{BLUE};text-decoration:underline;">View all jobs in JobCopilot</a>
+              </td></tr>
+            </table>
+          </td></tr>
         </table>
       </body>
     </html>
@@ -198,7 +163,7 @@ def _send_via_gmail_smtp(
 
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = f"Job Copilot <{smtp_email}>"
+    msg["From"] = f"JobCopilot <{smtp_email}>"
     msg["To"] = to_email
     msg.set_content("View this job digest in an HTML-capable email client.")
     msg.add_alternative(html_body, subtype="html")
@@ -215,17 +180,20 @@ def send_daily_digest_email(
     jobs: list[dict],
     frontend_url: str,
     keys: "UserRuntimeKeys | None" = None,
+    *,
+    preview: bool = False,
 ) -> str:
-    """Send the Origin-styled HTML digest via the user's Gmail SMTP or Resend key."""
+    """Send the JobCopilot digest via the user's Gmail SMTP or Resend key."""
     if not to_email:
         return "skipped_no_recipient"
     if not jobs:
         return "skipped_no_jobs"
 
-    settings = get_settings()
-    html_body = build_digest_html(jobs, frontend_url)
+    html_body = build_digest_html(jobs, frontend_url, preview=preview)
     role_word = "Role" if len(jobs) == 1 else "Roles"
-    subject = f"{len(jobs)} High-Priority {role_word} Matched Today"
+    subject = f"JobCopilot digest · {len(jobs)} matching {role_word.lower()}"
+    if preview:
+        subject = f"Preview: {subject}"
 
     if keys and keys.email_provider == "smtp" and keys.smtp_email and keys.smtp_app_password:
         return _send_via_gmail_smtp(
@@ -237,7 +205,7 @@ def send_daily_digest_email(
         )
 
     resend_key = keys.resend_api_key if keys else ""
-    from_email = (keys.from_email if keys else "") or "Job Copilot <onboarding@resend.dev>"
+    from_email = (keys.from_email if keys else "") or "JobCopilot <onboarding@resend.dev>"
     if not resend_key:
         if keys and keys.smtp_email and keys.smtp_app_password:
             return _send_via_gmail_smtp(

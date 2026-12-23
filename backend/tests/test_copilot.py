@@ -6,6 +6,32 @@ import pytest
 from fastapi import HTTPException
 
 from app.graphs.copilot import CopilotState, Decision, next_step, propose, resolve_target
+from app.graphs.daily_pipeline import discover_jobs
+
+
+@pytest.mark.parametrize("key", ["", "tvly-test"])
+def test_discovery_reports_whether_tavily_was_used(key):
+    with (
+        patch("app.graphs.daily_pipeline.get_effective_keys",
+              return_value=SimpleNamespace(tavily_api_key=key, apify_api_token="")),
+        patch("app.graphs.daily_pipeline.get_supabase") as db,
+        patch("app.graphs.daily_pipeline.TavilyClient") as tavily,
+    ):
+        db.return_value.table.return_value.select.return_value.eq.return_value.execute.return_value.data = []
+        tavily.return_value.search.return_value = {"results": []}
+        events = []
+        discover_jobs(
+            {"user_profile": {"user_id": "owner"}, "channels": ["tavily"], "search_queries": ["software jobs"]},
+            {"configurable": {"emit": events.append}},
+        )
+    provider_events = [event for event in events if event.get("provider") == "tavily"]
+    if key:
+        tavily.assert_called_once_with(api_key=key)
+        tavily.return_value.search.assert_called_once()
+        assert provider_events[-1]["message"] == "Tavily returned 0 potential postings."
+    else:
+        tavily.assert_not_called()
+        assert provider_events[-1]["message"] == "Tavily skipped: no saved key."
 
 
 @pytest.mark.parametrize("owned", [True, False])
@@ -43,7 +69,7 @@ def test_conversation_history_returns_recent_messages_in_turn_order():
         "copilot_proposals": proposal_query,
     }.__getitem__
     for query in (owner_query, history_query, proposal_query):
-        for method in ("select", "eq", "order", "limit", "in_"):
+        for method in ("select", "eq", "order", "limit", "in_", "range"):
             getattr(query, method).return_value = query
     owner_query.execute.return_value.data = [{"id": str(conversation_id)}]
     history_query.execute.return_value.data = [
@@ -52,7 +78,9 @@ def test_conversation_history_returns_recent_messages_in_turn_order():
     ]
     proposal_query.execute.return_value.data = [{"id": "latest", "status": "applied"}]
     with patch("app.main.get_supabase", return_value=db):
-        messages = list_conversation_messages(conversation_id, "owner")["messages"]
+        result = list_conversation_messages(conversation_id, "owner")
+    assert result["conversation"]["id"] == str(conversation_id)
+    messages = result["messages"]
     assert [message["role"] for message in messages] == ["user", "assistant"]
     assert messages[-1]["proposal"]["status"] == "applied"
     assert history_query.order.call_args_list == [
@@ -61,6 +89,13 @@ def test_conversation_history_returns_recent_messages_in_turn_order():
         (("id",), {"desc": True}),
     ]
     proposal_query.in_.assert_called_once_with("id", ["latest"])
+    history_query.range.assert_called_once_with(0, 100)
+
+    with patch("app.main.get_supabase", return_value=db):
+        first_page = list_conversation_messages(conversation_id, "owner", limit=1)
+    assert first_page["next_offset"] == 1
+    assert [message["role"] for message in first_page["messages"]] == ["assistant"]
+    history_query.range.assert_called_with(0, 1)
 
 
 def test_target_resolution_requires_confident_owned_match():

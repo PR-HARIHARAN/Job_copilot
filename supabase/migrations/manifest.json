@@ -11,6 +11,7 @@
     { "version": "0009", "file": "migration_v9_indexes_schema_versions.sql", "description": "schema_migrations table and composite query indexes" },
     { "version": "0010", "file": "migration_v10_chat_led_workspace.sql", "description": "Default workspace conversation, typed turn cards, resume review, application packets & events" },
     { "version": "0011", "file": "migration_v11_reviewed_search.sql", "description": "Search proposals with review before discovery" },
-    { "version": "0012", "file": "migration_v12_atomic_search_approval.sql", "description": "Resolve search approval and enqueue in one transaction" }
+    { "version": "0012", "file": "migration_v12_atomic_search_approval.sql", "description": "Resolve search approval and enqueue in one transaction" },
+    { "version": "0013", "file": "migration_v13_job_discovery_source.sql", "description": "Preserve the social post behind a discovered application link" }
   ]
 }

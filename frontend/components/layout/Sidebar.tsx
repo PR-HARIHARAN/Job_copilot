@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { MessageSquare, Inbox, ChartNoAxesColumnIncreasing, Files, SlidersHorizontal, PanelLeftClose, PanelLeftOpen, LogOut, BookOpen, Plus, LayoutGrid, Trash2 } from "lucide-react";
+import { MessageSquare, Inbox, ChartNoAxesColumnIncreasing, Files, SlidersHorizontal, PanelLeftClose, PanelLeftOpen, LogOut, BookOpen, Plus, Trash2 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { apiFetch } from "@/lib/api";
 
@@ -87,7 +87,6 @@ export function Sidebar() {
         </div>)}
       </div>
       <div className="sidebar-bottom">
-        <Link href="/" className={`sidebar-quiet-link ${active==="/" ? "is-active" : ""}`}><LayoutGrid size={15}/><span>Overview</span></Link>
         <Link href="/knowledge" className={`sidebar-quiet-link ${active==="/knowledge" ? "is-active" : ""}`}><BookOpen size={15}/><span>Knowledge</span></Link>
         <div className="sidebar-account"><div className="sidebar-avatar">{name.charAt(0).toUpperCase()}</div><span className="sidebar-account-name">{name}</span><button type="button" className="icon-button" title="Sign out" aria-label="Sign out" onClick={async()=>{await supabase.auth.signOut();router.push("/login")}}><LogOut size={15}/></button></div>
       </div>

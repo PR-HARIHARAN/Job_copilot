@@ -1,15 +1,16 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ArrowUp, ArrowUpRight, BriefcaseBusiness, Check, ClipboardList, Copy, FileText, LoaderCircle, Paperclip, Plus, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { apiFetch, getCopilotWorkspace, resolveCopilotProposal, streamWorkspaceCopilot, type CopilotClarification, type CopilotEvent, type CopilotProposal } from "@/lib/api";
+import { apiFetch, resolveCopilotProposal, streamWorkspaceCopilot, type CopilotClarification, type CopilotEvent, type CopilotProposal } from "@/lib/api";
 import type { JobMatch } from "@/lib/supabase";
 import { AgentTrace, type TraceStep } from "@/components/ui/AgentTrace";
 import { ReplyLoading } from "@/components/ui/ReplyLoading";
+import { JobSourceCard } from "@/components/JobSourceCard";
 
 type Conversation = { id: string; title: string; job_match_id: string | null; updated_at: string };
 type Message = {
@@ -23,12 +24,26 @@ type Message = {
   outcome?: string;
   clarification?: CopilotClarification;
 };
-type RunEvent = { id: number; event_type: string; payload: { status?: string; message?: string } };
+type RunEvent = { id: number; event_type: string; payload: { status?: string; message?: string; job_id?: string; provider?: string } };
 type SearchRun = { status: string; result?: { job_ids?: string[]; jobs_found?: number }; error?: string; events: RunEvent[] };
 type Stored = Omit<Message, "id"> & {
+  id: string;
   artifact_refs?: Array<{type: string; request?: CopilotClarification}>;
   activity?: CopilotEvent[];
 };
+type HistoryPage = { conversation: Conversation; messages: Stored[]; next_offset: number | null };
+type CachedHistory = HistoryPage & { loadedAt: number };
+const HISTORY_PAGE_SIZE = 20;
+const HISTORY_REUSE_MS = 20_000;
+
+function restoreMessage(message: Stored): Message {
+  return {
+    ...message,
+    outcome: message.proposal?.status && message.proposal.status !== "pending" ? message.proposal.status : undefined,
+    clarification: message.artifact_refs?.find(ref => ref.type === "clarification")?.request,
+    trace: (message.activity || []).reduce(recordActivity, []),
+  };
+}
 
 function recordActivity(steps: TraceStep[], event: CopilotEvent): TraceStep[] {
   const name = event.type === "node" ? event.node : event.type === "tool" ? event.tool : undefined;
@@ -51,21 +66,73 @@ const actions = [
   { label: "Review tasks", prompt: "Review my recent tasks.", icon: ClipboardList },
 ];
 
-function SearchCard({proposal,run,jobs,resolving,onDecision,onOpenSearch,onOpenJob}:{
-  proposal:CopilotProposal;run?:SearchRun;jobs:JobMatch[];resolving:boolean;
-  onDecision:(approve:boolean)=>void;onOpenSearch:()=>void;onOpenJob:(id:string)=>void;
+const searchStages: Record<string, [string, string]> = {
+  plan: ["Preparing the search", "Search prepared"],
+  discover: ["Finding job postings", "Job sources searched"],
+  extract: ["Reading job postings", "Job descriptions collected"],
+  filter: ["Checking eligibility", "Eligibility checks finished"],
+  analyze: ["Scoring job matches", "Job matches analyzed"],
+  email: ["Processing the digest", "Digest step finished"],
+};
+
+function searchTrace(run?: SearchRun): TraceStep[] {
+  const stages = new Map<string, TraceStep>();
+  for (const event of run?.events ?? []) {
+    const status = event.payload.status;
+    if (event.payload.provider === "tavily" && event.payload.message && status) {
+      stages.set("tavily", { key: "tavily", label: event.payload.message,
+        status: status === "done" ? "done" : status === "thinking" ? "running" : "error" });
+      continue;
+    }
+    const labels = searchStages[event.event_type];
+    if (!labels) continue;
+    const key = event.event_type;
+    if (status === "done") stages.set(key, { key, label: event.payload.job_id ? "Saved a verified match" : labels[1], status });
+    else if (status === "thinking" || status === "running" || status === "started") {
+      stages.set(key, { key, label: labels[0], status: "running" });
+    } else if (status === "error" || status === "failed") {
+      stages.set(key, { key, label: `${labels[0]} failed`, status: "error" });
+    }
+  }
+  if (run?.status === "succeeded") stages.set("complete", { key: "complete", label: "Search complete", status: "done" });
+  if (run?.status === "failed" || run?.status === "cancelled") {
+    stages.set("stopped", { key: "stopped", label: run.status === "failed" ? "Search failed" : "Search stopped", status: "error" });
+  }
+  return [...stages.values()];
+}
+
+function SearchCard({proposal,run,resolving,onDecision,onOpenSearch,onOpenJob}:{
+  proposal:CopilotProposal;run?:SearchRun;resolving:boolean;
+  onDecision:(approve:boolean)=>void;onOpenSearch:()=>void;onOpenJob:(job:JobMatch)=>void;
 }){
-  const ids=run?.result?.job_ids||[];
-  const picks=ids.map(id=>jobs.find(job=>job.id===id)).filter((job):job is JobMatch=>Boolean(job));
+  const ids = run?.result?.job_ids ?? [...new Set(
+    run?.events.flatMap(event => event.event_type === "analyze" && event.payload.job_id && event.payload.status === "done"
+      ? [event.payload.job_id] : []) ?? [],
+  )];
+  const resultKey = ids.join(",");
+  const [loaded, setLoaded] = useState<{ key: string; jobs: JobMatch[]; failed?: boolean }>();
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!resultKey) return;
+    const controller = new AbortController();
+    const query = new URLSearchParams({ job_ids: resultKey, limit: "100", include_jd: "true" });
+    apiFetch<{ jobs: JobMatch[] }>(`/api/jobs?${query}`, { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setLoaded({ key: resultKey, jobs: data.jobs }); })
+      .catch(() => {
+        if (!controller.signal.aborted) setLoaded(previous => ({ key: resultKey, jobs: previous?.jobs ?? [], failed: true }));
+      });
+    return () => controller.abort();
+  }, [resultKey, attempt]);
+  const picks = ids.map(id => loaded?.jobs.find(job => job.id === id)).filter((job): job is JobMatch => Boolean(job));
   const status=proposal.status||"pending";
   const done=run?.status==="succeeded";
-  const events = run?.events.filter(event => event.payload.message) || [];
-  const latestEvent = events.at(-1);
+  const steps = searchTrace(run);
+  const working = run?.status === "running" || run?.status === "queued";
   const phase=status==="pending"?"Waiting for your approval":status==="rejected"?"Search declined"
     :done?"Search complete":run?.status==="failed"?"Search failed":run?.status==="cancelled"?"Search stopped"
     :run ? `Search ${run.status.replaceAll("_", " ")}` : "Search approved";
   return <div className="search-flow-card">
-    <div className="search-flow-step" role="status"><span className={`search-flow-dot ${done?"complete":""}`}/>{phase}</div>
+    {steps.length === 0 && <div className="search-flow-step" role="status"><span className={`search-flow-dot ${working ? "active" : done ? "complete" : ""}`}/>{phase}</div>}
     <button type="button" className="search-filter-card" onClick={onOpenSearch}>
       <span>SEARCH PREFERENCES <ArrowUpRight size={13}/></span>
       <strong>{proposal.payload.target_roles?.join(" · ")||"Your target roles"}</strong>
@@ -74,31 +141,49 @@ function SearchCard({proposal,run,jobs,resolving,onDecision,onOpenSearch,onOpenJ
     </button>
     {status==="pending"&&<div className="search-flow-actions"><button type="button" className="dark-button" disabled={resolving} onClick={()=>onDecision(true)}>{resolving?"Starting…":"Looks good · Find jobs"}</button><button type="button" className="subtle-button" disabled={resolving} onClick={()=>onDecision(false)}>Not now</button></div>}
     {status==="applied"&&<>
-      {latestEvent && <p className="search-flow-step" role="status">{latestEvent.payload.message}</p>}
-      {events.length > 1 && <details className="search-run-activity">
-        <summary>Search activity · {events.length} events</summary>
-        <ol>{events.map(event => <li key={event.id}>
-          <span>{event.event_type.replaceAll("_", " ")}{event.payload.status ? ` · ${event.payload.status}` : ""}</span>
-          {event.payload.message}
-        </li>)}</ol>
-      </details>}
+      {steps.length > 0 && <AgentTrace steps={steps} working={working} countLabel="stage" />}
       {run?.error&&<p className="search-flow-error">{run.error}</p>}
-      {done&&<div className="search-picks"><div className="search-picks-heading"><strong>Your picks</strong><span>{picks.length} roles</span></div>{picks.length?picks.map(job=><button type="button" key={job.id} className="search-pick" onClick={()=>onOpenJob(job.id)}><span className="job-card-avatar">{job.company.slice(0,1)}</span><span><strong>{job.title}</strong><small>{job.company} · {job.compensation||"Pay not listed"}</small><small>{job.why_match||job.summary||"Open to review the match"}</small></span><span className="score-pill">{job.match_score}%</span></button>):<p className="search-empty">No new roles passed the checks this time. Your saved preferences are unchanged.</p>}</div>}
+      {(done || picks.length > 0) && <div className="search-picks">
+        <div className="search-picks-heading"><strong>Matching jobs</strong><span>{ids.length} {ids.length === 1 ? "role" : "roles"}</span></div>
+        {picks.map(job => <article key={job.id} className="search-result-card">
+          <button type="button" className="search-pick" onClick={() => onOpenJob(job)}>
+            <span className="job-card-avatar">{job.company.slice(0, 1)}</span>
+            <span>
+              <strong>{job.company}</strong>
+              <span>{job.title}</span>
+              <small>{job.compensation || "Pay not listed"}</small>
+              <small>{job.why_match || job.summary || "Open to review the match"}</small>
+            </span>
+            <span className="score-pill">{job.match_score}%</span>
+          </button>
+          <JobSourceCard job={job} />
+        </article>)}
+        {!ids.length && <p className="search-empty">No new roles passed the checks this time.</p>}
+        {ids.length > picks.length && (loaded?.key !== resultKey
+          ? <p className="search-empty" role="status">Loading saved matches…</p>
+          : <p className="search-empty" role="status">{loaded.failed ? "Couldn’t load the saved matches." : "Some matches are no longer available."}{" "}
+              <button type="button" className="subtle-button" onClick={() => { setLoaded(undefined); setAttempt(value => value + 1); }}>Retry</button>
+            </p>)}
+      </div>}
     </>}
   </div>;
 }
 
-function ChatWorkspace() {
+function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
+  cached?: CachedHistory;
+  rememberHistory: (key: string, page: HistoryPage) => void;
+  forgetHistory: (id: string) => void;
+}) {
   const params = useSearchParams();
   const router = useRouter();
   const requestedJob = params.get("job");
   const requestedConversation = params.get("conversation");
   const newRequested = params.get("new");
-  const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [conversationId, setConversationId] = useState<string | null>(null);
-  const [jobId, setJobId] = useState<string | null>(requestedJob);
+  const historyKey = requestedConversation ?? "default";
+  const [conversationId, setConversationId] = useState<string | null>(cached?.conversation.id ?? null);
+  const [jobId, setJobId] = useState<string | null>(requestedJob ?? cached?.conversation.job_match_id ?? null);
   const [jobs, setJobs] = useState<JobMatch[]>([]);
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [messages, setMessages] = useState<Message[]>(() => cached?.messages.map(restoreMessage) ?? []);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -112,16 +197,30 @@ function ChatWorkspace() {
   const [panelSearch, setPanelSearch] = useState<CopilotProposal | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
-  const active = useRef<string | null>(null);
+  const active = useRef<string | null>(cached?.conversation.id ?? null);
   const turn = useRef<AbortController | null>(null);
-  const [loadingConversation, setLoadingConversation] = useState(!newRequested && !requestedJob);
+  const historyRequest = useRef<AbortController | null>(null);
+  const olderRequest = useRef<AbortController | null>(null);
+  const [nextOffset, setNextOffset] = useState<number | null>(cached?.next_offset ?? null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const preserveScroll = useRef<{ height: number; top: number } | null>(null);
+  const [reuseHistory] = useState(() => Boolean(cached && Date.now() - cached.loadedAt < HISTORY_REUSE_MS));
+  const [loadingConversation, setLoadingConversation] = useState(!newRequested && !requestedJob && !reuseHistory);
+  const [historyError, setHistoryError] = useState("");
+  const [historyAttempt, setHistoryAttempt] = useState(0);
 
-  useEffect(() => () => turn.current?.abort(), []);
+  useEffect(() => () => {
+    turn.current?.abort();
+    olderRequest.current?.abort();
+  }, []);
 
   useEffect(() => {
     function onDeleted(event: Event) {
       const id = (event as CustomEvent<string>).detail;
+      forgetHistory(id);
       if (active.current !== id && requestedConversation !== id) return;
+      historyRequest.current?.abort();
+      olderRequest.current?.abort();
       turn.current?.abort();
       active.current = null;
       setConversationId(null);
@@ -134,45 +233,84 @@ function ChatWorkspace() {
     }
     window.addEventListener("copilot:thread-deleted", onDeleted);
     return () => window.removeEventListener("copilot:thread-deleted", onDeleted);
-  }, [requestedConversation, router]);
-
-  const openConversation = useCallback(async (conversation: Conversation) => {
-    active.current = conversation.id;
-    setConversationId(conversation.id);
-    setJobId(conversation.job_match_id);
-    setMessages([]);
-    try {
-      const result = await apiFetch<{ messages: Stored[] }>(`/api/copilot/conversations/${conversation.id}/messages`);
-      if (active.current !== conversation.id) return;
-      setMessages((result.messages || []).map((m) => ({
-        ...m,
-        id: crypto.randomUUID(),
-        outcome: m.proposal?.status && m.proposal.status !== "pending" ? m.proposal.status : undefined,
-        clarification: m.artifact_refs?.find(ref => ref.type === "clarification")?.request,
-        trace: (m.activity || []).reduce(recordActivity, []),
-      })));
-    } catch (cause) { setError((cause as Error).message); }
-  }, []);
+  }, [requestedConversation, router, forgetHistory]);
 
   useEffect(() => {
-    let live = true;
-    if (newRequested || requestedJob) { active.current = null; setConversationId(null); setJobId(requestedJob); setMessages([]); }
-    getCopilotWorkspace().then((workspace) => {
-      if (!live) return;
-      const list = workspace.conversations || [];
-      setConversations(list);
-      if (newRequested || requestedJob) return;
-      const target = requestedConversation
-        ? list.find(c => c.id === requestedConversation)
-        : workspace.default_conversation || list[0];
-      return target ? openConversation(target) : undefined;
-    }).catch((cause) => { if (live) setError((cause as Error).message); })
-      .finally(() => { if (live) setLoadingConversation(false); });
-    apiFetch<{ jobs: JobMatch[] }>("/api/jobs?limit=100&include_jd=true").then((r) => { if (live) setJobs(r.jobs || []); }).catch(() => {});
-    return () => { live = false; };
-  }, [newRequested, requestedConversation, requestedJob, openConversation]);
+    if (newRequested || requestedJob || reuseHistory) return;
+    const request = new AbortController();
+    historyRequest.current = request;
+    const path = requestedConversation
+      ? `/api/copilot/conversations/${encodeURIComponent(requestedConversation)}/messages`
+      : "/api/copilot/default-conversation/messages";
+    apiFetch<HistoryPage>(`${path}?limit=${HISTORY_PAGE_SIZE}`, { signal: request.signal })
+      .then(page => {
+        if (request.signal.aborted) return;
+        const { conversation, messages: history } = page;
+        active.current = conversation.id;
+        setConversationId(conversation.id);
+        setJobId(conversation.job_match_id);
+        setMessages(history.map(restoreMessage));
+        setNextOffset(page.next_offset);
+        rememberHistory(historyKey, page);
+      })
+      .catch((cause: Error) => { if (!request.signal.aborted) setHistoryError(cause.message); })
+      .finally(() => {
+        if (historyRequest.current === request) historyRequest.current = null;
+        if (!request.signal.aborted) setLoadingConversation(false);
+      });
+    return () => request.abort();
+  }, [newRequested, requestedConversation, requestedJob, historyAttempt, historyKey, rememberHistory, reuseHistory]);
 
-  useEffect(() => { if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; }, [messages]);
+  async function loadOlder() {
+    if (nextOffset == null || !conversationId || loadingConversation || olderRequest.current) return;
+    const request = new AbortController();
+    olderRequest.current = request;
+    setLoadingOlder(true);
+    setError("");
+    try {
+      const path = `/api/copilot/conversations/${encodeURIComponent(conversationId)}/messages`;
+      const page = await apiFetch<HistoryPage>(`${path}?limit=${HISTORY_PAGE_SIZE}&offset=${nextOffset}`, { signal: request.signal });
+      if (request.signal.aborted) return;
+      const container = scroll.current;
+      if (container) preserveScroll.current = { height: container.scrollHeight, top: container.scrollTop };
+      setMessages(previous => {
+        const ids = new Set(previous.map(message => message.id));
+        return [...page.messages.filter(message => !ids.has(message.id)).map(restoreMessage), ...previous];
+      });
+      setNextOffset(page.next_offset);
+    } catch (cause) {
+      if (!request.signal.aborted) setError((cause as Error).message);
+    } finally {
+      if (olderRequest.current === request) olderRequest.current = null;
+      if (!request.signal.aborted) setLoadingOlder(false);
+    }
+  }
+
+  const linkedJobIds = [...new Set(messages.flatMap(message =>
+    message.job_match_id && !jobs.some(job => job.id === message.job_match_id) ? [message.job_match_id] : [],
+  ))].join(",");
+  useEffect(() => {
+    if (!linkedJobIds) return;
+    const request = new AbortController();
+    const ids = linkedJobIds.split(",");
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      const query = new URLSearchParams({ job_ids: ids.slice(offset, offset + 100).join(","), limit: "100" });
+      apiFetch<{ jobs: JobMatch[] }>(`/api/jobs?${query}`, { signal: request.signal }).then(data => {
+        if (!request.signal.aborted && data.jobs.length) {
+          setJobs(previous => [...previous, ...data.jobs.filter(job => !previous.some(item => item.id === job.id))]);
+        }
+      }).catch(() => {});
+    }
+    return () => request.abort();
+  }, [linkedJobIds]);
+
+  useLayoutEffect(() => {
+    const container = scroll.current;
+    if (!container) return;
+    const anchor = preserveScroll.current;
+    preserveScroll.current = null;
+    container.scrollTop = anchor ? anchor.top + container.scrollHeight - anchor.height : container.scrollHeight;
+  }, [messages]);
   useEffect(() => { if (editor.current) { editor.current.style.height = "auto"; editor.current.style.height = `${Math.min(editor.current.scrollHeight,140)}px`; } }, [input]);
 
   const searchRunIds = [...new Set(messages.flatMap(message =>
@@ -193,23 +331,21 @@ function ChatWorkspace() {
           const data = await apiFetch<{run: Omit<SearchRun, "events">; events: RunEvent[]}>(`/api/runs/${id}/events?after_id=${cursor}`);
           const run: SearchRun = { ...data.run, events: [...(previous?.events || []), ...data.events] };
           snapshots.set(id, run);
-          return { id, run, settled: previous?.status === run.status && ["succeeded", "failed", "cancelled"].includes(run.status) && !data.events.length,
-            justSucceeded: previous?.status !== "succeeded" && run.status === "succeeded" };
+          return { settled: previous?.status === run.status && ["succeeded", "failed", "cancelled"].includes(run.status) && !data.events.length };
         }
         catch { return null; }
       }));
       if (!live) return;
       setSearchRuns(prev => ({ ...prev, ...Object.fromEntries(snapshots) }));
-      if (updates.some(item => item?.justSucceeded)) {
-        apiFetch<{jobs:JobMatch[]}>("/api/jobs?limit=100&include_jd=true").then(data => { if (live) setJobs(data.jobs || []); }).catch(() => {});
-      }
-      if (!updates.every(item => item?.settled)) timer = window.setTimeout(() => void refresh(), 3500);
+      if (live && !updates.every(item => item?.settled)) timer = window.setTimeout(() => void refresh(), 3500);
     };
     void refresh();
     return () => { live = false; window.clearTimeout(timer); };
   }, [searchRunIds]);
 
   function startNew() {
+    historyRequest.current?.abort();
+    olderRequest.current?.abort();
     turn.current?.abort();
     active.current = null;
     setConversationId(null);
@@ -225,7 +361,8 @@ function ChatWorkspace() {
 
   async function send(raw: string) {
     const content = raw.trim();
-    if (!content || loadingConversation || turn.current) return;
+    if (!content || loadingConversation || historyError || turn.current) return;
+    if (conversationId) forgetHistory(conversationId);
     const request = new AbortController();
     turn.current = request;
     setBusy(true); setError(""); setInput(""); setActionsOpen(false);
@@ -239,7 +376,6 @@ function ChatWorkspace() {
         if (request.signal.aborted) return;
         id = created.conversation.id;
         active.current = id; setConversationId(id);
-        setConversations((list)=>[created.conversation,...list]);
       }
       await streamWorkspaceCopilot(content,jobId,id,(event:CopilotEvent)=>{
         if (request.signal.aborted || active.current !== id) return;
@@ -253,7 +389,6 @@ function ChatWorkspace() {
           trace: recordActivity(m.trace || [], event),
         }:m));
       }, request.signal);
-      setConversations((list)=>list.map((c)=>c.id===id ? {...c,updated_at:new Date().toISOString(),title:c.title || content.slice(0,42)} : c));
       window.dispatchEvent(new Event("copilot:threads-changed"));
     } catch (cause) {
       if (request.signal.aborted) return;
@@ -271,6 +406,8 @@ function ChatWorkspace() {
   }
 
   async function decide(proposal: CopilotProposal, approve: boolean) {
+    if (loadingConversation) return;
+    if (conversationId) forgetHistory(conversationId);
     setResolving(proposal.id);
     try {
       const result = await resolveCopilotProposal(proposal.id,approve);
@@ -285,7 +422,26 @@ function ChatWorkspace() {
       <div className="chat-header-actions"><button type="button" className="subtle-button" onClick={startNew}><Plus size={14}/><span>New chat</span></button><Link href="/applications" className="dark-button">Tracker <ArrowUp size={13} className="rotate-45"/></Link></div>
     </header>
     <div className="chat-history" ref={scroll} aria-live="polite"><div className="chat-column">
-      {messages.length === 0 ? <div className="chat-welcome"><div className="welcome-mark"><Sparkles size={17}/></div><h1>What can I help you with?</h1><p>Find jobs that fit, get your application ready, or work through what comes next.</p><div className="welcome-actions">{actions.map(({label,prompt,icon:Icon})=><button type="button" key={label} onClick={()=>void send(prompt)}><Icon size={15}/>{label}</button>)}</div></div> : messages.map((m)=><article key={m.id} className={`chat-message ${m.role}`}>
+      {nextOffset != null && !loadingConversation && (
+        <button type="button" className="subtle-button load-older-messages" disabled={loadingOlder || busy} onClick={() => void loadOlder()}>
+          {loadingOlder ? "Loading older messages…" : "Load older messages"}
+        </button>
+      )}
+      {loadingConversation && messages.length === 0 ? (
+        <div className="chat-reply-loading conversation-loading" role="status">
+          <span className="search-pixel-loader" aria-hidden="true">{Array.from({ length: 9 }, (_, index) => <i key={index} />)}</span>
+          <span>Opening conversation…</span>
+        </div>
+      ) : historyError ? (
+        <div className="chat-welcome">
+          <p role="alert">{historyError}</p>
+          <button className="subtle-button" type="button" onClick={() => {
+            setHistoryError("");
+            setLoadingConversation(true);
+            setHistoryAttempt(attempt => attempt + 1);
+          }}>Retry</button>
+        </div>
+      ) : messages.length === 0 ? <div className="chat-welcome"><div className="welcome-mark"><Sparkles size={17}/></div><h1>What can I help you with?</h1><p>Find jobs that fit, get your application ready, or work through what comes next.</p><div className="welcome-actions">{actions.map(({label,prompt,icon:Icon})=><button type="button" key={label} onClick={()=>void send(prompt)}><Icon size={15}/>{label}</button>)}</div></div> : messages.map((m)=><article key={m.id} className={`chat-message ${m.role}`}>
         {m.role==="user" ? <div className="user-bubble">{m.content}</div> : <div className="assistant-message">
           {m.job_match_id && jobs.find(j=>j.id===m.job_match_id) && <Link href={`/jobs/${m.job_match_id}`} className="inline-job-card"><div className="job-card-avatar">{jobs.find(j=>j.id===m.job_match_id)?.company.slice(0,1)}</div><div><strong>{jobs.find(j=>j.id===m.job_match_id)?.company}</strong><span>{jobs.find(j=>j.id===m.job_match_id)?.title}</span></div><span className="job-card-score">{jobs.find(j=>j.id===m.job_match_id)?.match_score}%</span></Link>}
           <AgentTrace steps={visibleActivity(m.trace)} working={busy && m===messages[messages.length-1]} />
@@ -301,7 +457,7 @@ function ChatWorkspace() {
                 : <button type="button" className="subtle-button" onClick={() => editor.current?.focus()}>Reply in chat</button>}
             </div>}
           </section>}
-          {m.proposal?.action==="find_jobs"&&<SearchCard proposal={m.proposal} run={m.proposal.payload.run_id?searchRuns[m.proposal.payload.run_id]:undefined} jobs={jobs} resolving={resolving===m.proposal.id} onDecision={approve=>void decide(m.proposal!,approve)} onOpenSearch={()=>{setPanelJob(null);setPanelSearch(m.proposal!)}} onOpenJob={id=>{setPanelSearch(null);setPanelJob(id)}}/>}
+          {m.proposal?.action==="find_jobs"&&<SearchCard proposal={m.proposal} run={m.proposal.payload.run_id?searchRuns[m.proposal.payload.run_id]:undefined} resolving={resolving===m.proposal.id} onDecision={approve=>void decide(m.proposal!,approve)} onOpenSearch={()=>{setPanelJob(null);setPanelSearch(m.proposal!)}} onOpenJob={job=>{setJobs(items=>[job,...items.filter(item=>item.id!==job.id)]);setPanelSearch(null);setPanelJob(job.id)}}/>}
           {m.proposal&&m.proposal.action!=="find_jobs"&&<div className="approval-card"><div><span>Review this action</span><strong>{m.proposal.detail || (m.proposal.action==="set_status" ? `Move to ${m.proposal.payload.status}` : "Save application answer")}</strong></div>{m.proposal.action==="save_answer" && <p>{m.proposal.payload.answer}</p>}<div className="approval-footer">{m.outcome ? <span><Check size={14}/>{m.outcome}</span> : <><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,true)} className="dark-button">{resolving===m.proposal.id?"Saving…":"Approve"}</button><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,false)} className="subtle-button">Decline</button></>}</div></div>}
           {m.content && <button type="button" className="copy-answer" onClick={async()=>{await navigator.clipboard.writeText(m.content);setCopied(m.id);setTimeout(()=>setCopied(null),1200)}}>{copied===m.id?<Check size={13}/>:<Copy size={13}/>} {copied===m.id?"Copied":"Copy"}</button>}
         </div>}
@@ -310,10 +466,10 @@ function ChatWorkspace() {
     <div className="composer-zone"><div className="composer-column">
       {error && <div className="chat-error" role="alert">{error}<button type="button" aria-label="Dismiss" onClick={()=>setError("")}><X size={14}/></button></div>}
       {attachOpen && <form className="attach-popover" onSubmit={(e)=>{e.preventDefault();if(attachUrl.trim()){void send(`Import and analyze this job link for me: ${attachUrl.trim()}`);setAttachOpen(false);setAttachUrl("")}}}><input type="url" value={attachUrl} onChange={(e)=>setAttachUrl(e.target.value)} placeholder="Paste a job URL" required/><button type="submit">Import</button></form>}
-      <form className="chat-composer" onSubmit={(e)=>{e.preventDefault();void send(input)}}><div className="composer-input-row"><textarea ref={editor} value={input} onChange={(e)=>setInput(e.target.value)} onKeyDown={(e)=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();void send(input)}}} placeholder="Message JobCopilot" aria-label="Message JobCopilot" rows={1}/><button className="send-button" type="submit" disabled={busy||!input.trim()} aria-label="Send message">{busy?<LoaderCircle className="spin" size={18}/>:<ArrowUp size={18}/>}</button></div><div className="composer-tools"><Link href="/settings"><SlidersHorizontal size={15}/>Your search</Link><div><div className="actions-anchor"><button type="button" className="tool-button" onClick={()=>setActionsOpen(!actionsOpen)}><Sparkles size={15}/>Actions</button>{actionsOpen && <div className="actions-menu">{actions.map(({label,prompt,icon:Icon})=><button type="button" key={label} onClick={()=>void send(prompt)}><Icon size={16}/>{label}</button>)}</div>}</div><button type="button" className="tool-button" onClick={()=>setAttachOpen(!attachOpen)}><Paperclip size={15}/>Attach</button></div></div></form>
+      <form className="chat-composer" onSubmit={(e)=>{e.preventDefault();void send(input)}}><div className="composer-input-row"><textarea ref={editor} value={input} onChange={(e)=>setInput(e.target.value)} onKeyDown={(e)=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();void send(input)}}} placeholder="Message JobCopilot" aria-label="Message JobCopilot" rows={1}/><button className="send-button" type="submit" disabled={busy || loadingConversation || Boolean(historyError) || !input.trim()} aria-label="Send message">{busy?<LoaderCircle className="spin" size={18}/>:<ArrowUp size={18}/>}</button></div><div className="composer-tools"><Link href="/settings"><SlidersHorizontal size={15}/>Your search</Link><div><div className="actions-anchor"><button type="button" className="tool-button" onClick={()=>setActionsOpen(!actionsOpen)}><Sparkles size={15}/>Actions</button>{actionsOpen && <div className="actions-menu">{actions.map(({label,prompt,icon:Icon})=><button type="button" key={label} onClick={()=>void send(prompt)}><Icon size={16}/>{label}</button>)}</div>}</div><button type="button" className="tool-button" onClick={()=>setAttachOpen(!attachOpen)}><Paperclip size={15}/>Attach</button></div></div></form>
     </div></div>
     {(panelSearch||selectedJob)&&<aside className="copilot-side-panel" aria-label={panelSearch?"Search preferences":"Role details"}>
-      <div className="side-panel-header"><div><span className="auth-kicker">{panelSearch?"REVIEW THE SEARCH":"YOUR PICK"}</span><h2>{panelSearch?"Search preferences":selectedJob?.title}</h2></div><button type="button" className="icon-button" aria-label="Close panel" onClick={()=>{setPanelSearch(null);setPanelJob(null)}}><X size={16}/></button></div>
+      <div className="side-panel-header"><div><span className="auth-kicker">{panelSearch?"REVIEW THE SEARCH":"MATCHING JOB"}</span><h2>{panelSearch?"Search preferences":selectedJob?.title}</h2></div><button type="button" className="icon-button" aria-label="Close panel" onClick={()=>{setPanelSearch(null);setPanelJob(null)}}><X size={16}/></button></div>
       <div className="side-panel-body">{panelSearch?<><p className="panel-intro">These are the saved preferences this search will use. Opening this panel does not change them.</p><div className="side-detail"><span>Target roles</span><strong>{panelSearch.payload.target_roles?.join(", ")||"None saved"}</strong></div><div className="side-detail"><span>Locations</span><strong>{panelSearch.payload.preferred_locations?.join(", ")||"Any location"}</strong></div><div className="side-detail"><span>Experience</span><strong>{panelSearch.payload.years_experience||0} years</strong></div><div className="side-detail"><span>Minimum compensation</span><strong>{panelSearch.payload.min_compensation||"No minimum saved"}</strong></div><Link href="/settings" className="subtle-button">Edit saved preferences <ArrowUpRight size={14}/></Link></>:selectedJob&&<><div className="side-company"><span className="job-card-avatar">{selectedJob.company.slice(0,1)}</span><div><strong>{selectedJob.company}</strong><small>{selectedJob.source_ats} · {selectedJob.compensation||"Pay not listed"}</small></div><span className="score-pill">{selectedJob.match_score}% match</span></div><section><h3>Why it fits</h3><p>{selectedJob.why_match||selectedJob.summary||"Review the role to assess the fit."}</p></section>{selectedJob.missing_keywords?.length>0&&<section><h3>Worth checking</h3><p>These requirements are not clearly shown in your resume.</p><div className="chip-list">{selectedJob.missing_keywords.map(k=><span className="chip" key={k}>{k}</span>)}</div></section>}<section><h3>Role summary</h3><div className="assistant-prose"><ReactMarkdown remarkPlugins={[remarkGfm]}>{selectedJob.jd_markdown?.slice(0,2400)||"No description was captured."}</ReactMarkdown></div></section><div className="side-panel-actions"><Link href={`/jobs/${selectedJob.id}`} className="subtle-button">Open workspace</Link><a href={selectedJob.url} target="_blank" rel="noopener noreferrer" className="dark-button">Apply on employer site <ArrowUpRight size={13}/></a></div></>}
       </div>
     </aside>}
@@ -322,7 +478,21 @@ function ChatWorkspace() {
 
 function ConversationRoute() {
   const params = useSearchParams();
-  return <ChatWorkspace key={params.toString()} />;
+  const [history, setHistory] = useState<Record<string, CachedHistory>>({});
+  const rememberHistory = useCallback((key: string, page: HistoryPage) => {
+    const entry = { ...page, loadedAt: Date.now() };
+    setHistory(previous => {
+      const entries = Object.entries(previous).filter(([id]) => id !== key);
+      return Object.fromEntries([[key, entry] as const, ...entries].slice(0, 8));
+    });
+  }, []);
+  const forgetHistory = useCallback((id: string) => {
+    setHistory(previous => Object.fromEntries(
+      Object.entries(previous).filter(([, page]) => page.conversation.id !== id),
+    ));
+  }, []);
+  const cached = params.has("new") || params.has("job") ? undefined : history[params.get("conversation") ?? "default"];
+  return <ChatWorkspace key={params.toString()} cached={cached} rememberHistory={rememberHistory} forgetHistory={forgetHistory} />;
 }
 
 export default function CopilotPage(){return <Suspense fallback={<div className="workspace-loading">Opening conversation…</div>}><ConversationRoute/></Suspense>}

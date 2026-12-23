@@ -310,28 +310,37 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     def _run_tavily() -> list[str]:
         urls: list[str] = []
         if not keys.tavily_api_key:
-            _emit(config, {"step": "discover", "status": "warning", "message": "Tavily API key not configured. Add it in Settings."})
+            _emit(config, {"step": "discover", "provider": "tavily", "status": "warning",
+                           "message": "Tavily skipped: no saved key."})
+            return urls
+        if not queries:
+            _emit(config, {"step": "discover", "provider": "tavily", "status": "warning",
+                           "message": "Tavily skipped: no search queries were generated."})
             return urls
         tavily = TavilyClient(api_key=keys.tavily_api_key)
+        succeeded = 0
+        failed = 0
+        _emit(config, {"step": "discover", "provider": "tavily", "status": "thinking",
+                       "message": "Searching Tavily."})
         for query in queries[:4]:
-            _emit(config, {
-                "step": "discover",
-                "status": "thinking",
-                "message": f"Tavily search (basic): {query}",
-            })
             try:
                 res = tavily.search(query=query, max_results=4, search_depth="basic", days=14)
+                succeeded += 1
                 for item in res.get("results", []):
                     u = item.get("url", "").strip()
                     if u and not _is_generic_listing_url(u):
                         urls.append(u)
             except Exception as exc:
+                failed += 1
                 logger.error("Tavily search failed for query %s: %s", query, exc)
-                _emit(config, {
-                    "step": "discover",
-                    "status": "warning",
-                    "message": f"Tavily search error: {exc}",
-                })
+        if succeeded:
+            count = len(set(urls))
+            failures = f" ({failed} of {succeeded + failed} requests failed)" if failed else ""
+            message = f"Tavily returned {count} potential posting{'s' if count != 1 else ''}{failures}."
+        else:
+            message = "Tavily search failed. Check your saved key and Tavily usage."
+        _emit(config, {"step": "discover", "provider": "tavily", "status": "done" if succeeded else "error",
+                       "message": message})
         return urls
 
     def _run_linkedin() -> list[dict]:
@@ -384,16 +393,18 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
             seen.add(url)
             discovered_urls.append(url)
 
+    attributed_urls: set[str] = set()
     for post in li_posts + x_posts:
         apply_urls = [u for u in (post.get("apply_urls") or []) if not _is_generic_listing_url(u)]
-        target_url = next((u for u in apply_urls if u not in seen), None) or post["post_url"]
-        if target_url in seen or _is_generic_listing_url(target_url):
+        target_url = next((u for u in apply_urls if u not in existing_urls), None) or post["post_url"]
+        if target_url in existing_urls or target_url in attributed_urls or _is_generic_listing_url(target_url):
             continue
+        if apply_urls and target_url == apply_urls[0] and target_url not in seen:
+            discovered_urls.append(target_url)
         seen.add(target_url)
+        attributed_urls.add(target_url)
         post["target_url"] = target_url
         social_posts.append(post)
-        if apply_urls and target_url == apply_urls[0]:
-            discovered_urls.append(target_url)
 
     selected = discovered_urls[:6]
     _emit(config, {
@@ -453,6 +464,8 @@ def extract_jds(state: PipelineState, config: RunnableConfig) -> dict:
                 "source_ats": _detect_ats(t_url),
                 "jd_markdown": post["text"][:12000],
             }
+        if post["post_url"] != t_url:
+            extracted_by_url[t_url]["discovery_source_url"] = post["post_url"]
 
     extracted = list(extracted_by_url.values())
     _emit(config, {
@@ -804,6 +817,8 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
             "summary": analysis.summary,
             "status": "new",
         }
+        if job.get("discovery_source_url"):
+            insert_payload["discovery_source_url"] = job["discovery_source_url"]
 
         try:
             existing_job_rows = (

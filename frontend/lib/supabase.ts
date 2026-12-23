@@ -31,6 +31,7 @@ export interface JobMatch {
   user_id: string;
   url: string;
   source_ats: "greenhouse" | "lever" | "ashby" | "other";
+  discovery_source_url?: string | null;
   company: string;
   title: string;
   compensation: string;
