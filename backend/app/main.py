@@ -12,8 +12,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlencode, urlparse
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from postgrest.exceptions import APIError
 from pydantic import BaseModel, Field
 
@@ -104,6 +106,17 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def redact_key_validation_errors(request: Request, exc: RequestValidationError):
+    if request.url.path == "/api/keys" or request.url.path.startswith("/api/keys/"):
+        return JSONResponse(
+            status_code=422,
+            content={"detail": "Invalid connection fields. Check the selected provider and field lengths."},
+        )
+    return await request_validation_exception_handler(request, exc)
+
 
 
 def _normalize_origin(raw: str) -> str:
@@ -2475,7 +2488,11 @@ def get_kb_resume_builder_suggestions(
 @app.get("/api/keys")
 def read_user_api_keys(user_id: str = Depends(get_current_user_id)):
     """Return masked status of user's stored BYOK API keys and permanent digest schedule."""
-    return get_user_keys_status(user_id)
+    try:
+        return get_user_keys_status(user_id)
+    except Exception as exc:
+        logger.warning("Stored API key status unavailable (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Could not load saved connection settings. Try again.") from exc
 
 
 @app.put("/api/keys")
@@ -2488,6 +2505,9 @@ def save_user_api_keys(
         return upsert_user_keys(user_id, payload.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("Credential storage update failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Could not save this connection. Try again.") from exc
 
 
 class GroqModelsLookupRequest(BaseModel):
@@ -2543,12 +2563,12 @@ def verify_user_api_key(
         return test_provider_key(
             user_id=user_id,
             provider=payload.provider,
-            overrides=payload.model_dump(),
+            overrides=payload.model_dump(exclude={"test_to_email"}),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        logger.warning("Key verification error (%s): %s", payload.provider, exc)
+        logger.warning("Key verification error (%s, %s)", payload.provider, type(exc).__name__)
         return {
             "ok": False,
             "provider": payload.provider,

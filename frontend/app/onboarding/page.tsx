@@ -331,7 +331,7 @@ export default function OnboardingPage() {
             loadModelsForKey("");
           }
         })
-        .catch(() => {});
+        .catch((err: Error) => setError(err.message));
 
       getMasterResume()
         .then((res) => {
@@ -404,6 +404,34 @@ export default function OnboardingPage() {
     });
   }
 
+  function connectionFields(targetStep: number): UserKeysUpdatePayload {
+    const payload: UserKeysUpdatePayload = {};
+    if (targetStep === 2) {
+      if (groqKey.trim()) payload.groq_api_key = groqKey.trim();
+      if (groqModel.trim()) payload.groq_model = groqModel.trim();
+    }
+    if (targetStep === 3 && apifyToken.trim()) payload.apify_api_token = apifyToken.trim();
+    if (targetStep === 4 && tavilyKey.trim()) payload.tavily_api_key = tavilyKey.trim();
+    if (targetStep === 5 && voyageKey.trim()) payload.voyage_api_key = voyageKey.trim();
+    if (targetStep === 6) {
+      if (upstashUrl.trim()) payload.upstash_vector_rest_url = upstashUrl.trim();
+      if (upstashToken.trim()) payload.upstash_vector_rest_token = upstashToken.trim();
+    }
+    if (targetStep === 7) {
+      if (resendKey.trim() || keyStatus?.keys.resend_api_key.configured) payload.email_provider = "resend";
+      if (resendKey.trim()) payload.resend_api_key = resendKey.trim();
+      if (fromEmail.trim()) payload.from_email = fromEmail.trim();
+    }
+    if (targetStep === 8) {
+      if (s3EndpointUrl.trim()) payload.s3_endpoint_url = s3EndpointUrl.trim();
+      if (s3Bucket.trim()) payload.s3_bucket = s3Bucket.trim();
+      if (s3Region.trim() && (s3EndpointUrl.trim() || keyStatus?.s3_endpoint_url)) payload.s3_region = s3Region.trim();
+      if (s3AccessKeyId.trim()) payload.s3_access_key_id = s3AccessKeyId.trim();
+      if (s3SecretAccessKey.trim()) payload.s3_secret_access_key = s3SecretAccessKey.trim();
+    }
+    return payload;
+  }
+
   async function handleTestStepApi(targetStep: number) {
     const providerMap: Record<number, KeyTestProvider> = {
       2: "groq",
@@ -422,22 +450,8 @@ export default function OnboardingPage() {
     setError(null);
     try {
       const res = await testUserKey({
+        ...connectionFields(targetStep),
         provider,
-        groq_api_key: groqKey.trim() || undefined,
-        groq_model: groqModel.trim() || undefined,
-        apify_api_token: apifyToken.trim() || undefined,
-        tavily_api_key: tavilyKey.trim() || undefined,
-        voyage_api_key: voyageKey.trim() || undefined,
-        upstash_vector_rest_url: upstashUrl.trim() || undefined,
-        upstash_vector_rest_token: upstashToken.trim() || undefined,
-        resend_api_key: resendKey.trim() || undefined,
-        from_email: fromEmail.trim() || undefined,
-        test_to_email: userEmail || undefined,
-        s3_endpoint_url: s3EndpointUrl.trim() || undefined,
-        s3_bucket: s3Bucket.trim() || undefined,
-        s3_region: s3Region.trim() || "auto",
-        s3_access_key_id: s3AccessKeyId.trim() || undefined,
-        s3_secret_access_key: s3SecretAccessKey.trim() || undefined,
       });
 
       if ((verificationRevisions.current[targetStep] ?? 0) !== revision) return;
@@ -549,30 +563,7 @@ export default function OnboardingPage() {
 
     if (step >= 2 && step <= 8) {
       if (!skipCurrent) {
-        const payload: UserKeysUpdatePayload = {};
-        if (step === 2) {
-          if (groqKey.trim()) payload.groq_api_key = groqKey.trim();
-          if (groqModel.trim()) payload.groq_model = groqModel.trim();
-        }
-        if (step === 3 && apifyToken.trim()) payload.apify_api_token = apifyToken.trim();
-        if (step === 4 && tavilyKey.trim()) payload.tavily_api_key = tavilyKey.trim();
-        if (step === 5 && voyageKey.trim()) payload.voyage_api_key = voyageKey.trim();
-        if (step === 6) {
-          if (upstashUrl.trim()) payload.upstash_vector_rest_url = upstashUrl.trim();
-          if (upstashToken.trim()) payload.upstash_vector_rest_token = upstashToken.trim();
-        }
-        if (step === 7) {
-          payload.email_provider = "resend";
-          if (resendKey.trim()) payload.resend_api_key = resendKey.trim();
-          if (fromEmail.trim()) payload.from_email = fromEmail.trim();
-        }
-        if (step === 8) {
-          if (s3EndpointUrl.trim()) payload.s3_endpoint_url = s3EndpointUrl.trim();
-          if (s3Bucket.trim()) payload.s3_bucket = s3Bucket.trim();
-          if (s3Region.trim()) payload.s3_region = s3Region.trim();
-          if (s3AccessKeyId.trim()) payload.s3_access_key_id = s3AccessKeyId.trim();
-          if (s3SecretAccessKey.trim()) payload.s3_secret_access_key = s3SecretAccessKey.trim();
-        }
+        const payload = connectionFields(step);
 
         if (Object.keys(payload).length > 0) {
           setLoading(true);
@@ -591,6 +582,17 @@ export default function OnboardingPage() {
           setLoading(false);
         }
       }
+      if (step === 2) setGroqKey("");
+      if (step === 3) setApifyToken("");
+      if (step === 4) setTavilyKey("");
+      if (step === 5) setVoyageKey("");
+      if (step === 6) setUpstashToken("");
+      if (step === 7) setResendKey("");
+      if (step === 8) {
+        setS3AccessKeyId("");
+        setS3SecretAccessKey("");
+      }
+      if (skipCurrent) clearStepTestResult(step);
       setStep((s) => Math.min(TOTAL_STEPS, s + 1));
       return;
     }
@@ -1119,6 +1121,7 @@ export default function OnboardingPage() {
                           id="onboarding-groq-key"
                           name="groqKey"
                           type={showSecret ? "text" : "password"}
+                          autoComplete="new-password"
                           value={groqKey}
                           onChange={(e) => {
                             setGroqKey(e.target.value);
@@ -1280,6 +1283,7 @@ export default function OnboardingPage() {
                         id="onboarding-apify-key"
                         name="apifyToken"
                         type={showSecret ? "text" : "password"}
+                          autoComplete="new-password"
                         value={apifyToken}
                         onChange={(e) => {
                           setApifyToken(e.target.value);
@@ -1319,6 +1323,7 @@ export default function OnboardingPage() {
                         id="onboarding-tavily-key"
                         name="tavilyKey"
                         type={showSecret ? "text" : "password"}
+                          autoComplete="new-password"
                         value={tavilyKey}
                         onChange={(e) => {
                           setTavilyKey(e.target.value);
@@ -1358,6 +1363,7 @@ export default function OnboardingPage() {
                         id="onboarding-voyage-key"
                         name="voyageKey"
                         type={showSecret ? "text" : "password"}
+                          autoComplete="new-password"
                         value={voyageKey}
                         onChange={(e) => {
                           setVoyageKey(e.target.value);
@@ -1418,6 +1424,7 @@ export default function OnboardingPage() {
                           id="onboarding-upstash-token"
                           name="upstashToken"
                           type={showSecret ? "text" : "password"}
+                          autoComplete="new-password"
                           value={upstashToken}
                           onChange={(e) => {
                             setUpstashToken(e.target.value);
@@ -1459,6 +1466,7 @@ export default function OnboardingPage() {
                           id="onboarding-resend-key"
                           name="resendKey"
                           type={showSecret ? "text" : "password"}
+                          autoComplete="new-password"
                           value={resendKey}
                           onChange={(e) => {
                             setResendKey(e.target.value);
@@ -1667,13 +1675,15 @@ export default function OnboardingPage() {
                         Verify This API Key
                       </p>
                       <p className="text-[11px] text-originSubtle">
-                        Run a quick live check to confirm this key works before continuing.
+                        {step === 7
+                          ? "Sending-only keys may send a test email to your account."
+                          : "Check the connection using the entered credentials or your saved credentials."}
                       </p>
                     </div>
                     <button
                       type="button"
                       onClick={() => handleTestStepApi(step)}
-                      disabled={testingStep === step}
+                      disabled={loading || testingStep !== null}
                       className="origin-pill inline-flex min-h-[40px] items-center gap-2 rounded-full border border-originDeep/30 bg-originCanvas px-4 text-xs font-semibold text-originDeep hover:border-originDeep disabled:opacity-50"
                     >
                       {testingStep === step ? (
