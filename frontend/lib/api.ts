@@ -185,11 +185,11 @@ export async function recordApplicationOutcome(
 
 export async function streamWorkspaceCopilot(
   message: string, jobId: string | null, conversationId: string,
-  onEvent: (event: CopilotEvent) => void
+  onEvent: (event: CopilotEvent) => void, signal?: AbortSignal,
 ): Promise<void> {
   const headers = await getAuthHeaders();
   const response = await fetch(`${BACKEND_URL}/api/copilot/stream`, {
-    method: "POST", headers, body: JSON.stringify({message, job_match_id: jobId, conversation_id: conversationId}),
+    method: "POST", headers, signal, body: JSON.stringify({message, job_match_id: jobId, conversation_id: conversationId}),
   });
   if (!response.ok) throw new Error(_extractErrorMessage(await response.text(), response.status));
   let completed = false;

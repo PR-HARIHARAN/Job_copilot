@@ -78,7 +78,8 @@ def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
         jobs.extend(extra)
     prior = (db.table("copilot_messages").select("role,content,job_match_id,artifact_refs")
              .eq("user_id", uid).eq("conversation_id", state.conversation_id)
-             .order("created_at", desc=True).limit(6).execute().data or [])
+             .order("created_at", desc=True).order("sequence", desc=True).order("id", desc=True)
+             .limit(6).execute().data or [])
     prior = [
         {
             "role": row["role"],

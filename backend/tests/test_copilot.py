@@ -31,6 +31,38 @@ def test_delete_chat_filters_by_conversation_and_owner(owned):
     ]
 
 
+def test_conversation_history_returns_recent_messages_in_turn_order():
+    from app.main import list_conversation_messages
+
+    conversation_id = uuid4()
+    db = MagicMock()
+    owner_query, history_query, proposal_query = MagicMock(), MagicMock(), MagicMock()
+    db.table.side_effect = {
+        "copilot_conversations": owner_query,
+        "copilot_messages": history_query,
+        "copilot_proposals": proposal_query,
+    }.__getitem__
+    for query in (owner_query, history_query, proposal_query):
+        for method in ("select", "eq", "order", "limit", "in_"):
+            getattr(query, method).return_value = query
+    owner_query.execute.return_value.data = [{"id": str(conversation_id)}]
+    history_query.execute.return_value.data = [
+        {"role": "assistant", "proposal_id": "latest"},
+        {"role": "user", "proposal_id": None},
+    ]
+    proposal_query.execute.return_value.data = [{"id": "latest", "status": "applied"}]
+    with patch("app.main.get_supabase", return_value=db):
+        messages = list_conversation_messages(conversation_id, "owner")["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+    assert messages[-1]["proposal"]["status"] == "applied"
+    assert history_query.order.call_args_list == [
+        (("created_at",), {"desc": True}),
+        (("sequence",), {"desc": True}),
+        (("id",), {"desc": True}),
+    ]
+    proposal_query.in_.assert_called_once_with("id", ["latest"])
+
+
 def test_target_resolution_requires_confident_owned_match():
     jobs = [{"id": "owned", "company": "Acme", "title": "Engineer"}]
     assert resolve_target(Decision(job_match_id="owned", target_confident=True), jobs) == "owned"
@@ -134,7 +166,9 @@ def test_model_tool_routes_openers_to_text_only(message, intent):
 
     db = MagicMock()
     db.table.return_value.select.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value.data = []
-    db.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+    history_query = db.table.return_value.select.return_value.eq.return_value.eq.return_value
+    history_query.order.return_value = history_query
+    history_query.limit.return_value.execute.return_value.data = []
     with (
         patch.object(copilot, "get_supabase", return_value=db),
         patch.object(copilot, "get_effective_keys", return_value=SimpleNamespace(groq_api_key="gsk_fixture")),

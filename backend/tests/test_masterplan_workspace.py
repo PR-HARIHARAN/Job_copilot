@@ -99,14 +99,16 @@ def test_find_jobs_requires_review_before_enqueue():
     client = TestClient(app)
     app.dependency_overrides[get_current_user_id] = lambda: "u-search"
     try:
-        with patch("app.main.get_supabase", return_value=db), patch(
-            "app.main.enqueue_or_get_run", return_value=({"id": str(uuid.uuid4())}, True)
-        ) as enqueue:
+        run_id = str(uuid.uuid4())
+        db.rpc.return_value.execute.return_value.data = {"status": "applied", "run_id": run_id}
+        with patch("app.main.get_supabase", return_value=db), patch("app.main.enqueue_or_get_run") as enqueue:
             response = client.post(f"/api/copilot/proposals/{proposal_id}/resolve", json={"approve": True})
         assert response.status_code == 200
-        assert response.json()["result"]["status"] == "applied"
-        assert enqueue.call_args.kwargs["payload"]["profile_override"]["target_roles"] == ["AI Engineer"]
-        assert enqueue.call_args.kwargs["payload"]["send_digest"] is False
+        assert response.json()["result"] == {"status": "applied", "run_id": run_id}
+        db.rpc.assert_called_once_with("resolve_search_proposal", {
+            "p_proposal_id": str(proposal_id), "p_user_id": "u-search", "p_approve": True,
+        })
+        enqueue.assert_not_called()
     finally:
         app.dependency_overrides.clear()
 

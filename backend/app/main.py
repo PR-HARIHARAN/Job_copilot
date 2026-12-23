@@ -14,6 +14,7 @@ from urllib.parse import urlencode, urlparse
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from postgrest.exceptions import APIError
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
@@ -1706,12 +1707,17 @@ def list_conversation_messages(conversation_id: uuid.UUID, user_id: str = Depend
            .eq("id", str(conversation_id)).limit(1).execute().data or [])
     if not own:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    rows = (db.table("copilot_messages").select("role,content,proposal_id,activity,job_match_id,artifact_refs")
+    newest = (db.table("copilot_messages").select("role,content,proposal_id,activity,job_match_id,artifact_refs")
             .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
-            .order("created_at", desc=False).limit(100).execute().data or [])
-    proposals = (db.table("copilot_proposals").select("id,job_match_id,action,payload,status,expires_at")
-                 .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
-                 .limit(100).execute().data or [])
+            .order("created_at", desc=True).order("sequence", desc=True).order("id", desc=True)
+            .limit(100).execute().data or [])
+    rows = list(reversed(newest))
+    proposal_ids = sorted({row["proposal_id"] for row in rows if row.get("proposal_id")})
+    proposals = []
+    if proposal_ids:
+        proposals = (db.table("copilot_proposals").select("id,job_match_id,action,payload,status,expires_at")
+                     .eq("user_id", user_id).eq("conversation_id", str(conversation_id))
+                     .in_("id", proposal_ids).execute().data or [])
     by_id = {row["id"]: row for row in proposals}
     for row in rows:
         if row.get("proposal_id") in by_id:
@@ -2177,27 +2183,15 @@ def resolve_copilot_proposal(
         raise HTTPException(status_code=404, detail="Proposal not found.")
     proposal = rows[0]
     if proposal["action"] == "find_jobs":
-        expires_at = datetime.fromisoformat(proposal["expires_at"].replace("Z", "+00:00"))
-        if proposal["status"] != "pending" or expires_at <= datetime.now(timezone.utc):
-            raise HTTPException(status_code=409, detail="Search plan expired or already resolved.")
-        if payload.approve:
-            filters = proposal["payload"] or {}
-            run, _ = enqueue_or_get_run(
-                user_id=user_id, workflow_type="daily_pipeline",
-                payload={"channels": ["tavily", "linkedin", "x"], "profile_override": filters,
-                         "send_digest": False},
-                idempotency_key=f"search-plan:{proposal_id}", trigger_source="user",
-            )
-            updated_payload = {**filters, "run_id": run["id"]}
-        else:
-            updated_payload = proposal["payload"] or {}
-        updated = (db.table("copilot_proposals")
-                   .update({"status": "applied" if payload.approve else "rejected", "payload": updated_payload})
-                   .eq("id", str(proposal_id)).eq("user_id", user_id).eq("status", "pending")
-                   .execute().data or [])
-        if not updated:
-            raise HTTPException(status_code=409, detail="Search plan already resolved.")
-        return {"result": {"status": updated[0]["status"], "run_id": updated_payload.get("run_id")}}
+        try:
+            result = db.rpc("resolve_search_proposal", {
+                "p_proposal_id": str(proposal_id), "p_user_id": user_id, "p_approve": payload.approve,
+            }).execute()
+        except APIError as exc:
+            if exc.code == "P0001":
+                raise HTTPException(status_code=409, detail="Search plan expired or already resolved.") from exc
+            raise
+        return {"result": result.data}
     try:
         result = db.rpc("resolve_copilot_proposal", {
             "proposal_id": str(proposal_id), "owner_id": user_id, "approve": payload.approve,

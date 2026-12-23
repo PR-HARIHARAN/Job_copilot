@@ -113,11 +113,16 @@ function ChatWorkspace() {
   const scroll = useRef<HTMLDivElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
   const active = useRef<string | null>(null);
+  const turn = useRef<AbortController | null>(null);
+  const [loadingConversation, setLoadingConversation] = useState(!newRequested && !requestedJob);
+
+  useEffect(() => () => turn.current?.abort(), []);
 
   useEffect(() => {
     function onDeleted(event: Event) {
       const id = (event as CustomEvent<string>).detail;
       if (active.current !== id && requestedConversation !== id) return;
+      turn.current?.abort();
       active.current = null;
       setConversationId(null);
       setJobId(null);
@@ -157,9 +162,12 @@ function ChatWorkspace() {
       const list = workspace.conversations || [];
       setConversations(list);
       if (newRequested || requestedJob) return;
-      const target = list.find((c) => c.id === requestedConversation) || workspace.default_conversation || list[0];
-      if (target) void openConversation(target);
-    }).catch((cause) => { if (live) setError((cause as Error).message); });
+      const target = requestedConversation
+        ? list.find(c => c.id === requestedConversation)
+        : workspace.default_conversation || list[0];
+      return target ? openConversation(target) : undefined;
+    }).catch((cause) => { if (live) setError((cause as Error).message); })
+      .finally(() => { if (live) setLoadingConversation(false); });
     apiFetch<{ jobs: JobMatch[] }>("/api/jobs?limit=100&include_jd=true").then((r) => { if (live) setJobs(r.jobs || []); }).catch(() => {});
     return () => { live = false; };
   }, [newRequested, requestedConversation, requestedJob, openConversation]);
@@ -201,11 +209,25 @@ function ChatWorkspace() {
     return () => { live = false; window.clearTimeout(timer); };
   }, [searchRunIds]);
 
-  function startNew() { active.current = null; setConversationId(null); setJobId(null); setMessages([]); setInput(""); setError(""); editor.current?.focus(); }
+  function startNew() {
+    turn.current?.abort();
+    active.current = null;
+    setConversationId(null);
+    setJobId(null);
+    setMessages([]);
+    setInput("");
+    setError("");
+    setPanelJob(null);
+    setPanelSearch(null);
+    if (!newRequested) router.push("/copilot?new=1");
+    editor.current?.focus();
+  }
 
   async function send(raw: string) {
     const content = raw.trim();
-    if (!content || busy) return;
+    if (!content || loadingConversation || turn.current) return;
+    const request = new AbortController();
+    turn.current = request;
     setBusy(true); setError(""); setInput(""); setActionsOpen(false);
     const replyId = crypto.randomUUID();
     const startedAt = performance.now();
@@ -213,13 +235,14 @@ function ChatWorkspace() {
     try {
       let id = conversationId;
       if (!id) {
-        const created = await apiFetch<{ conversation: Conversation }>("/api/copilot/conversations",{method:"POST",body:JSON.stringify({job_match_id:jobId})});
+        const created = await apiFetch<{ conversation: Conversation }>("/api/copilot/conversations",{method:"POST",signal:request.signal,body:JSON.stringify({job_match_id:jobId})});
+        if (request.signal.aborted) return;
         id = created.conversation.id;
         active.current = id; setConversationId(id);
         setConversations((list)=>[created.conversation,...list]);
       }
       await streamWorkspaceCopilot(content,jobId,id,(event:CopilotEvent)=>{
-        if (active.current !== id) return;
+        if (request.signal.aborted || active.current !== id) return;
         if (event.type === "focus" && event.job_match_id) setJobId(event.job_match_id);
         setMessages((list)=>list.map((m)=>m.id===replyId ? {
           ...m,
@@ -229,16 +252,22 @@ function ChatWorkspace() {
           clarification: event.type === "clarification" ? event.request : m.clarification,
           trace: recordActivity(m.trace || [], event),
         }:m));
-      });
+      }, request.signal);
       setConversations((list)=>list.map((c)=>c.id===id ? {...c,updated_at:new Date().toISOString(),title:c.title || content.slice(0,42)} : c));
       window.dispatchEvent(new Event("copilot:threads-changed"));
     } catch (cause) {
+      if (request.signal.aborted) return;
       setError((cause as Error).message);
       setMessages((list)=>list.map((m)=>m.id===replyId ? {
         ...m,
         content:m.content || "I couldn’t finish that request. Please try again.",
       } : m));
-    } finally { setBusy(false); }
+    } finally {
+      if (turn.current === request) {
+        turn.current = null;
+        setBusy(false);
+      }
+    }
   }
 
   async function decide(proposal: CopilotProposal, approve: boolean) {
@@ -291,4 +320,9 @@ function ChatWorkspace() {
   </div>;
 }
 
-export default function CopilotPage(){return <Suspense fallback={<div className="workspace-loading">Opening conversation…</div>}><ChatWorkspace/></Suspense>}
+function ConversationRoute() {
+  const params = useSearchParams();
+  return <ChatWorkspace key={params.toString()} />;
+}
+
+export default function CopilotPage(){return <Suspense fallback={<div className="workspace-loading">Opening conversation…</div>}><ConversationRoute/></Suspense>}
