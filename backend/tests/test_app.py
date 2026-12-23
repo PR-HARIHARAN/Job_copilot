@@ -409,6 +409,58 @@ def test_key_test_route_requires_auth():
     assert res.status_code == 401
 
 
+def test_onboarding_stores_only_changed_keys_and_tests_the_saved_value():
+    from app.db import get_current_user_id
+    from app.services.user_keys import VALID_KEY_FIELDS
+
+    raw_key = "tvly-onboarding-test-value"
+    stored = {"github_token_enc": "existing-github-ciphertext"}
+    table = MagicMock()
+    table.upsert.side_effect = lambda values, **kwargs: stored.update(values) or table
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"key": {"usage": 0}}
+    provider = MagicMock()
+    provider.__enter__.return_value.get.return_value = response
+
+    app.dependency_overrides[get_current_user_id] = lambda: "onboarding-user"
+    try:
+        with (
+            patch("app.services.user_keys.get_supabase") as db,
+            patch("app.services.user_keys._fetch_raw_row", return_value=stored),
+            patch("app.services.user_keys.httpx.Client", return_value=provider),
+        ):
+            db.return_value.table.return_value = table
+            credentials = {
+                field: raw_key if field == "tavily_api_key" else f"fake-onboarding-{field}"
+                for field in VALID_KEY_FIELDS
+            }
+            saved = client.put("/api/keys", json=credentials)
+            assert saved.status_code == 200
+            assert saved.json()["keys"]["tavily_api_key"]["configured"] is True
+            for field, value in credentials.items():
+                assert value not in saved.text
+                assert stored[f"{field}_enc"] != value
+                assert decrypt_secret(stored[f"{field}_enc"]) == value
+            assert stored["github_token_enc"] == "existing-github-ciphertext"
+
+            changed = client.put("/api/keys", json={"groq_model": "model-b"})
+            assert changed.status_code == 200
+            assert set(table.upsert.call_args.args[0]) == {"user_id", "groq_model", "updated_at"}
+            assert table.upsert.call_args.args[0]["user_id"] == "onboarding-user"
+
+            tested = client.post("/api/keys/test", json={"provider": "tavily"})
+            assert tested.status_code == 200 and tested.json()["ok"] is True
+            assert provider.__enter__.return_value.get.call_args.kwargs["headers"]["Authorization"] == f"Bearer {raw_key}"
+            assert raw_key not in tested.text
+
+            oversized = "private-test-value-" * 40
+            invalid = client.post("/api/keys/test", json={"provider": "tavily", "tavily_api_key": oversized})
+            assert invalid.status_code == 422
+            assert "private-test-value" not in invalid.text
+    finally:
+        app.dependency_overrides.pop(get_current_user_id, None)
+
+
 def test_test_provider_key_verifies_upstash_dims_and_resend_domains():
     from app.services.user_keys import test_provider_key
 

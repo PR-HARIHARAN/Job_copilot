@@ -172,19 +172,14 @@ def mask_secret(plaintext: str) -> str:
 
 
 def _fetch_raw_row(user_id: str) -> dict:
-    supabase = get_supabase()
-    try:
-        resp = (
-            supabase.table("user_api_keys")
-            .select("*")
-            .eq("user_id", user_id)
-            .maybe_single()
-            .execute()
-        )
-        return resp.data or {}
-    except Exception as exc:
-        logger.warning("user_api_keys lookup fallback (migration pending?): %s", exc)
-        return {}
+    resp = (
+        get_supabase().table("user_api_keys")
+        .select("*")
+        .eq("user_id", user_id)
+        .maybe_single()
+        .execute()
+    )
+    return (resp.data or {}) if resp is not None else {}
 
 
 def get_effective_keys(user_id: str) -> UserRuntimeKeys:
@@ -324,30 +319,7 @@ def get_user_keys_status(user_id: str) -> dict:
 
 def upsert_user_keys(user_id: str, payload: dict) -> dict:
     """Encrypt non-empty secret fields and upsert into user_api_keys without overwriting untouched secrets."""
-    supabase = get_supabase()
-    existing = _fetch_raw_row(user_id)
-
-    record: dict = {
-        "user_id": user_id,
-        "groq_api_key_enc": existing.get("groq_api_key_enc", ""),
-        "groq_model": (existing.get("groq_model") or "").strip() or DEFAULT_GROQ_MODEL,
-        "tavily_api_key_enc": existing.get("tavily_api_key_enc", ""),
-        "voyage_api_key_enc": existing.get("voyage_api_key_enc", ""),
-        "apify_api_token_enc": existing.get("apify_api_token_enc", ""),
-        "upstash_vector_rest_url": existing.get("upstash_vector_rest_url") or "",
-        "upstash_vector_rest_token_enc": existing.get("upstash_vector_rest_token_enc", ""),
-        "smtp_app_password_enc": existing.get("smtp_app_password_enc", ""),
-        "resend_api_key_enc": existing.get("resend_api_key_enc", ""),
-        "email_provider": existing.get("email_provider") or "smtp",
-        "smtp_email": existing.get("smtp_email") or "",
-        "from_email": existing.get("from_email") or "",
-        "s3_endpoint_url": existing.get("s3_endpoint_url") or "",
-        "s3_bucket": existing.get("s3_bucket") or "",
-        "s3_region": existing.get("s3_region") or "auto",
-        "s3_access_key_id_enc": existing.get("s3_access_key_id_enc", ""),
-        "s3_secret_access_key_enc": existing.get("s3_secret_access_key_enc", ""),
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
+    record: dict = {"user_id": user_id, "updated_at": datetime.now(timezone.utc).isoformat()}
 
     for field in VALID_KEY_FIELDS:
         raw_val = (payload.get(field) or "").strip()
@@ -377,30 +349,9 @@ def upsert_user_keys(user_id: str, payload: dict) -> dict:
     if payload.get("s3_region") is not None:
         record["s3_region"] = (payload["s3_region"].strip() or "auto")[:64]
 
-    if "github_token_enc" in existing:
-        record["github_token_enc"] = existing.get("github_token_enc", "")
-
-    try:
-        supabase.table("user_api_keys").upsert(record).execute()
-    except Exception as exc:
-        err_str = str(exc)
-        optional_cols = (
-            "groq_model",
-            "s3_endpoint_url",
-            "s3_bucket",
-            "s3_region",
-            "s3_access_key_id_enc",
-            "s3_secret_access_key_enc",
-            "github_token_enc",
-        )
-        missing = [c for c in optional_cols if c in err_str]
-        if missing:
-            logger.warning("user_api_keys missing column(s) %s; saving available fields cleanly", missing)
-            for col in missing:
-                record.pop(col, None)
-            supabase.table("user_api_keys").upsert(record).execute()
-        else:
-            raise
+    # A single-row upsert updates only the submitted columns on conflict.
+    # Concurrent onboarding and OAuth writes must not replay old ciphertext.
+    get_supabase().table("user_api_keys").upsert(record, on_conflict="user_id").execute()
     return get_user_keys_status(user_id)
 
 
@@ -499,7 +450,7 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
                 json={
                     "model": selected_model,
                     "messages": [{"role": "user", "content": "Reply with OK"}],
-                    "max_tokens": 4,
+                    "max_completion_tokens": 64,
                     "temperature": 0,
                 },
             )
@@ -514,15 +465,10 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
                 "recommended_model": model_info["recommended_model"],
             }
         if chat_resp.status_code >= 400:
-            detail = ""
-            try:
-                detail = ((chat_resp.json() or {}).get("error") or {}).get("message", "")
-            except Exception:
-                detail = chat_resp.text[:140]
             return {
                 "ok": False,
                 "provider": "groq",
-                "message": f"Groq model '{selected_model}' test failed: {detail or f'HTTP {chat_resp.status_code}'}",
+                "message": f"Groq model '{selected_model}' test failed (HTTP {chat_resp.status_code}). Choose another model or retry.",
                 "models": model_info["models"],
                 "recommended_model": model_info["recommended_model"],
             }
@@ -680,7 +626,11 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
                             target_email = ((prof.data or {}).get("email") or "").strip()
                         except Exception:
                             target_email = ""
-                    target_email = target_email or "delivered@resend.dev"
+                    if not target_email:
+                        return {
+                            "ok": False, "provider": "resend",
+                            "message": "Save your account email before testing a sending-only Resend key.",
+                        }
 
                     send_resp = client.post(
                         "https://api.resend.com/emails",
@@ -712,24 +662,24 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
                         return {
                             "ok": True,
                             "provider": "resend",
-                            "message": f"Working! Your Sending-Access key is valid. Note: {s_msg}",
+                            "message": "Your sending-only key is valid. Resend sandbox delivery is limited to your own verified address.",
                         }
                     if send_resp.status_code == 401:
                         return {
                             "ok": False,
                             "provider": "resend",
-                            "message": s_msg or "Resend rejected this API key.",
+                            "message": "Resend rejected this API key.",
                         }
                     return {
                         "ok": False,
                         "provider": "resend",
-                        "message": f"API key verified, but sender check failed: {s_msg or f'HTTP {send_resp.status_code}'}",
+                        "message": f"Resend sender check failed (HTTP {send_resp.status_code}). Verify the sender address and domain.",
                     }
 
                 return {
                     "ok": False,
                     "provider": "resend",
-                    "message": err_msg or "Resend rejected this key. Make sure it starts with re_ and is active.",
+                    "message": "Resend rejected this key. Make sure it starts with re_ and is active.",
                 }
             if resp.status_code >= 400:
                 return {"ok": False, "provider": "resend", "message": f"Resend check failed (HTTP {resp.status_code})."}

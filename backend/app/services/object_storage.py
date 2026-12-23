@@ -1,6 +1,7 @@
 import logging
 import re
 from typing import Any
+from uuid import uuid4
 
 import boto3
 from botocore.config import Config
@@ -100,15 +101,17 @@ def test_s3_connection(
 
     try:
         client = build_s3_client(norm_endpoint, region, clean_key_id, clean_secret)
-        probe_key = "_job_copilot_healthcheck.txt"
+        probe_key = f"_job_copilot_healthcheck-{uuid4().hex}.txt"
         client.put_object(
             Bucket=clean_bucket,
             Key=probe_key,
             Body=b"ok",
             ContentType="text/plain",
         )
-        client.get_object(Bucket=clean_bucket, Key=probe_key)
-        client.delete_object(Bucket=clean_bucket, Key=probe_key)
+        try:
+            client.get_object(Bucket=clean_bucket, Key=probe_key)
+        finally:
+            client.delete_object(Bucket=clean_bucket, Key=probe_key)
         resolved_region = derive_s3_region(norm_endpoint, region)
         return {
             "ok": True,
@@ -118,7 +121,6 @@ def test_s3_connection(
     except ClientError as exc:
         err = exc.response.get("Error") or {}
         code = str(err.get("Code") or exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") or "")
-        msg = str(err.get("Message") or str(exc))
         if code in ("403", "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch"):
             is_b2 = "backblazeb2.com" in norm_endpoint.lower()
             looks_like_master_b2 = is_b2 and (len(clean_key_id) < 20 or not clean_secret.startswith("K"))
@@ -143,11 +145,11 @@ def test_s3_connection(
                 "provider": "s3",
                 "message": f"Bucket '{clean_bucket}' not found. Double-check the exact Bucket Name and Endpoint URL region.",
             }
-        return {"ok": False, "provider": "s3", "message": f"S3 connection failed: {msg}"}
-    except BotoCoreError as exc:
-        return {"ok": False, "provider": "s3", "message": f"S3 endpoint check failed: {exc}"}
-    except Exception as exc:
-        return {"ok": False, "provider": "s3", "message": f"S3 check failed: {exc}"}
+        return {"ok": False, "provider": "s3", "message": "S3 rejected the storage check. Verify bucket access and region."}
+    except BotoCoreError:
+        return {"ok": False, "provider": "s3", "message": "Could not reach S3. Check the endpoint and region."}
+    except Exception:
+        return {"ok": False, "provider": "s3", "message": "S3 check failed. Verify the connection settings and retry."}
 
 
 def upload_resume_object(
