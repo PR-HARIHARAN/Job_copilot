@@ -369,23 +369,30 @@ def test_rendercv_faang_pdf_build():
     assert bound_llm.invoke.call_count == 2
 
 
-def test_scanned_resume_runs_ocr_for_every_page():
+def test_resume_extraction_reads_native_text_across_pages():
     import io
     from pypdf import PdfWriter
-    from app.services.resume_pdf import extract_pdf_text
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
     writer = PdfWriter()
-    writer.add_blank_page(width=595, height=842)
+    for text in ("Education", "Projects and Technical Skills"):
+        page = writer.add_blank_page(width=595, height=842)
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({
+                NameObject("/F1"): DictionaryObject({
+                    NameObject("/Type"): NameObject("/Font"),
+                    NameObject("/Subtype"): NameObject("/Type1"),
+                    NameObject("/BaseFont"): NameObject("/Helvetica"),
+                }),
+            }),
+        })
+        stream = DecodedStreamObject()
+        stream.set_data(f"BT /F1 12 Tf 20 800 Td ({text}) Tj ET".encode())
+        page[NameObject("/Contents")] = writer._add_object(stream)
     writer.add_blank_page(width=595, height=842)
     pdf = io.BytesIO()
     writer.write(pdf)
-    with patch("app.services.resume_pdf.subprocess.run") as run:
-        run.side_effect = [
-            MagicMock(), MagicMock(stdout=b"Education"),
-            MagicMock(), MagicMock(stdout=b"Projects\nTechnical Skills"),
-        ]
-        assert extract_pdf_text(pdf.getvalue()) == "Education\n\nProjects\nTechnical Skills"
-        assert [call.args[0][2] for call in run.call_args_list[::2]] == ["1", "2"]
+    assert _extract_text_from_bytes("resume.pdf", pdf.getvalue()) == "Education\n\nProjects and Technical Skills"
 
 
 def test_unreadable_resume_upload_does_not_use_saved_resume():

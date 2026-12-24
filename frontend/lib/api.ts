@@ -493,7 +493,7 @@ export async function uploadResumeFile(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => "");
-    throw new Error(errText || `Resume extraction failed (${res.status})`);
+    throw new Error(_extractErrorMessage(errText, res.status));
   }
 
   return res.json();

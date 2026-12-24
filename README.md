@@ -132,7 +132,7 @@ Create a Supabase project and apply every SQL file in the [migration manifest](s
 
 Use Python 3.12. From `backend/`, copy [.env.example](backend/.env.example) to `.env` and set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `FRONTEND_URL`, and `API_KEY_ENCRYPTION_SECRET` for saved provider credentials. Set `CRON_SECRET` if you plan to trigger scheduled discovery. Keep server credentials in the backend environment.
 
-Scanned PDF imports need `pdftoppm` (Poppler) and `tesseract` with English language data on the backend's PATH. The backend Docker image includes both.
+PDF imports need selectable text. For a scanned or flattened resume, export a searchable PDF from the original document or paste the resume text in JobCopilot.
 
 ```sh
 uv venv .venv

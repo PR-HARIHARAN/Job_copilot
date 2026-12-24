@@ -41,7 +41,6 @@ from app.services.rendercv_builder import (
 )
 from app.services.embeddings import embed_document, invalidate_embedding_cache
 from app.services.maintenance import reconcile_orphans_batch, reconcile_user_orphans
-from app.services.resume_pdf import extract_pdf_text
 from app.services.object_storage import (
     create_resume_signed_url,
     delete_resume_objects,
@@ -637,10 +636,15 @@ async def stream_manual_job_submission(
 def _extract_text_from_bytes(filename: str, content: bytes) -> str:
     lower = filename.lower()
     if lower.endswith(".pdf"):
+        from pypdf import PdfReader
+        from pypdf.errors import PdfReadError
+
         try:
-            return extract_pdf_text(content)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            reader = PdfReader(io.BytesIO(content))
+            pages = [(page.extract_text() or "").strip() for page in reader.pages]
+        except PdfReadError as exc:
+            raise HTTPException(status_code=422, detail="Could not open this PDF. Upload a readable, unlocked copy.") from exc
+        return "\n\n".join(text for text in pages if text)
     if lower.endswith(".docx"):
         from docx import Document
 
@@ -671,7 +675,7 @@ async def extract_resume_text(
     if not text:
         raise HTTPException(
             status_code=422,
-            detail="Could not extract text from file. If it is a scanned PDF, paste text directly.",
+            detail="No selectable text was found. Upload a searchable PDF or paste your resume text.",
         )
 
     return {
@@ -2450,7 +2454,7 @@ async def prefill_master_resume_form(
             _extract_text_from_bytes, pdf_file.filename or "resume.pdf", raw_bytes
         )).strip()
         if not raw_text:
-            raise HTTPException(status_code=422, detail="No text could be read from the uploaded PDF. Try a searchable or clearer copy.")
+            raise HTTPException(status_code=422, detail="No selectable text was found. Upload a searchable PDF or paste your resume text.")
     else:
         _master, _theme, _row, existing_text = load_master_resume_record(user_id)
         raw_text = existing_text
