@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlencode, urlparse
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -40,6 +41,7 @@ from app.services.rendercv_builder import (
 )
 from app.services.embeddings import embed_document, invalidate_embedding_cache
 from app.services.maintenance import reconcile_orphans_batch, reconcile_user_orphans
+from app.services.resume_pdf import extract_pdf_text
 from app.services.object_storage import (
     create_resume_signed_url,
     delete_resume_objects,
@@ -635,11 +637,10 @@ async def stream_manual_job_submission(
 def _extract_text_from_bytes(filename: str, content: bytes) -> str:
     lower = filename.lower()
     if lower.endswith(".pdf"):
-        from pypdf import PdfReader
-
-        reader = PdfReader(io.BytesIO(content))
-        pages = [page.extract_text() or "" for page in reader.pages]
-        return "\n\n".join(p.strip() for p in pages if p.strip())
+        try:
+            return extract_pdf_text(content)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if lower.endswith(".docx"):
         from docx import Document
 
@@ -666,7 +667,7 @@ async def extract_resume_text(
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-    text = _extract_text_from_bytes(filename, raw_bytes).strip()
+    text = (await run_in_threadpool(_extract_text_from_bytes, filename, raw_bytes)).strip()
     if not text:
         raise HTTPException(
             status_code=422,
@@ -777,9 +778,9 @@ async def create_resume_version(
         pdf_bytes = await _read_bounded_upload(pdf_file)
         if pdf_bytes:
             if not final_text:
-                final_text = _extract_text_from_bytes(
-                    pdf_file.filename or "resume.pdf", pdf_bytes
-                ).strip()
+                final_text = (await run_in_threadpool(
+                    _extract_text_from_bytes, pdf_file.filename or "resume.pdf", pdf_bytes
+                )).strip()
             pdf_path = upload_resume_object(
                 user_id, f"{user_id}/{resume_id}.pdf", pdf_bytes, "application/pdf"
             )
@@ -2441,13 +2442,16 @@ async def prefill_master_resume_form(
 ):
     """Parse an uploaded PDF (or existing extracted resume text) into structured Form JSON using Groq + KB project URLs."""
     enforce_user_rate_limit(request, user_id, "resume_ops", 30, window_seconds=300)
-    raw_text = ""
     if pdf_file is not None:
         raw_bytes = await _read_bounded_upload(pdf_file)
-        if raw_bytes:
-            raw_text = _extract_text_from_bytes(pdf_file.filename or "resume.pdf", raw_bytes).strip()
-
-    if not raw_text:
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Uploaded PDF is empty.")
+        raw_text = (await run_in_threadpool(
+            _extract_text_from_bytes, pdf_file.filename or "resume.pdf", raw_bytes
+        )).strip()
+        if not raw_text:
+            raise HTTPException(status_code=422, detail="No text could be read from the uploaded PDF. Try a searchable or clearer copy.")
+    else:
         _master, _theme, _row, existing_text = load_master_resume_record(user_id)
         raw_text = existing_text
 
@@ -2458,7 +2462,7 @@ async def prefill_master_resume_form(
         )
 
     try:
-        parsed = parse_resume_to_master_data(user_id, raw_text)
+        parsed = await run_in_threadpool(parse_resume_to_master_data, user_id, raw_text)
         return {"data": parsed.model_dump()}
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

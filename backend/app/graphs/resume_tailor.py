@@ -408,6 +408,8 @@ def generate_resume_suggestions(user_id: str, job_match_id: str) -> dict:
 
 def parse_resume_to_master_data(user_id: str, raw_resume_text: str) -> StructuredResumeData:
     """Parse uploaded PDF/extracted resume text + KB project URLs into Master StructuredResumeData."""
+    if len(raw_resume_text) > 24_000:
+        raise ValueError("This resume is too long to import in one pass. Upload a shorter copy.")
     keys = get_effective_keys(user_id)
     if not keys.groq_api_key:
         raise RuntimeError("Groq API key is required to auto-fill Master Resume from PDF.")
@@ -437,19 +439,30 @@ def parse_resume_to_master_data(user_id: str, raw_resume_text: str) -> Structure
         "RULES: Separate project `tech_stack` (comma-separated) from `name` and put any matching GitHub URL from the resume or Knowledge Base hints into `github_url`. Combine Open Source Contributions and Achievements & Certifications into `achievements_and_opensource` with Open Source contribution first. NEVER fabricate entries. Return ONLY JSON."
     )
 
-    parsed: StructuredResumeData = _invoke_json(
-        llm,
-        StructuredResumeData,
-        [
-            SystemMessage(content=schema_prompt),
-            HumanMessage(
-                content=(
-                    f"Knowledge Base GitHub URL Hints:\n{kb_links_hint or 'None'}\n\n"
-                    f"Resume Content:\n{raw_resume_text[:8000]}"
-                )
-            ),
-        ],
-    )
+    expected_sections = {
+        field: label for field, label, headings in (
+            ("education", "Education", r"education"),
+            ("experience", "Experience", r"(?:work |professional )?experience"),
+            ("projects", "Projects", r"(?:selected )?projects"),
+            ("skills", "Skills", r"(?:technical )?skills"),
+            ("achievements_and_opensource", "Achievements and Open Source",
+             r"achievements(?: and certifications)?|certifications|open[ -]source contributions"),
+        )
+        if re.search(rf"^\s*(?:{headings})\s*:?\s*$", raw_resume_text, re.IGNORECASE | re.MULTILINE)
+    }
+    messages = [
+        SystemMessage(content=schema_prompt),
+        HumanMessage(content=f"Knowledge Base GitHub URL Hints:\n{kb_links_hint or 'None'}\n\n"
+                             f"Resume Content:\n{raw_resume_text}"),
+    ]
+    parsed = _invoke_json(llm, StructuredResumeData, messages)
+    missing = [label for field, label in expected_sections.items() if not getattr(parsed, field)]
+    if missing:
+        correction = "These sections appear in the source and must be extracted: " + ", ".join(missing)
+        parsed = _invoke_json(llm, StructuredResumeData, [*messages, HumanMessage(content=correction)])
+        missing = [label for field, label in expected_sections.items() if not getattr(parsed, field)]
+        if missing:
+            raise ValueError("The resume import was incomplete. Could not extract: " + ", ".join(missing) + ".")
     parsed.achievements_and_opensource = order_achievements_opensource_first(
         parsed.achievements_and_opensource
     )

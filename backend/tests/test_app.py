@@ -369,6 +369,61 @@ def test_rendercv_faang_pdf_build():
     assert bound_llm.invoke.call_count == 2
 
 
+def test_scanned_resume_runs_ocr_for_every_page():
+    import io
+    from pypdf import PdfWriter
+    from app.services.resume_pdf import extract_pdf_text
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=595, height=842)
+    writer.add_blank_page(width=595, height=842)
+    pdf = io.BytesIO()
+    writer.write(pdf)
+    with patch("app.services.resume_pdf.subprocess.run") as run:
+        run.side_effect = [
+            MagicMock(), MagicMock(stdout=b"Education"),
+            MagicMock(), MagicMock(stdout=b"Projects\nTechnical Skills"),
+        ]
+        assert extract_pdf_text(pdf.getvalue()) == "Education\n\nProjects\nTechnical Skills"
+        assert [call.args[0][2] for call in run.call_args_list[::2]] == ["1", "2"]
+
+
+def test_unreadable_resume_upload_does_not_use_saved_resume():
+    from app.db import get_current_user_id
+
+    app.dependency_overrides[get_current_user_id] = lambda: "resume-test-user"
+    try:
+        with (
+            patch("app.main._extract_text_from_bytes", return_value=""),
+            patch("app.main.load_master_resume_record") as load_saved,
+            patch("app.main.parse_resume_to_master_data") as parse,
+        ):
+            response = client.post("/api/resumes/prefill-master", files={"pdf_file": ("scan.pdf", b"scan", "application/pdf")})
+            assert response.status_code == 422
+            load_saved.assert_not_called()
+            parse.assert_not_called()
+    finally:
+        app.dependency_overrides.pop(get_current_user_id, None)
+
+
+def test_resume_parser_retries_when_a_source_section_is_missing():
+    from app.graphs.resume_tailor import parse_resume_to_master_data
+    from app.services.rendercv_builder import StructuredProject
+
+    incomplete = StructuredResumeData(name="Example Candidate")
+    complete = StructuredResumeData(name="Example Candidate", projects=[StructuredProject(name="Example Project")])
+    with (
+        patch("app.graphs.resume_tailor.get_effective_keys", return_value=UserRuntimeKeys(groq_api_key="test")),
+        patch("app.graphs.resume_tailor.retrieve_kb_projects_tool") as kb,
+        patch("app.graphs.resume_tailor.ChatGroq"),
+        patch("app.graphs.resume_tailor._invoke_json", side_effect=[incomplete, complete]) as parse,
+    ):
+        kb.invoke.return_value = []
+        result = parse_resume_to_master_data("resume-test-user", "Example Candidate\nProjects\nExample Project")
+    assert result.projects[0].name == "Example Project"
+    assert parse.call_count == 2
+
+
 def test_extract_text_from_tex_and_txt():
     tex = b"\\section{Experience}\nBuilt FastAPI & LangGraph pipelines."
     out = _extract_text_from_bytes("resume.tex", tex)
