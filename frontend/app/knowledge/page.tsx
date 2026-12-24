@@ -69,6 +69,10 @@ export default function KnowledgePage(){
         const status = await getGitHubStatus();
         if (!status.connected) return;
         setGithubName(status.github_username);
+        if (!status.has_token) {
+          setGithubNeedsReconnect(true);
+          return;
+        }
         const connected = await connectGitHubAndListRepos({});
         setGithubName(connected.github_username);
         setRepos(connected.repos);
@@ -167,7 +171,7 @@ export default function KnowledgePage(){
           {(githubNeedsReconnect || !githubName)
             ? <div className="knowledge-github-connect">
                 <p role={githubNeedsReconnect ? "status" : undefined}>{githubNeedsReconnect
-                  ? "GitHub authorization has expired or was revoked. Reconnect to load your repositories."
+                  ? "Reconnect GitHub to restore access to your repositories. Your imported projects are still in the library."
                   : "Connect GitHub to import repository details into your library."}</p>
                 <button className="subtle-button" type="button" onClick={() => void connect()}>
                   {githubNeedsReconnect ? "Reconnect GitHub" : "Connect GitHub"}

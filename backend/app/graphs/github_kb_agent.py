@@ -59,6 +59,28 @@ class GitHubCredentialsError(ValueError):
     """GitHub rejected a supplied credential."""
 
 
+class GitHubRateLimitError(ValueError):
+    """GitHub temporarily throttled the repository lookup."""
+
+
+def _check_github_response(response: httpx.Response, authenticated: bool) -> None:
+    status = response.status_code
+    if status < 400:
+        return
+    if status in (403, 429):
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        message = str(body.get("message", "")).lower() if isinstance(body, dict) else ""
+        if (status == 429 or response.headers.get("x-ratelimit-remaining") == "0"
+                or response.headers.get("retry-after") or "rate limit" in message):
+            raise GitHubRateLimitError("GitHub is temporarily limiting repository requests. Try again later.")
+    if authenticated and status in (401, 403):
+        raise GitHubCredentialsError("GitHub did not authorize repository access. Reconnect GitHub.")
+    raise ValueError(f"Could not load GitHub repositories (HTTP {status}).")
+
+
 def list_github_repos(username: str = "", token: str = "") -> tuple[str, list[dict]]:
     """Fetch public (and private if token provided) repositories for a GitHub user."""
     headers = _github_headers(token)
@@ -67,8 +89,7 @@ def list_github_repos(username: str = "", token: str = "") -> tuple[str, list[di
     with httpx.Client(timeout=15.0, follow_redirects=True) as client:
         if token.strip():
             me_resp = client.get("https://api.github.com/user", headers=headers)
-            if me_resp.status_code == 401:
-                raise GitHubCredentialsError("GitHub authorization expired or was revoked. Reconnect GitHub.")
+            _check_github_response(me_resp, authenticated=True)
             if me_resp.status_code == 200:
                 resolved_username = me_resp.json().get("login") or resolved_username
             repos_resp = client.get(
@@ -85,10 +106,7 @@ def list_github_repos(username: str = "", token: str = "") -> tuple[str, list[di
         else:
             raise ValueError("Provide a GitHub username or connect your GitHub account.")
 
-        if token.strip() and repos_resp.status_code == 401:
-            raise GitHubCredentialsError("GitHub authorization expired or was revoked. Reconnect GitHub.")
-        if repos_resp.status_code >= 400:
-            raise ValueError(f"Could not load GitHub repositories (HTTP {repos_resp.status_code}).")
+        _check_github_response(repos_resp, authenticated=bool(token.strip()))
 
         raw_repos = repos_resp.json() or []
 

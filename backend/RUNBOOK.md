@@ -27,7 +27,8 @@
 1. Copy the current `API_KEY_ENCRYPTION_SECRET` into `API_KEY_ENCRYPTION_PREVIOUS_SECRET` on Render.
 2. Set a newly generated Fernet key in `API_KEY_ENCRYPTION_SECRET`.
 3. Redeploy Render (`MultiFernet` decrypts with the previous key and encrypts all new writes with the new key).
-4. Once all user rows have been re-encrypted, remove `API_KEY_ENCRYPTION_PREVIOUS_SECRET`.
+4. In a trusted backend environment, run `python scripts/rotate_user_api_keys.py` to check the stored values. Run it again with `--apply` to migrate values encrypted with the previous secret. If local development previously used the Supabase service-role key as a fallback, include `--legacy-service-role` explicitly on both runs.
+5. Run the read-only check again. Remove `API_KEY_ENCRYPTION_PREVIOUS_SECRET` after it reports zero unreadable fields and zero fields needing rotation.
 
 ## 4. Incident Response & Monitoring
 - Check Render logs for `client_error` / `node_metric` JSON entries (structured telemetry omits resumes, chats, JDs, and API keys).

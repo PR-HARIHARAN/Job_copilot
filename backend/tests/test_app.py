@@ -225,6 +225,22 @@ def test_github_rejected_token_has_reconnect_message():
         get.assert_called_once()
 
 
+def test_github_distinguishes_throttling_from_permission_errors():
+    import httpx
+    import pytest
+    from app.graphs.github_kb_agent import GitHubCredentialsError, GitHubRateLimitError, list_github_repos
+
+    with patch("app.graphs.github_kb_agent.httpx.Client") as client:
+        get = client.return_value.__enter__.return_value.get
+        account = httpx.Response(200, json={"login": "octocat"})
+        get.side_effect = [account, httpx.Response(403, headers={"X-RateLimit-Remaining": "0"})]
+        with pytest.raises(GitHubRateLimitError, match="temporarily"):
+            list_github_repos(token="test-token")
+        get.side_effect = [account, httpx.Response(403, json={"message": "Resource not accessible"})]
+        with pytest.raises(GitHubCredentialsError, match="Reconnect GitHub"):
+            list_github_repos(token="test-token")
+
+
 def test_rendercv_faang_pdf_build():
     data = StructuredResumeData(
         name="Alex Candidate",
