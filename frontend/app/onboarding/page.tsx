@@ -183,10 +183,10 @@ const KEY_STEP_GUIDES: Record<number, SimpleStepGuide> = {
   },
   7: {
     title: "Daily Job Alerts via Email (Resend)",
-    subtitle: "Receive your top matched jobs and Copilot links every morning at 9:00 AM IST",
+    subtitle: "Receive top matched jobs and Copilot links from the daily 9:30 AM IST search",
     badge: "Recommended",
     plainWhy:
-      "You need daily morning alerts at 9:00 AM IST so you can apply early without opening the app every hour. Connect your free Resend account to receive a clean daily email digest.",
+      "Connect Resend to receive a digest when the daily search finds new matches.",
     freeTier: "3,000 free emails/month via Resend.",
     howTo: [
       "Sign up at Resend, open API Keys -> Create API Key (re_...).",

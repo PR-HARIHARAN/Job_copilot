@@ -23,8 +23,8 @@ class Settings(BaseSettings):
     FRONTEND_URL: str = "http://localhost:3000"
     ALLOWED_ORIGINS: str = ""
     CRON_SECRET: str = ""
-    PERMANENT_DIGEST_HOUR_UTC: int = 3
-    PERMANENT_DIGEST_MINUTE_UTC: int = 30
+    PERMANENT_DIGEST_HOUR_UTC: int = 4
+    PERMANENT_DIGEST_MINUTE_UTC: int = 0
     API_KEY_ENCRYPTION_SECRET: str = ""
     API_KEY_ENCRYPTION_PREVIOUS_SECRET: str = ""
     GITHUB_CLIENT_ID: str = ""

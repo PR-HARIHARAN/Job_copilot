@@ -642,7 +642,7 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
                             "from": from_email,
                             "to": [target_email],
                             "subject": "Job Copilot — Resend API Test",
-                            "text": "Your Resend Sending-Access key is connected and ready for daily 9:00 AM IST job alerts.",
+                            "text": "Your Resend Sending-Access key is connected and ready for daily job alerts.",
                         },
                     )
                     if send_resp.status_code in (200, 201):

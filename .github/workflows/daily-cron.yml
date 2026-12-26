@@ -2,7 +2,7 @@ name: Daily Job Digest Pipeline
 
 on:
   schedule:
-    - cron: '30 3 * * *' # Runs daily at 03:30 UTC (9:00 AM IST)
+    - cron: '0 4 * * *' # 04:00 UTC = 09:30 IST.
   workflow_dispatch:
 
 jobs:
