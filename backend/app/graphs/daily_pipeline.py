@@ -4,7 +4,10 @@ import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 from typing import Callable, Type, TypeVar, TypedDict
+from urllib.parse import urlsplit
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_groq import ChatGroq
@@ -29,14 +32,35 @@ GENERIC_LISTING_PATTERNS = (
     r"glassdoor\.co(?:\.in|\.uk)?/Job/",
     r"indeed\.com/jobs\?",
     r"linkedin\.com/jobs/search",
-    r"naukri\.com/.*-jobs",
+    r"naukri\.com/[^/]+-jobs(?:[/?#]|$)",
     r"internshala\.com/internships/?$",
     r"wellfound\.com/jobs/?$",
 )
 
+TAVILY_BOARD_GROUPS = (
+    ("weekday.works", "instahyre.com", "cutshort.io", "internshala.com", "naukri.com"),
+    ("greenhouse.io", "lever.co", "ashbyhq.com", "workable.com", "smartrecruiters.com", "myworkdayjobs.com"),
+    ("wellfound.com", "workatastartup.com", "ycombinator.com", "indeed.com", "linkedin.com"),
+)
+
 
 def _is_generic_listing_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+    except ValueError:
+        return True
+    path = parsed.path.rstrip("/").lower()
+    if any(host == domain or host.endswith(f".{domain}") for group in TAVILY_BOARD_GROUPS for domain in group):
+        if path in ("", "/jobs", "/careers", "/job-search"):
+            return True
     return any(re.search(pat, url, re.IGNORECASE) for pat in GENERIC_LISTING_PATTERNS)
+
+
+def _default_web_query(roles: list[str], locations: list[str]) -> str:
+    joined_roles = " OR ".join(f'"{role[:55]}"' for role in roles[:3])
+    joined_locations = " OR ".join(f'"{location[:35]}"' for location in locations[:3])
+    return f"({joined_roles}) ({joined_locations}) jobs hiring apply".strip()
 
 
 def _invoke_json_model(llm: ChatGroq, schema_cls: Type[TModel], messages: list) -> TModel:
@@ -96,8 +120,8 @@ class SearchPlanResult(BaseModel):
     )
     search_queries: list[str] = Field(
         description=(
-            "5 targeted web search queries for Tavily targeting specific open postings on "
-            "Greenhouse/Lever/Ashby, YC Jobs, Wellfound, and other reputable job portals."
+            "Up to four web search phrases for currently open, relevant postings. "
+            "Include target roles and locations. Do not use site filters."
         )
     )
     social_queries: list[str] = Field(
@@ -200,13 +224,8 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         ),
     })
 
+    fallback_queries = [_default_web_query(roles, locations)]
     if not keys.groq_api_key:
-        joined_roles = " OR ".join(f'"{r}"' for r in roles[:3])
-        joined_locs = " OR ".join(f'"{l}"' for l in locations[:3])
-        fallback_queries = [
-            f"({joined_roles}) ({joined_locs}) (site:boards.greenhouse.io OR site:jobs.lever.co OR site:ashbyhq.com)",
-            f"({joined_roles}) ({joined_locs}) (site:ycombinator.com/companies OR site:wellfound.com OR site:internshala.com)",
-        ]
         fallback_social = [
             f"{roles[0]} hiring {locations[0]}",
             f"{roles[0]} referral",
@@ -223,7 +242,9 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         "You are an expert Opportunity Research Strategist. Return ONLY a JSON object with keys: "
         "candidate_summary (string), research_prompt (string), search_queries (array of 3-4 strings), social_queries (array of 2 strings).\n"
         "1) Draft a structured Opportunity Research Prompt tailored to the resume.\n"
-        "2) Generate 3-4 Tavily queries targeting specific postings on site:boards.greenhouse.io, site:jobs.lever.co, site:ashbyhq.com, site:ycombinator.com/companies, or site:wellfound.com (avoid generic Glassdoor/Indeed search pages).\n"
+        "2) Generate 3-4 short Tavily queries for currently open roles matching the target roles and locations. "
+        "The first should find specific postings on the open web, including employer career sites. "
+        "The others will also be searched on job boards and ATS sites. Do not add site filters or domain names.\n"
         "3) Generate 2 SHORT keyword-only LinkedIn/X.com search queries (3 to 5 words MAX, NO full sentences, NO commas or periods). "
         "Examples: \"AI Engineer Intern hiring\", \"Python Intern hiring Bangalore\", \"Software Intern referral\"."
     )
@@ -266,15 +287,11 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         })
         return {
             "search_plan": plan.model_dump(),
-            "search_queries": plan.search_queries[:4],
+            "search_queries": [q.strip() for q in plan.search_queries if q.strip() and not re.search(r"\bsite\s*:", q, re.I) and len(q) <= 400][:4] or fallback_queries,
             "social_queries": clean_social[:2],
         }
     except Exception as exc:
         logger.warning("Search plan drafting failed (%s); using default queries", exc)
-        fallback_queries = [
-            f'("{r}") (site:boards.greenhouse.io OR site:jobs.lever.co OR site:ashbyhq.com)'
-            for r in roles[:3]
-        ]
         fallback_social = [f"{r} hiring" for r in roles[:2]]
         _emit(config, {
             "step": "plan",
@@ -308,31 +325,38 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     social_posts: list[dict] = []
 
     def _run_tavily() -> list[str]:
-        urls: list[str] = []
         if not keys.tavily_api_key:
             _emit(config, {"step": "discover", "provider": "tavily", "status": "warning",
                            "message": "Tavily skipped: no saved key."})
-            return urls
+            return []
         if not queries:
             _emit(config, {"step": "discover", "provider": "tavily", "status": "warning",
                            "message": "Tavily skipped: no search queries were generated."})
-            return urls
+            return []
         tavily = TavilyClient(api_key=keys.tavily_api_key)
         succeeded = 0
         failed = 0
         _emit(config, {"step": "discover", "provider": "tavily", "status": "thinking",
-                       "message": "Searching Tavily."})
-        for query in queries[:4]:
+                       "message": "Searching the open web and job boards with Tavily."})
+        buckets: list[list[str]] = []
+        start_date = (datetime.now(timezone.utc).date() - timedelta(days=14)).isoformat()
+        for index, domains in enumerate(((), *TAVILY_BOARD_GROUPS)):
+            query = queries[index % len(queries)]
             try:
-                res = tavily.search(query=query, max_results=4, search_depth="basic", days=14)
+                res = tavily.search(query=query, max_results=4, search_depth="basic",
+                                    start_date=start_date, include_domains=list(domains) if domains else None)
                 succeeded += 1
+                bucket = []
                 for item in res.get("results", []):
                     u = item.get("url", "").strip()
-                    if u and not _is_generic_listing_url(u):
-                        urls.append(u)
+                    if u and u not in existing_urls and not _is_generic_listing_url(u):
+                        bucket.append(u)
+                buckets.append(bucket)
             except Exception as exc:
                 failed += 1
                 logger.error("Tavily search failed for query %s: %s", query, exc)
+        # Interleave the source groups before the extraction cap.
+        urls = list(dict.fromkeys(url for row in zip_longest(*buckets) for url in row if url))
         if succeeded:
             count = len(set(urls))
             failures = f" ({failed} of {succeeded + failed} requests failed)" if failed else ""
@@ -550,7 +574,9 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
                             "experience_matches (bool), priority_rank (int 1-10), keep (bool), reason (string).\n"
                             "Rules:\n"
                             "1) Reject pay-to-play training mills, spam, expired jobs, and generic job search listing pages.\n"
-                            "2) Reject roles requiring several years of experience if candidate is entry-level/fresher."
+                            "2) Reject roles requiring several years of experience if candidate is entry-level/fresher.\n"
+                            "3) A recent search result is not proof the job is open. Check the posting itself for closure "
+                            "or an expired deadline. Do not guess a posting date."
                         )
                     ),
                     HumanMessage(

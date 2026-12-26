@@ -27,7 +27,13 @@ def test_discovery_reports_whether_tavily_was_used(key):
     provider_events = [event for event in events if event.get("provider") == "tavily"]
     if key:
         tavily.assert_called_once_with(api_key=key)
-        tavily.return_value.search.assert_called_once()
+        searches = tavily.return_value.search.call_args_list
+        assert len(searches) == 4
+        assert searches[0].kwargs["include_domains"] is None
+        assert {"weekday.works", "instahyre.com"} <= set(searches[1].kwargs["include_domains"])
+        assert "greenhouse.io" in searches[2].kwargs["include_domains"]
+        assert "wellfound.com" in searches[3].kwargs["include_domains"]
+        assert all(call.kwargs.get("start_date") for call in searches)
         assert provider_events[-1]["message"] == "Tavily returned 0 potential postings."
     else:
         tavily.assert_not_called()
