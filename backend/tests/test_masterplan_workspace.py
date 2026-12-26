@@ -8,6 +8,41 @@ from app.graphs import copilot
 from app.main import app
 
 
+def test_edit_search_preferences_updates_only_pending_owned_proposal():
+    client = TestClient(app)
+    proposal_id = str(uuid.uuid4())
+    original = {"search_preferences": {"existing": True}}
+    query = MagicMock()
+    for method in ("select", "eq", "limit", "update", "gt"):
+        getattr(query, method).return_value = query
+    query.execute.side_effect = [
+        MagicMock(data=[{"payload": original}]),
+        MagicMock(data=[{"payload": {"target_roles": ["Engineer"]}}]),
+        MagicMock(data=[{"payload": original}]),
+        MagicMock(data=[]),
+    ]
+    db = MagicMock()
+    db.table.return_value = query
+    app.dependency_overrides[get_current_user_id] = lambda: "owner"
+    try:
+        with patch("app.main.get_supabase", return_value=db):
+            path = f"/api/copilot/proposals/{proposal_id}/search-preferences"
+            filters = {"target_roles": [" Engineer ", "Engineer"], "preferred_locations": ["Remote"],
+                       "years_experience": 2, "min_compensation": "1000"}
+            updated = client.patch(path, json=filters)
+            resolved = client.patch(path, json=filters)
+        assert updated.status_code == 200
+        assert resolved.status_code == 409
+        saved = query.update.call_args.args[0]["payload"]
+        assert saved["target_roles"] == ["Engineer"]
+        assert saved["search_preferences"] == original["search_preferences"]
+        query.eq.assert_any_call("user_id", "owner")
+        query.eq.assert_any_call("status", "pending")
+        db.table.assert_called_with("copilot_proposals")
+    finally:
+        app.dependency_overrides.pop(get_current_user_id, None)
+
+
 def test_copilot_workspace_default_conversation_and_action_enqueue():
     client = TestClient(app)
 

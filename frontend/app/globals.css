@@ -191,6 +191,8 @@ a{text-decoration:none;color:inherit}
 .search-pixel-loader i { background: var(--agent); }
 .conversation-loading { justify-content: center; padding: 32px 0; }
 .load-older-messages { display: flex; margin: 10px auto 18px; }
+.copilot-search-form .preference-row { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+.copilot-search-form textarea { resize: vertical; }
 .chat-reply-loading {
   display: flex;
   align-items: center;

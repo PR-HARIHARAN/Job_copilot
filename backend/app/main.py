@@ -2224,6 +2224,40 @@ async def stream_workspace_copilot(
     return StreamingResponse(events(), media_type="text/event-stream", headers=_SSE_HEADERS)
 
 
+class SearchProposalPreferences(BaseModel):
+    target_roles: list[str] = Field(min_length=1, max_length=20)
+    preferred_locations: list[str] = Field(max_length=20)
+    years_experience: int = Field(ge=0, le=60)
+    min_compensation: str = Field(max_length=200)
+
+
+@app.patch("/api/copilot/proposals/{proposal_id}/search-preferences")
+def update_search_proposal_preferences(
+    proposal_id: uuid.UUID, payload: SearchProposalPreferences,
+    user_id: str = Depends(get_current_user_id),
+):
+    filters = payload.model_dump()
+    for field in ("target_roles", "preferred_locations"):
+        filters[field] = list(dict.fromkeys(value.strip() for value in filters[field] if value.strip()))
+        if any(len(value) > 150 for value in filters[field]):
+            raise HTTPException(status_code=422, detail="Keep each role or location under 150 characters.")
+    if not filters["target_roles"]:
+        raise HTTPException(status_code=422, detail="Add at least one target role.")
+    filters["min_compensation"] = filters["min_compensation"].strip()
+    table = get_supabase().table("copilot_proposals")
+    rows = (table.select("payload").eq("id", str(proposal_id)).eq("user_id", user_id)
+            .eq("action", "find_jobs").limit(1).execute().data or [])
+    if not rows:
+        raise HTTPException(status_code=404, detail="Search proposal not found.")
+    updated = (table.update({"payload": {**(rows[0]["payload"] or {}), **filters}})
+               .eq("id", str(proposal_id)).eq("user_id", user_id).eq("action", "find_jobs")
+               .eq("status", "pending").gt("expires_at", datetime.now(timezone.utc).isoformat())
+               .execute().data or [])
+    if not updated:
+        raise HTTPException(status_code=409, detail="This search can no longer be edited.")
+    return {"payload": updated[0]["payload"]}
+
+
 @app.post("/api/copilot/proposals/{proposal_id}/resolve")
 def resolve_copilot_proposal(
     proposal_id: uuid.UUID, payload: ProposalDecision, user_id: str = Depends(get_current_user_id),

@@ -169,6 +169,73 @@ function SearchCard({proposal,run,resolving,onDecision,onOpenSearch,onOpenJob}:{
   </div>;
 }
 
+type SearchFilters = {
+  target_roles: string[];
+  preferred_locations: string[];
+  years_experience: number;
+  min_compensation: string;
+};
+
+function SearchPreferencesPanel({ proposal, busy, save }: {
+  proposal: CopilotProposal;
+  busy: boolean;
+  save: (filters: SearchFilters) => Promise<void>;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [roles, setRoles] = useState("");
+  const [locations, setLocations] = useState("");
+  const [experience, setExperience] = useState("");
+  const [pay, setPay] = useState("");
+  const [error, setError] = useState("");
+  const { payload } = proposal;
+  const pending = !proposal.status || proposal.status === "pending";
+
+  if (editing && pending) return (
+    <form className="copilot-search-form" onSubmit={async event => {
+      event.preventDefault();
+      setError("");
+      try {
+        await save({
+          target_roles: roles.split("\n").map(role => role.trim()).filter(Boolean),
+          preferred_locations: locations.split("\n").map(location => location.trim()).filter(Boolean),
+          years_experience: Number(experience),
+          min_compensation: pay.trim(),
+        });
+        setEditing(false);
+      } catch (cause) {
+        setError(cause instanceof Error ? cause.message : "Could not update this search.");
+      }
+    }}>
+      <p className="panel-intro">These edits apply only to this search. Enter one role or location per line.</p>
+      <div className="preference-row"><label htmlFor="run-roles">Target roles</label><textarea id="run-roles" rows={3} value={roles} onChange={event => setRoles(event.target.value)} required disabled={busy} /></div>
+      <div className="preference-row"><label htmlFor="run-locations">Locations</label><textarea id="run-locations" rows={3} value={locations} onChange={event => setLocations(event.target.value)} placeholder="Remote if left blank" disabled={busy} /></div>
+      <div className="preference-row"><label htmlFor="run-experience">Years of experience</label><input id="run-experience" type="number" min={0} max={60} value={experience} onChange={event => setExperience(event.target.value)} required disabled={busy} /></div>
+      <div className="preference-row"><label htmlFor="run-pay">Minimum compensation</label><input id="run-pay" value={pay} onChange={event => setPay(event.target.value)} maxLength={200} disabled={busy} /></div>
+      {error && <p className="search-flow-error" role="alert">{error}</p>}
+      <div className="side-panel-actions">
+        <button type="submit" className="dark-button" disabled={busy || !roles.trim()}>{busy ? "Saving…" : "Save for this search"}</button>
+        <button type="button" className="subtle-button" disabled={busy} onClick={() => setEditing(false)}>Cancel</button>
+      </div>
+    </form>
+  );
+
+  return <>
+    <p className="panel-intro">{pending ? "Review or edit the filters for this search before approving it." : "Filters saved for this search."}</p>
+    <div className="side-detail"><span>Target roles</span><strong>{payload.target_roles?.join(", ") || "None saved"}</strong></div>
+    <div className="side-detail"><span>Locations</span><strong>{payload.preferred_locations?.join(", ") || "Remote"}</strong></div>
+    <div className="side-detail"><span>Experience</span><strong>{payload.years_experience ?? 0} years</strong></div>
+    <div className="side-detail"><span>Minimum compensation</span><strong>{payload.min_compensation || "No minimum saved"}</strong></div>
+    {pending && <button type="button" className="subtle-button" disabled={busy} onClick={() => {
+      setRoles(payload.target_roles?.join("\n") ?? "");
+      setLocations(payload.preferred_locations?.join("\n") ?? "");
+      setExperience(String(payload.years_experience ?? 0));
+      setPay(payload.min_compensation ?? "");
+      setError("");
+      setEditing(true);
+    }}>Edit preferences</button>}
+  </>;
+}
+
 function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
   cached?: CachedHistory;
   rememberHistory: (key: string, page: HistoryPage) => void;
@@ -194,7 +261,8 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
   const [resolving, setResolving] = useState<string | null>(null);
   const [searchRuns, setSearchRuns] = useState<Record<string, SearchRun>>({});
   const [panelJob, setPanelJob] = useState<string | null>(null);
-  const [panelSearch, setPanelSearch] = useState<CopilotProposal | null>(null);
+  const [panelSearchId, setPanelSearch] = useState<string | null>(null);
+  const panelSearch = messages.find(message => message.proposal?.id === panelSearchId)?.proposal;
   const scroll = useRef<HTMLDivElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
   const active = useRef<string | null>(cached?.conversation.id ?? null);
@@ -405,8 +473,24 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     }
   }
 
+  async function saveSearchFilters(id: string, filters: SearchFilters) {
+    if (resolving) return;
+    if (conversationId) forgetHistory(conversationId);
+    setResolving(id);
+    try {
+      const { payload } = await apiFetch<{ payload: CopilotProposal["payload"] }>(
+        `/api/copilot/proposals/${id}/search-preferences`,
+        { method: "PATCH", body: JSON.stringify(filters) },
+      );
+      setMessages(items => items.map(message => message.proposal?.id === id
+        ? { ...message, proposal: { ...message.proposal, payload } } : message));
+    } finally {
+      setResolving(null);
+    }
+  }
+
   async function decide(proposal: CopilotProposal, approve: boolean) {
-    if (loadingConversation) return;
+    if (loadingConversation || resolving) return;
     if (conversationId) forgetHistory(conversationId);
     setResolving(proposal.id);
     try {
@@ -457,7 +541,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
                 : <button type="button" className="subtle-button" onClick={() => editor.current?.focus()}>Reply in chat</button>}
             </div>}
           </section>}
-          {m.proposal?.action==="find_jobs"&&<SearchCard proposal={m.proposal} run={m.proposal.payload.run_id?searchRuns[m.proposal.payload.run_id]:undefined} resolving={resolving===m.proposal.id} onDecision={approve=>void decide(m.proposal!,approve)} onOpenSearch={()=>{setPanelJob(null);setPanelSearch(m.proposal!)}} onOpenJob={job=>{setJobs(items=>[job,...items.filter(item=>item.id!==job.id)]);setPanelSearch(null);setPanelJob(job.id)}}/>}
+          {m.proposal?.action==="find_jobs"&&<SearchCard proposal={m.proposal} run={m.proposal.payload.run_id?searchRuns[m.proposal.payload.run_id]:undefined} resolving={resolving===m.proposal.id} onDecision={approve=>void decide(m.proposal!,approve)} onOpenSearch={()=>{setPanelJob(null);setPanelSearch(m.proposal!.id)}} onOpenJob={job=>{setJobs(items=>[job,...items.filter(item=>item.id!==job.id)]);setPanelSearch(null);setPanelJob(job.id)}}/>}
           {m.proposal&&m.proposal.action!=="find_jobs"&&<div className="approval-card"><div><span>Review this action</span><strong>{m.proposal.detail || (m.proposal.action==="set_status" ? `Move to ${m.proposal.payload.status}` : "Save application answer")}</strong></div>{m.proposal.action==="save_answer" && <p>{m.proposal.payload.answer}</p>}<div className="approval-footer">{m.outcome ? <span><Check size={14}/>{m.outcome}</span> : <><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,true)} className="dark-button">{resolving===m.proposal.id?"Saving…":"Approve"}</button><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,false)} className="subtle-button">Decline</button></>}</div></div>}
           {m.content && <button type="button" className="copy-answer" onClick={async()=>{await navigator.clipboard.writeText(m.content);setCopied(m.id);setTimeout(()=>setCopied(null),1200)}}>{copied===m.id?<Check size={13}/>:<Copy size={13}/>} {copied===m.id?"Copied":"Copy"}</button>}
         </div>}
@@ -470,7 +554,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     </div></div>
     {(panelSearch||selectedJob)&&<aside className="copilot-side-panel" aria-label={panelSearch?"Search preferences":"Role details"}>
       <div className="side-panel-header"><div><span className="auth-kicker">{panelSearch?"REVIEW THE SEARCH":"MATCHING JOB"}</span><h2>{panelSearch?"Search preferences":selectedJob?.title}</h2></div><button type="button" className="icon-button" aria-label="Close panel" onClick={()=>{setPanelSearch(null);setPanelJob(null)}}><X size={16}/></button></div>
-      <div className="side-panel-body">{panelSearch?<><p className="panel-intro">These are the saved preferences this search will use. Opening this panel does not change them.</p><div className="side-detail"><span>Target roles</span><strong>{panelSearch.payload.target_roles?.join(", ")||"None saved"}</strong></div><div className="side-detail"><span>Locations</span><strong>{panelSearch.payload.preferred_locations?.join(", ")||"Any location"}</strong></div><div className="side-detail"><span>Experience</span><strong>{panelSearch.payload.years_experience||0} years</strong></div><div className="side-detail"><span>Minimum compensation</span><strong>{panelSearch.payload.min_compensation||"No minimum saved"}</strong></div><Link href="/settings" className="subtle-button">Edit saved preferences <ArrowUpRight size={14}/></Link></>:selectedJob&&<><div className="side-company"><span className="job-card-avatar">{selectedJob.company.slice(0,1)}</span><div><strong>{selectedJob.company}</strong><small>{selectedJob.source_ats} · {selectedJob.compensation||"Pay not listed"}</small></div><span className="score-pill">{selectedJob.match_score}% match</span></div><section><h3>Why it fits</h3><p>{selectedJob.why_match||selectedJob.summary||"Review the role to assess the fit."}</p></section>{selectedJob.missing_keywords?.length>0&&<section><h3>Worth checking</h3><p>These requirements are not clearly shown in your resume.</p><div className="chip-list">{selectedJob.missing_keywords.map(k=><span className="chip" key={k}>{k}</span>)}</div></section>}<section><h3>Role summary</h3><div className="assistant-prose"><ReactMarkdown remarkPlugins={[remarkGfm]}>{selectedJob.jd_markdown?.slice(0,2400)||"No description was captured."}</ReactMarkdown></div></section><div className="side-panel-actions"><Link href={`/jobs/${selectedJob.id}`} className="subtle-button">Open workspace</Link><a href={selectedJob.url} target="_blank" rel="noopener noreferrer" className="dark-button">Apply on employer site <ArrowUpRight size={13}/></a></div></>}
+      <div className="side-panel-body">{panelSearch?<SearchPreferencesPanel key={panelSearch.id} proposal={panelSearch} busy={Boolean(resolving)} save={filters => saveSearchFilters(panelSearch.id, filters)} />:selectedJob&&<><div className="side-company"><span className="job-card-avatar">{selectedJob.company.slice(0,1)}</span><div><strong>{selectedJob.company}</strong><small>{selectedJob.source_ats} · {selectedJob.compensation||"Pay not listed"}</small></div><span className="score-pill">{selectedJob.match_score}% match</span></div><section><h3>Why it fits</h3><p>{selectedJob.why_match||selectedJob.summary||"Review the role to assess the fit."}</p></section>{selectedJob.missing_keywords?.length>0&&<section><h3>Worth checking</h3><p>These requirements are not clearly shown in your resume.</p><div className="chip-list">{selectedJob.missing_keywords.map(k=><span className="chip" key={k}>{k}</span>)}</div></section>}<section><h3>Role summary</h3><div className="assistant-prose"><ReactMarkdown remarkPlugins={[remarkGfm]}>{selectedJob.jd_markdown?.slice(0,2400)||"No description was captured."}</ReactMarkdown></div></section><div className="side-panel-actions"><Link href={`/jobs/${selectedJob.id}`} className="subtle-button">Open workspace</Link><a href={selectedJob.url} target="_blank" rel="noopener noreferrer" className="dark-button">Apply on employer site <ArrowUpRight size={13}/></a></div></>}
       </div>
     </aside>}
   </div>;
