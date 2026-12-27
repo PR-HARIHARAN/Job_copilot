@@ -14,6 +14,12 @@
 
 ---
 
+## See JobCopilot in action
+
+[Visit the live site](https://job-copilot-theta-seven.vercel.app/landing) · [Star on GitHub](https://github.com/PR-HARIHARAN/Job_copilot)
+
+![Screen recording of the JobCopilot job search workflow](docs/media/jobcopilot-search-walkthrough.gif)
+
 ## What Does This Project Do?
 
 1. **Set up your profile.** Save target roles, preferred locations, experience, and minimum pay. Upload a master resume and optionally import GitHub projects or add stories to your Knowledge library.
