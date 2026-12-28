@@ -1017,7 +1017,7 @@ export default function OnboardingPage() {
                     htmlFor="onboarding-comp"
                     className="origin-mono-label mb-1.5 block text-originSlate"
                   >
-                    Min Pay / Stipend
+                    Preferred Pay / Stipend (informational)
                   </label>
                   <input
                     id="onboarding-comp"

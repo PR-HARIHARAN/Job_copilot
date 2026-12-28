@@ -137,7 +137,7 @@ function SearchCard({proposal,run,resolving,onDecision,onOpenSearch,onOpenJob}:{
       <span>SEARCH PREFERENCES <ArrowUpRight size={13}/></span>
       <strong>{proposal.payload.target_roles?.join(" · ")||"Your target roles"}</strong>
       <small>{proposal.payload.years_experience||0} years experience · {proposal.payload.preferred_locations?.length?proposal.payload.preferred_locations.join(", "):"Any location"}</small>
-      <small>{proposal.payload.min_compensation?`From ${proposal.payload.min_compensation}`:"No compensation floor saved"}</small>
+      <small>{proposal.payload.min_compensation?`Preferred pay: ${proposal.payload.min_compensation} (informational)`:"No pay preference saved"}</small>
     </button>
     {status==="pending"&&<div className="search-flow-actions"><button type="button" className="dark-button" disabled={resolving} onClick={()=>onDecision(true)}>{resolving?"Starting…":"Looks good · Find jobs"}</button><button type="button" className="subtle-button" disabled={resolving} onClick={()=>onDecision(false)}>Not now</button></div>}
     {status==="applied"&&<>
@@ -151,7 +151,7 @@ function SearchCard({proposal,run,resolving,onDecision,onOpenSearch,onOpenJob}:{
             <span>
               <strong>{job.company}</strong>
               <span>{job.title}</span>
-              <small>{job.compensation || "Pay not listed"}</small>
+              <small>{job.compensation || "Compensation not mentioned"}</small>
               <small>{job.why_match || job.summary || "Open to review the match"}</small>
             </span>
             <span className="score-pill">{job.match_score}%</span>
@@ -210,7 +210,7 @@ function SearchPreferencesPanel({ proposal, busy, save }: {
       <div className="preference-row"><label htmlFor="run-roles">Target roles</label><textarea id="run-roles" rows={3} value={roles} onChange={event => setRoles(event.target.value)} required disabled={busy} /></div>
       <div className="preference-row"><label htmlFor="run-locations">Locations</label><textarea id="run-locations" rows={3} value={locations} onChange={event => setLocations(event.target.value)} placeholder="Remote if left blank" disabled={busy} /></div>
       <div className="preference-row"><label htmlFor="run-experience">Years of experience</label><input id="run-experience" type="number" min={0} max={60} value={experience} onChange={event => setExperience(event.target.value)} required disabled={busy} /></div>
-      <div className="preference-row"><label htmlFor="run-pay">Minimum compensation</label><input id="run-pay" value={pay} onChange={event => setPay(event.target.value)} maxLength={200} disabled={busy} /></div>
+      <div className="preference-row"><label htmlFor="run-pay">Preferred compensation (informational)</label><input id="run-pay" value={pay} onChange={event => setPay(event.target.value)} maxLength={200} disabled={busy} /></div>
       {error && <p className="search-flow-error" role="alert">{error}</p>}
       <div className="side-panel-actions">
         <button type="submit" className="dark-button" disabled={busy || !roles.trim()}>{busy ? "Saving…" : "Save for this search"}</button>
@@ -224,7 +224,7 @@ function SearchPreferencesPanel({ proposal, busy, save }: {
     <div className="side-detail"><span>Target roles</span><strong>{payload.target_roles?.join(", ") || "None saved"}</strong></div>
     <div className="side-detail"><span>Locations</span><strong>{payload.preferred_locations?.join(", ") || "Remote"}</strong></div>
     <div className="side-detail"><span>Experience</span><strong>{payload.years_experience ?? 0} years</strong></div>
-    <div className="side-detail"><span>Minimum compensation</span><strong>{payload.min_compensation || "No minimum saved"}</strong></div>
+    <div className="side-detail"><span>Preferred compensation (informational)</span><strong>{payload.min_compensation || "No pay preference saved"}</strong></div>
     {pending && <button type="button" className="subtle-button" disabled={busy} onClick={() => {
       setRoles(payload.target_roles?.join("\n") ?? "");
       setLocations(payload.preferred_locations?.join("\n") ?? "");
