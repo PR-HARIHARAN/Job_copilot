@@ -38,7 +38,7 @@ GENERIC_LISTING_PATTERNS = (
 )
 
 TAVILY_BOARD_GROUPS = (
-    ("weekday.works", "instahyre.com", "cutshort.io", "internshala.com", "naukri.com"),
+    ("weekday.works", "instahyre.com", "cutshort.io", "internshala.com", "naukri.com", "carrerlift.in"),
     ("greenhouse.io", "lever.co", "ashbyhq.com", "workable.com", "smartrecruiters.com", "myworkdayjobs.com"),
     ("wellfound.com", "workatastartup.com", "ycombinator.com", "indeed.com", "linkedin.com"),
 )
