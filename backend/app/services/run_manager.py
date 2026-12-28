@@ -8,6 +8,7 @@ import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from typing import Any
 
 from app.config import get_settings
@@ -513,6 +514,13 @@ def _run_workflow_dispatch(
     payload = run.get("payload") or {}
     idempotency_key = str(run.get("idempotency_key") or run_id)
 
+    if workflow_type in {"daily_pipeline", "manual_job"}:
+        from app.services.user_keys import get_effective_keys
+
+        # Keep secrets out of graph state, persistence and cross-run caches.
+        config = {"configurable": {"emit": emit, "run_id": run_id, "idempotency_key": idempotency_key,
+                                   "load_keys": cache(get_effective_keys)}}
+
     if workflow_type == "daily_pipeline":
         from app.graphs.daily_pipeline import daily_pipeline_graph
 
@@ -543,7 +551,7 @@ def _run_workflow_dispatch(
                 "email_status": "pending",
                 "send_digest": payload.get("send_digest", True),
             },
-            config={"configurable": {"emit": emit, "run_id": run_id, "idempotency_key": idempotency_key}},
+            config=config,
         )
         jobs_found = len(res.get("analyzed_jobs") or [])
         email_status = res.get("email_status", "unknown")
@@ -575,7 +583,7 @@ def _run_workflow_dispatch(
                 "jobs_to_analyze": [],
                 "analyzed_jobs": [],
             },
-            config={"configurable": {"emit": emit, "run_id": run_id, "idempotency_key": idempotency_key}},
+            config=config,
         )
         analyzed = res.get("analyzed_jobs") or []
         saved_job = analyzed[0] if analyzed else None
@@ -804,7 +812,7 @@ async def subscribe_run_sse(
                     last_ping = now
 
                 try:
-                    await asyncio.wait_for(wake_event.wait(), timeout=0.5)
+                    await asyncio.wait_for(wake_event.wait(), timeout=2.0)
                 except asyncio.TimeoutError:
                     pass
     except asyncio.CancelledError:
@@ -874,6 +882,7 @@ class DurableWorker:
                 logger.error("Worker future uncaught failure for run %s: %s", run_id, exc)
 
     def _run_loop(self) -> None:
+        delay = self.poll_interval
         while not self._stop_event.is_set():
             self._wake_event.clear()
             self._reap_finished()
@@ -888,4 +897,8 @@ class DurableWorker:
             except Exception as exc:
                 logger.warning("DurableWorker poll error: %s", exc)
 
-            self._wake_event.wait(timeout=self.poll_interval)
+            # Local enqueues wake immediately. Keep cross-process pickup within five seconds by default.
+            if self._wake_event.wait(timeout=delay) or self._active:
+                delay = self.poll_interval
+            else:
+                delay = min(max(5.0, self.poll_interval), delay * 2)

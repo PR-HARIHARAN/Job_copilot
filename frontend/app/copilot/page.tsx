@@ -423,21 +423,26 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     let live = true;
     let timer: number | undefined;
     const snapshots = new Map<string, SearchRun>();
+    const settled = new Set<string>();
     const refresh = async () => {
-      const updates = await Promise.all(runIds.map(async id => {
+      await Promise.all(runIds.filter(id => !settled.has(id)).map(async id => {
         const previous = snapshots.get(id);
         try {
           const cursor = previous?.events.at(-1)?.id ?? 0;
           const data = await apiFetch<{run: Omit<SearchRun, "events">; events: RunEvent[]}>(`/api/runs/${id}/events?after_id=${cursor}`);
           const run: SearchRun = { ...data.run, events: [...(previous?.events || []), ...data.events] };
           snapshots.set(id, run);
-          return { settled: previous?.status === run.status && ["succeeded", "failed", "cancelled"].includes(run.status) && !data.events.length };
+          // Drain any remaining event pages before retiring this run.
+          if (["succeeded", "failed", "cancelled"].includes(run.status) && data.events.length < 100 &&
+              (previous?.status === run.status || data.events.some(event => ["complete", "error", "cancelled"].includes(event.event_type)))) {
+            settled.add(id);
+          }
         }
         catch { return null; }
       }));
       if (!live) return;
       setSearchRuns(prev => ({ ...prev, ...Object.fromEntries(snapshots) }));
-      if (live && !updates.every(item => item?.settled)) timer = window.setTimeout(() => void refresh(), 3500);
+      if (settled.size < runIds.length) timer = window.setTimeout(() => void refresh(), 3500);
     };
     void refresh();
     return () => { live = false; window.clearTimeout(timer); };

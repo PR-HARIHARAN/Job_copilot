@@ -2311,6 +2311,8 @@ def resolve_copilot_proposal(
             if exc.code == "P0001":
                 raise HTTPException(status_code=409, detail="Search plan expired or already resolved.") from exc
             raise
+        if payload.approve:
+            _wake_worker()
         return {"result": result.data}
     try:
         result = db.rpc("resolve_copilot_proposal", {

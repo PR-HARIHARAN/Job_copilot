@@ -3,6 +3,8 @@ import hashlib
 import logging
 import re
 import uuid
+import threading
+import time
 from datetime import datetime, timezone
 from typing import AsyncIterator
 
@@ -32,14 +34,30 @@ _ROUTER_MODEL_PREFERENCE = (
 )
 
 
+_ROUTER_CACHE: dict[bytes, tuple[float, list[str]]] = {}
+_ROUTER_LOCK = threading.Lock()
+
+
 def routing_models(api_key: str) -> list[str]:
-    """Prefer compact models from the catalog available to the current key."""
+    """Reuse the live catalog briefly across turns without storing API keys."""
+    fingerprint = hashlib.sha256(api_key.encode()).digest()
+    with _ROUTER_LOCK:
+        cached = _ROUTER_CACHE.get(fingerprint)
+        if cached and cached[0] > time.monotonic():
+            return cached[1].copy()
+
     available = [
         model["id"] for model in fetch_available_groq_models(api_key)["models"]
         if "compound" not in model["id"].lower()
     ]
     preferred = [model for model in _ROUTER_MODEL_PREFERENCE if model in available]
-    return preferred + [model for model in available if model not in preferred]
+    models = preferred + [model for model in available if model not in preferred]
+    if models:
+        with _ROUTER_LOCK:
+            if len(_ROUTER_CACHE) >= 128:
+                _ROUTER_CACHE.pop(next(iter(_ROUTER_CACHE)))
+            _ROUTER_CACHE[fingerprint] = (time.monotonic() + 300, models.copy())
+    return models
 
 
 def classify_request(api_key: str, prompt: list, writer: StreamWriter | None = None) -> tuple[RouteRequest, str]:
@@ -61,6 +79,8 @@ def classify_request(api_key: str, prompt: list, writer: StreamWriter | None = N
         if writer:
             writer({"type": "tool", "tool": f"route:{model_id}", "status": "error",
                     "detail": f"No usable RouteRequest result from {model_id}"})
+    with _ROUTER_LOCK:
+        _ROUTER_CACHE.pop(hashlib.sha256(api_key.encode()).digest(), None)
     raise ValueError("No available Groq model could route this request. Check your Groq model access and try again.")
 
 def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
@@ -69,11 +89,11 @@ def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
     db = get_supabase()
     uid = state.user_id
     writer({"type": "tool", "tool": "jobs", "status": "running", "detail": "Reading your recent applications"})
-    jobs = (db.table("job_matches").select("id,company,title,status,match_score,summary,missing_keywords")
+    jobs = (db.table("job_matches").select("id,company,title,status,match_score")
             .eq("user_id", uid).order("created_at", desc=True).limit(30).execute().data or [])
     hint = state.job_hint_id
     if hint and not any(job["id"] == hint for job in jobs):
-        extra = (db.table("job_matches").select("id,company,title,status,match_score,summary,missing_keywords")
+        extra = (db.table("job_matches").select("id,company,title,status,match_score")
                  .eq("user_id", uid).eq("id", hint).limit(1).execute().data or [])
         jobs.extend(extra)
     prior = (db.table("copilot_messages").select("role,content,job_match_id,artifact_refs")
@@ -208,6 +228,11 @@ def load_context(state: CopilotState, writer: StreamWriter) -> dict:
             writer({"type": "tool", "tool": "knowledge", "status": "error", "detail": "Knowledge base unavailable"})
     selected_detail = ""
     if selected:
+        detail = (db.table("job_matches").select("jd_markdown,summary,missing_keywords").eq("user_id", uid)
+                  .eq("id", selected["id"]).limit(1).execute().data or [])
+        if detail:
+            selected = {**selected, "summary": detail[0].get("summary"),
+                        "missing_keywords": detail[0].get("missing_keywords") or []}
         writer({
             "type": "job.card",
             "job": {
@@ -220,8 +245,6 @@ def load_context(state: CopilotState, writer: StreamWriter) -> dict:
                 "missing_keywords": selected.get("missing_keywords") or [],
             },
         })
-        detail = (db.table("job_matches").select("jd_markdown").eq("user_id", uid)
-                  .eq("id", selected["id"]).limit(1).execute().data or [])
         answers = (db.table("application_answers").select("question,final_answer,draft_answer")
                    .eq("user_id", uid).eq("job_match_id", selected["id"]).limit(5).execute().data or [])
         selected_detail = (

@@ -21,22 +21,24 @@ def test_discovery_reports_whether_tavily_was_used(key):
         tavily.return_value.search.return_value = {"results": []}
         events = []
         discover_jobs(
-            {"user_profile": {"user_id": "owner"}, "channels": ["tavily"], "search_queries": ["software jobs"]},
+            {"user_profile": {"user_id": "owner", "target_roles": ["AI Engineer"]}, "channels": ["tavily"], "search_queries": ["software jobs"]},
             {"configurable": {"emit": events.append}},
         )
     provider_events = [event for event in events if event.get("provider") == "tavily"]
     if key:
-        tavily.assert_called_once_with(api_key=key)
+        assert tavily.call_count == 2
         searches = tavily.return_value.search.call_args_list
         assert len(searches) == 5
-        assert searches[0].kwargs["include_domains"] is None
-        assert {"weekday.works", "instahyre.com", "carrerlift.in"} <= set(searches[1].kwargs["include_domains"])
-        assert "greenhouse.io" in searches[2].kwargs["include_domains"]
-        assert "wellfound.com" in searches[3].kwargs["include_domains"]
-        assert all(call.kwargs.get("start_date") for call in searches[:4])
-        assert searches[4].kwargs["include_domains"] is None
-        assert searches[4].kwargs["start_date"] is None
-        assert '"AI Engineer"' in searches[4].kwargs["query"]
+        recent = [call.kwargs for call in searches if call.kwargs["start_date"]]
+        assert len(recent) == 4
+        assert any(query["include_domains"] is None for query in recent)
+        boards = [set(query["include_domains"] or []) for query in recent]
+        assert any({"weekday.works", "instahyre.com", "carrerlift.in"} <= group for group in boards)
+        assert any("greenhouse.io" in group for group in boards)
+        assert any("wellfound.com" in group for group in boards)
+        fallback, = [call.kwargs for call in searches if not call.kwargs["start_date"]]
+        assert fallback["include_domains"] is None
+        assert '"AI Engineer"' in fallback["query"]
         assert provider_events[-1]["message"] == "Tavily returned 0 potential postings."
     else:
         tavily.assert_not_called()
@@ -216,6 +218,7 @@ def test_model_tool_routes_openers_to_text_only(message, intent):
     with (
         patch.object(copilot, "get_supabase", return_value=db),
         patch.object(copilot, "get_effective_keys", return_value=SimpleNamespace(groq_api_key="gsk_fixture")),
+        patch.object(copilot, "_ROUTER_CACHE", {}),
         patch.object(copilot, "fetch_available_groq_models", return_value={
             "models": [{"id": "openai/gpt-oss-20b"}, {"id": "llama-3.1-8b-instant"}],
         }) as catalog,
@@ -261,6 +264,7 @@ def test_router_skips_unlisted_models_and_falls_back_after_invalid_tool_args():
     from app.graphs import copilot
 
     with (
+        patch.object(copilot, "_ROUTER_CACHE", {}),
         patch.object(copilot, "fetch_available_groq_models", return_value={
             "models": [{"id": "openai/gpt-oss-120b"}, {"id": "openai/gpt-oss-20b"}],
         }),
@@ -291,3 +295,20 @@ def test_search_with_missing_role_asks_before_creating_a_proposal():
     db.table.return_value.insert.assert_not_called()
     assert result["clarification"].field == "target_roles"
     assert next(event for event in events if event["type"] == "clarification")["request"]["field"] == "target_roles"
+
+
+def test_router_catalog_is_key_scoped_and_expires():
+    from app.graphs import copilot
+
+    with (patch.object(copilot, "_ROUTER_CACHE", {}),
+          patch.object(copilot, "time") as clock,
+          patch.object(copilot, "fetch_available_groq_models",
+                       return_value={"models": [{"id": "small"}]}) as fetch):
+        clock.monotonic.return_value = 1
+        assert copilot.routing_models("first") == ["small"]
+        assert copilot.routing_models("first") == ["small"]
+        fetch.assert_called_once_with("first")
+        copilot.routing_models("second")
+        clock.monotonic.return_value = 302
+        copilot.routing_models("first")
+        assert fetch.call_count == 3

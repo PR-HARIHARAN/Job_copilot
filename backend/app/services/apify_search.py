@@ -1,15 +1,12 @@
-import logging
-import os
 import re
-from functools import lru_cache
 from langchain_apify import ApifyWrapper
 from langchain_core.documents import Document
 from app.config import get_settings
 
-logger = logging.getLogger(__name__)
-
 URL_REGEX = re.compile(r"https?://[^\s\)\]>\"']+")
 IGNORED_DOMAINS = (
+    "linkedin.com/posts/",
+    "linkedin.com/feed/",
     "linkedin.com/in/",
     "linkedin.com/company/",
     "licdn.com",
@@ -37,7 +34,6 @@ def extract_apply_urls(text: str) -> list[str]:
     return urls
 
 
-@lru_cache(maxsize=32)
 def _get_apify_wrapper(token: str) -> ApifyWrapper | None:
     clean = (token or "").strip()
     if not clean:
@@ -45,12 +41,13 @@ def _get_apify_wrapper(token: str) -> ApifyWrapper | None:
     return ApifyWrapper(apify_token=clean)
 
 
-SPAM_MARKERS = ("#jobalert", "#jobsearch", "#freshersjobs", "telegram.me", "t.me/")
+SPAM_TAGS = ("#jobalert", "#jobsearch", "#freshersjobs")
 
 
 def _is_aggregator_spam(text: str) -> bool:
     lower = (text or "").lower()
-    return any(m in lower for m in SPAM_MARKERS)
+    # A single hiring hashtag is common on legitimate recruiter posts.
+    return "telegram.me" in lower or "t.me/" in lower or sum(m in lower for m in SPAM_TAGS) >= 2
 
 
 def search_linkedin_posts(
@@ -132,6 +129,7 @@ def search_linkedin_posts(
         loader = apify.call_actor(
             actor_id=settings.APIFY_LINKEDIN_ACTOR,
             run_input=run_input,
+            timeout_secs=45,
             dataset_mapping_function=_map_linkedin_item,
         )
         for doc in loader.load():
@@ -147,7 +145,8 @@ def search_linkedin_posts(
                 }
             )
     except Exception as exc:
-        logger.error("Apify LinkedIn post search (langchain-apify) failed: %s", exc)
+        if not results:
+            raise RuntimeError("LinkedIn search failed") from exc
 
     return results
 
@@ -200,6 +199,7 @@ def search_x_posts(
         loader = apify.call_actor(
             actor_id=settings.APIFY_X_ACTOR,
             run_input=run_input,
+            timeout_secs=45,
             dataset_mapping_function=_map_x_item,
         )
         for doc in loader.load():
@@ -215,6 +215,7 @@ def search_x_posts(
                 }
             )
     except Exception as exc:
-        logger.error("Apify X.com search (langchain-apify) failed: %s", exc)
+        if not results:
+            raise RuntimeError("X search failed") from exc
 
     return results
