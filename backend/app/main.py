@@ -1898,6 +1898,8 @@ async def stream_copilot_turn(
     async def events():
         try:
             async for event in stream_copilot(user_id, payload.message, payload.job_match_id, cid):
+                if event.get("type") == "run.linked":
+                    _wake_worker()
                 yield f"data: {json.dumps(event)}\n\n"
             yield f"data: {json.dumps({'type': 'done', 'conversation_id': cid})}\n\n"
         except asyncio.CancelledError:
@@ -2213,6 +2215,8 @@ async def stream_workspace_copilot(
         try:
             async for event in stream_copilot(user_id, payload.message, payload.job_match_id,
                                               str(payload.conversation_id)):
+                if event.get("type") == "run.linked":
+                    _wake_worker()
                 yield f"data: {json.dumps(event)}\n\n"
             yield 'data: {"type":"done"}\n\n'
         except asyncio.CancelledError:

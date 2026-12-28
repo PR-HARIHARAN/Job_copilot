@@ -719,7 +719,7 @@ def execute_claimed_run(run: dict[str, Any], worker_id: str) -> None:
                 {
                     "step": "plan",
                     "status": "thinking",
-                    "message": f"Resuming interrupted run (attempt {attempts}/{max_attempts})...",
+                    "message": f"Retrying interrupted run (attempt {attempts}/{max_attempts})...",
                 }
             )
         result, complete_event = _run_workflow_dispatch(run, emit)
@@ -874,6 +874,7 @@ class DurableWorker:
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
+            self._wake_event.clear()
             self._reap_finished()
             try:
                 while len(self._active) < self.max_workers and not self._stop_event.is_set():
@@ -882,8 +883,8 @@ class DurableWorker:
                         break
                     fut = self._executor.submit(execute_claimed_run, run, self.worker_id)
                     self._active[fut] = str(run["id"])
+                    fut.add_done_callback(lambda _: self.wake())
             except Exception as exc:
                 logger.warning("DurableWorker poll error: %s", exc)
 
             self._wake_event.wait(timeout=self.poll_interval)
-            self._wake_event.clear()
