@@ -64,7 +64,10 @@ def acquire_groq_tpm_slot(
         slept += wait_for
 
 
-def _is_retryable_llm_error(exc: Exception) -> bool:
+def is_retryable_llm_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code in {408, 429} or 500 <= status_code < 600
     msg = str(exc).lower()
     return any(
         tok in msg
@@ -78,6 +81,7 @@ def invoke_with_jitter_backoff(
     max_retries: int = 2,
     base_delay: float = 1.2,
     max_delay: float = 15.0,
+    on_retry: Callable[[], None] | None = None,
 ) -> tuple[T, int]:
     """Invoke an external LLM/API callable with bounded exponential backoff + jitter. Returns (result, retries)."""
     retries = 0
@@ -85,8 +89,10 @@ def invoke_with_jitter_backoff(
         try:
             return fn(), retries
         except Exception as exc:
-            if retries >= max_retries or not _is_retryable_llm_error(exc):
+            if retries >= max_retries or not is_retryable_llm_error(exc):
                 raise
             delay = min(max_delay, base_delay * (2**retries)) + random.uniform(0.1, 0.75)
             retries += 1
+            if on_retry:
+                on_retry()
             time.sleep(delay)

@@ -97,8 +97,13 @@ def test_manual_graph_opens_existing_match_without_calling_a_model():
     model.assert_not_called()
 
 
-def test_pasted_job_reaches_shared_analysis_without_discovery_filter():
+@pytest.mark.parametrize("invalid_responses", [0, 1, 2])
+def test_pasted_job_reaches_shared_analysis_without_discovery_filter(invalid_responses):
     from app.graphs import daily_pipeline
+
+    class InvalidGroqJSON(Exception):
+        status_code = 400
+        body = {"error": {"code": "json_validate_failed", "failed_generation": "private provider payload"}}
 
     db = MagicMock()
     jobs = db.table.return_value
@@ -111,14 +116,24 @@ def test_pasted_job_reaches_shared_analysis_without_discovery_filter():
     events = []
     with patch.object(daily_pipeline, "get_supabase", return_value=db), patch.object(
         daily_pipeline, "get_effective_keys", return_value=keys
-    ), patch.object(daily_pipeline, "ChatGroq"), patch.object(
-        daily_pipeline, "_invoke_json_model", return_value=analysis
+    ), patch.object(daily_pipeline, "ChatGroq") as models, patch.object(
+        daily_pipeline, "acquire_groq_tpm_slot", return_value=0
+    ), patch.object(
+        daily_pipeline, "fetch_available_groq_models",
+        return_value={"models": [{"id": "fixture"}, {"id": "catalog-fallback"}]},
+    ) as catalog, patch.object(
+        daily_pipeline, "_invoke_json_model",
+        side_effect=[InvalidGroqJSON()] * invalid_responses + [analysis],
     ) as invoke_model:
         result = daily_pipeline.manual_job_graph.invoke({
             "user_profile": {"user_id": "user"},
             "manual_jd_text": "Search Engineer. Build an index over product descriptions. " * 3,
         }, config={"configurable": {"emit": events.append}})
-    invoke_model.assert_called_once()
+    assert invoke_model.call_count == invalid_responses + 1
     assert invoke_model.call_args.args[1] is daily_pipeline.JobAnalysisResult
+    assert catalog.call_count == int(invalid_responses == 2)
+    if invalid_responses == 2:
+        assert models.call_args.kwargs["model"] == "catalog-fallback"
+    assert "private provider payload" not in str(events)
     assert result["analyzed_jobs"][0]["id"] == "new-job"
     assert any(e.get("job_id") == "new-job" for e in events)

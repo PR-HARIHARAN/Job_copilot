@@ -332,7 +332,7 @@ def test_worker_crash_reclaim_single_execution_and_retry_exhaustion():
     final_run = db.runs[run["id"]]
     assert final_run["status"] == "succeeded"
     assert final_run["attempt_count"] == 2
-    assert any("Resuming interrupted run" in e["payload"].get("message", "") for e in db.events)
+    assert any("Retrying interrupted run" in e["payload"].get("message", "") for e in db.events)
     assert db.events[-1]["event_type"] == "complete"
 
     # Retry exhaustion visibly marks run failed with terminal event

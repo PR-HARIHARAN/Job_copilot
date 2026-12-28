@@ -20,9 +20,10 @@ from app.db import get_supabase
 from app.services.apify_search import search_linkedin_posts, search_x_posts
 from app.services.emailer import send_daily_digest_email
 from app.services.embeddings import embed_query
-from app.services.llm_throttle import acquire_groq_tpm_slot, invoke_with_jitter_backoff
+from app.services.llm_throttle import acquire_groq_tpm_slot, invoke_with_jitter_backoff, is_retryable_llm_error
+from app.services.run_manager import RunCancelledError, RunDeadlineExceededError
 from app.services.telemetry import NodeTimer
-from app.services.user_keys import get_effective_keys
+from app.services.user_keys import fetch_available_groq_models, get_effective_keys
 from app.services.vector_store import is_vector_configured, query_kb_vectors
 
 logger = logging.getLogger(__name__)
@@ -72,6 +73,104 @@ def _invoke_json_model(llm: ChatGroq, schema_cls: Type[TModel], messages: list) 
     raw = re.sub(r"\s*```$", "", raw)
     data = json.loads(raw)
     return schema_cls.model_validate(data)
+
+
+class JobAnalysisUnavailable(ValueError):
+    """A safe, user-facing failure after job analysis cannot produce a valid result."""
+
+
+def _groq_error_code(exc: Exception) -> str:
+    body = getattr(exc, "body", None)
+    if not isinstance(body, dict):
+        return ""
+    error = body.get("error", body)
+    return str(error.get("code") or "") if isinstance(error, dict) else ""
+
+
+def _analyze_with_recovery(
+    api_key: str, model: str, messages: list, config: RunnableConfig, timer: NodeTimer
+) -> JobAnalysisResult:
+    def run_attempt(model_id: str, repair: bool = False) -> JobAnalysisResult:
+        prompt = messages
+        if repair:
+            prompt = [
+                SystemMessage(content=messages[0].content + (
+                    "\nOutput exactly one complete JSON object. Use double-quoted keys and strings, "
+                    "an integer for match_score, and JSON arrays for keywords, questions, and drafts. "
+                    "Keep the summary brief and return empty arrays when the posting has no custom questions."
+                )),
+                messages[1],
+            ]
+        llm = ChatGroq(api_key=api_key, model=model_id, temperature=0, timeout=30.0, max_retries=0)
+        timer.model = model_id
+
+        def call() -> JobAnalysisResult:
+            _emit(config, {"step": "analyze", "status": "thinking", "message": f"Analyzing the job with {model_id}."})
+            tokens = max(800, sum(len(str(message.content)) for message in prompt) // 4 + 600)
+            acquire_groq_tpm_slot(api_key, model_id, tokens)
+            return _invoke_json_model(llm, JobAnalysisResult, prompt)
+
+        def report_retry() -> None:
+            timer.retries += 1
+            _emit(config, {"step": "analyze", "status": "warning",
+                           "message": "Groq is temporarily unavailable or rate-limited. Retrying shortly."})
+
+        result, _ = invoke_with_jitter_backoff(call, max_retries=1, on_retry=report_retry)
+        return result
+
+    def invalid_output(exc: Exception) -> bool:
+        return isinstance(exc, ValueError) or _groq_error_code(exc) == "json_validate_failed"
+
+    try:
+        return run_attempt(model)
+    except (RunCancelledError, RunDeadlineExceededError):
+        raise
+    except Exception as exc:
+        failure = exc
+
+    if invalid_output(failure):
+        _emit(config, {"step": "analyze", "status": "warning",
+                       "message": "Groq returned an invalid response. Retrying with a stricter format."})
+        timer.retries += 1
+        try:
+            return run_attempt(model, repair=True)
+        except (RunCancelledError, RunDeadlineExceededError):
+            raise
+        except Exception as exc:
+            failure = exc
+
+    if getattr(failure, "status_code", None) in {401, 403} and _groq_error_code(failure) not in {
+        "model_not_found", "model_decommissioned", "model_permission_blocked",
+    }:
+        raise JobAnalysisUnavailable("Groq rejected this request. Check your Groq API key in Settings.") from failure
+
+    try:
+        available = fetch_available_groq_models(api_key)["models"]
+        alternate = next(
+            (item["id"] for item in available if item["id"] != model and "compound" not in item["id"].lower()),
+            None,
+        )
+    except Exception as exc:
+        logger.warning("Job analysis fallback model lookup failed (%s)", type(exc).__name__)
+        alternate = None
+
+    if alternate:
+        _emit(config, {"step": "analyze", "status": "warning",
+                       "message": f"Switching to available Groq model {alternate}."})
+        timer.retries += 1
+        try:
+            return run_attempt(alternate, repair=True)
+        except (RunCancelledError, RunDeadlineExceededError):
+            raise
+        except Exception as exc:
+            failure = exc
+
+    message = (
+        "Groq is temporarily unavailable or rate-limited. Try importing the job again shortly."
+        if is_retryable_llm_error(failure)
+        else "Groq couldn't return a valid job analysis. Try importing again or choose a different Groq model in Settings."
+    )
+    raise JobAnalysisUnavailable(message) from failure
 
 
 def _norm_role_key(company: str, title: str) -> tuple[str, str]:
@@ -170,8 +269,8 @@ class JobFilterResult(BaseModel):
 
 
 class JobAnalysisResult(BaseModel):
-    company: str = Field(description="Company name extracted from the JD or URL.")
-    title: str = Field(description="Exact job title.")
+    company: str = Field(min_length=1, description="Company name extracted from the JD or URL.")
+    title: str = Field(min_length=1, description="Exact job title.")
     compensation: str = Field(description="Salary or stipend as disclosed in the posting, else 'Compensation not mentioned'.")
     compensation_confidence: str = Field(
         default="unknown",
@@ -725,14 +824,6 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
 
     model_name = keys.groq_model or "openai/gpt-oss-120b"
     timer.model = model_name
-    llm = ChatGroq(
-        api_key=keys.groq_api_key,
-        model=model_name,
-        temperature=0.2,
-        timeout=45.0,
-        max_retries=1,
-    )
-
     existing_roles_resp = (
         supabase.table("job_matches")
         .select("company, title")
@@ -746,7 +837,6 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
     }
 
     analyzed: list[dict] = []
-    groq_120b_calls = 0
 
     for idx, job in enumerate(jobs):
         _emit(config, {
@@ -800,40 +890,21 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
         )
 
         jd_slice = job["jd_markdown"][:5000]
-        est_tokens = max(800, (len(system_prompt) + len(jd_slice)) // 4 + 600)
-        slept = acquire_groq_tpm_slot(keys.groq_api_key, model_name, est_tokens)
-        if slept >= 1.0:
-            _emit(config, {
-                "step": "analyze",
-                "status": "thinking",
-                "message": f"Paced {slept:.1f}s to stay within Groq TPM budget...",
-            })
-
+        messages = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=(
+                f"URL: {job['url']}\n\n"
+                f"<untrusted_job_description>\n{jd_slice}\n</untrusted_job_description>"
+            )),
+        ]
         try:
-            groq_120b_calls += 1
-            analysis, call_retries = invoke_with_jitter_backoff(
-                lambda: _invoke_json_model(
-                    llm,
-                    JobAnalysisResult,
-                    [
-                        SystemMessage(content=system_prompt),
-                        HumanMessage(
-                            content=(
-                                f"URL: {job['url']}\n\n"
-                                f"<untrusted_job_description>\n{jd_slice}\n</untrusted_job_description>"
-                            )
-                        ),
-                    ],
-                )
-            )
-            timer.retries += call_retries
-        except Exception as exc:
-            logger.error("Analysis failed for %s: %s", job["url"], exc)
-            _emit(config, {
-                "step": "analyze",
-                "status": "warning",
-                "message": f"Analysis failed for {job['url']}: {exc}",
-            })
+            analysis = _analyze_with_recovery(keys.groq_api_key, model_name, messages, config, timer)
+        except JobAnalysisUnavailable as exc:
+            logger.warning("Job analysis exhausted its recovery options for %s: %s", job["url"], exc)
+            if any(state.get(field) for field in ("manual_application_url", "manual_jd_url", "manual_jd_text")):
+                timer.finish("failed")
+                raise
+            _emit(config, {"step": "analyze", "status": "warning", "message": str(exc)})
             continue
 
         role_key = _norm_role_key(analysis.company, analysis.title)
