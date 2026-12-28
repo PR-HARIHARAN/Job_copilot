@@ -97,6 +97,49 @@ def test_manual_graph_opens_existing_match_without_calling_a_model():
     model.assert_not_called()
 
 
+def test_saved_job_backfills_drafts_from_public_form_labels():
+    from app.graphs import daily_pipeline
+
+    db = MagicMock()
+    jobs = db.table.return_value
+    saved_job = {
+        "id": "existing-job", "company": "Example", "title": "Search Engineer",
+        "jd_markdown": "The role builds search systems and indexes. " * 5,
+    }
+    jobs.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [saved_job]
+    jobs.select.return_value.eq.return_value.execute.return_value.data = [saved_job]
+    jobs.select.return_value.eq.return_value.eq.return_value.execute.return_value.data = []
+    analysis = daily_pipeline.JobAnalysisResult(
+        company="Example", title="Search Engineer", compensation="Not listed",
+        match_score=86, missing_keywords=[], summary="Relevant project experience.",
+    )
+    form = """
+        <label for="skills">Your skills and <strong>AI tools</strong>*</label><textarea id="skills"></textarea>
+        <label for="email">Email address</label><input id="email">
+    """
+    draft = daily_pipeline.ApplicationDrafts(
+        extracted_questions=["Your skills and AI tools"], draft_answers=["I built an AI search project with Python."],
+    )
+    keys = SimpleNamespace(groq_api_key="fixture", groq_model="fixture", voyage_api_key="", tavily_api_key="")
+    with (
+        patch.object(daily_pipeline, "get_supabase", return_value=db),
+        patch.object(daily_pipeline, "get_effective_keys", return_value=keys),
+        patch("app.services.url_guard.safe_http_get", return_value=SimpleNamespace(status_code=200, text=form)),
+        patch.object(daily_pipeline, "_analyze_with_recovery", side_effect=[analysis, draft]) as analyze,
+    ):
+        result = daily_pipeline.manual_job_graph.invoke({
+            "user_profile": {"user_id": "user"},
+            "manual_application_url": "https://example.test/search",
+            "refresh_application_answers": True,
+        })
+    assert result["analyzed_jobs"][0]["id"] == "existing-job"
+    assert analyze.call_args.args[-1] is daily_pipeline.ApplicationDrafts
+    record = jobs.insert.call_args.args[0]
+    assert record["job_match_id"] == "existing-job"
+    assert record["question"] == "Your skills and AI tools"
+    assert record["draft_answer"] == "I built an AI search project with Python."
+
+
 @pytest.mark.parametrize("invalid_responses", [0, 1, 2])
 def test_pasted_job_reaches_shared_analysis_without_discovery_filter(invalid_responses):
     from app.graphs import daily_pipeline

@@ -570,6 +570,7 @@ def _run_workflow_dispatch(
                 "manual_application_url": (payload.get("application_url") or "").strip(),
                 "manual_jd_url": (payload.get("jd_url") or "").strip(),
                 "manual_jd_text": (payload.get("jd_text") or "").strip(),
+                "refresh_application_answers": payload.get("refresh_application_answers") is True,
                 "extracted_jobs": [],
                 "jobs_to_analyze": [],
                 "analyzed_jobs": [],

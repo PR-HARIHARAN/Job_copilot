@@ -6,10 +6,10 @@ import Link from "next/link";
 import { ArrowUpRight, BriefcaseBusiness, Check, FileText, MessageSquare, Plus, Sparkles, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { apiFetch, approveApplicationPacket, createApplicationPacket, recordApplicationOutcome, reviewTailoredResume, streamTailorResume, type ApplicationPacket, type TailorEvent } from "@/lib/api";
+import { apiFetch, approveApplicationPacket, createApplicationPacket, recordApplicationOutcome, reviewTailoredResume, streamTailorResume, type ApplicationPacket, type TailorEvent, type WorkflowRun } from "@/lib/api";
 import type { ApplicationAnswer, ChatMessage, JobMatch, ResumeVersion } from "@/lib/supabase";
 
-export default function JobPage(){const {id}=useParams<{id:string}>();return <JobPanel id={id}/>}
+export default function JobPage(){const {id}=useParams<{id:string}>();return <JobPanel key={id} id={id}/>}
 
 function JobPanel({id}:{id:string}){
   const [job,setJob]=useState<JobMatch|null>(null);
@@ -23,8 +23,58 @@ function JobPanel({id}:{id:string}){
   const [busy,setBusy]=useState(false),[tailoring,setTailoring]=useState(false);
   const [progress,setProgress]=useState("");
   const [notice,setNotice]=useState(""),[error,setError]=useState("");
+  const [draftStatus, setDraftStatus] = useState("");
+  const [drafting, setDrafting] = useState(false);
+  const [draftAttempt, setDraftAttempt] = useState(0);
   const load=async()=>{try{const data=await apiFetch<{job:JobMatch;answers:ApplicationAnswer[];messages:ChatMessage[];mapped_resume:ResumeVersion|null}>(`/api/jobs/${id}`);setJob(data.job);setAnswers(data.answers||[]);setResume(data.mapped_resume)}catch(cause){setError((cause as Error).message)}};
   useEffect(()=>{void load()},[id]);
+  const needsDrafts = job?.url?.startsWith("http") && answers.length === 0;
+  useEffect(() => {
+    if (!needsDrafts) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
+
+    async function watch(run: WorkflowRun) {
+      if (signal.aborted) return;
+      if (run.status === "queued" || run.status === "running") {
+        setDraftStatus(run.status === "queued" ? "Waiting to check the application form…" : "Checking the form and drafting answers…");
+        timer = window.setTimeout(() => {
+          void apiFetch<{ run: WorkflowRun }>(`/api/runs/${run.id}/events`, { signal })
+            .then(data => watch(data.run)).catch(showError);
+        }, 3000);
+        return;
+      }
+      if (run.status === "succeeded") {
+        const data = await apiFetch<{ answers: ApplicationAnswer[] }>(`/api/jobs/${id}`, { signal });
+        if (signal.aborted) return;
+        setAnswers(current => [...current, ...data.answers.filter(answer => !current.some(saved => saved.id === answer.id))]);
+        setDraftStatus(data.answers.length ? "Drafts are ready for review." : "No draftable questions were found on the public application page.");
+      } else {
+        setDraftStatus(run.error || "Couldn’t draft answers for this job.");
+      }
+      setDrafting(false);
+    }
+
+    function showError(cause: unknown) {
+      if (signal.aborted) return;
+      setDraftStatus((cause as Error).message || "Couldn’t check the application form.");
+      setDrafting(false);
+    }
+
+    setDrafting(true);
+    setDraftStatus("Checking the application form…");
+    void apiFetch<{ run: WorkflowRun | null }>(
+      `/api/jobs/${id}/answers/draft${draftAttempt ? "?retry=true" : ""}`, { method: "POST", signal },
+    ).then(data => {
+      if (data.run) return watch(data.run);
+      if (!signal.aborted) {
+        setDraftStatus("This job has no public application link.");
+        setDrafting(false);
+      }
+    }).catch(showError);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [id, needsDrafts, draftAttempt]);
   async function setStatus(status:JobMatch["status"]){setBusy(true);try{const data=await apiFetch<{job:JobMatch}>(`/api/jobs/${id}`,{method:"PATCH",body:JSON.stringify({status})});setJob(data.job);setNotice(`Moved to ${status}`)}catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
   async function saveAnswer(){if(!answerText.trim()||(!editing&&!newQuestion.trim()))return;setBusy(true);try{const existing=answers.find(a=>a.id===editing);const data=await apiFetch<{answer:ApplicationAnswer}>(existing?`/api/answers/${existing.id}`:`/api/jobs/${id}/answers`,{method:existing?"PATCH":"POST",body:JSON.stringify(existing?{final_answer:answerText.trim()}:{id:crypto.randomUUID(),question:newQuestion.trim(),final_answer:answerText.trim()})});setAnswers(list=>existing?list.map(a=>a.id===existing.id?data.answer:a):[...list,data.answer]);setEditing(null);setNewQuestion("");setAnswerText("");setNotice("Answer saved")}catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
   async function tailor(){setTailoring(true);setProgress("Preparing your resume…");setError("");try{await streamTailorResume(id,[],[],(evt:TailorEvent)=>{setProgress(evt.message);if(evt.saved_resume)setResume(evt.saved_resume)});setNotice("Tailored resume ready for review")}catch(cause){setError((cause as Error).message)}finally{setTailoring(false)}}
@@ -37,7 +87,7 @@ function JobPanel({id}:{id:string}){
     {error&&<div className="chat-error" role="alert">{error}<button onClick={()=>setError("")}><X size={14}/></button></div>}{notice&&<div className="panel-notice"><Check size={13}/> {notice}</div>}
     <div className="panel-toolbar"><div className="segmented">{[["overview","Overview"],["answers","Answers"],["resume","Resume"],["apply","Apply"]].map(([key,label])=><button key={key} className={tab===key?"is-active":""} type="button" onClick={()=>setTab(key as typeof tab)}>{label}</button>)}</div><span className="score-pill">{job.match_score}% match</span><span className="status-pill">{job.status.replaceAll("_"," ")}</span></div>
     {tab==="overview"&&<div className="job-detail-grid"><div><section className="preference-card"><h2>Copilot’s take</h2><p className="job-summary">{job.summary||job.why_match||"Review the details and ask Copilot how this role fits."}</p>{job.missing_keywords?.length>0&&<><h3>Keywords to address</h3><div className="chip-list">{job.missing_keywords.map(k=><span className="chip" key={k}>{k}</span>)}</div></>}</section><section className="preference-card"><h2>Job description</h2><div className="assistant-prose job-description"><ReactMarkdown remarkPlugins={[remarkGfm]}>{job.jd_markdown||"No description was captured."}</ReactMarkdown></div></section></div><aside className="job-side"><section className="preference-card"><h2>Next step</h2><p className="panel-intro">Review the role, tailor your resume, then approve the application before submitting.</p><button className="dark-button" type="button" onClick={()=>setTab("resume")}><FileText size={14}/> Prepare resume</button></section><section className="preference-card"><h2>Track this role</h2><div className="chip-list"><button className="chip" onClick={()=>void setStatus("saved")} disabled={busy}>Save</button><button className="chip" onClick={()=>void setStatus("ready_to_apply")} disabled={busy}>Ready to apply</button><button className="chip" onClick={()=>void setStatus("applied")} disabled={busy}>Applied</button></div></section><a className="subtle-button" href={job.url} target="_blank" rel="noopener noreferrer">Original posting <ArrowUpRight size={14}/></a></aside></div>}
-    {tab==="answers"&&<div className="job-narrow"><div className="section-row"><div><h2>Application answers</h2><p>Review every draft before using it.</p></div><button className="subtle-button" onClick={()=>{setEditing("");setNewQuestion("");setAnswerText("")}}><Plus size={14}/> Add question</button></div>{answers.length===0&&<div className="panel-empty small"><FileText size={20}/><h2>No answers yet</h2><p>Paste a question below or ask Copilot to draft one.</p></div>}{answers.map(a=><div className="preference-card" key={a.id}><h2>{a.question}</h2><p className="job-summary">{a.final_answer||a.draft_answer||"No draft yet"}</p><button className="subtle-button" onClick={()=>{setEditing(a.id);setNewQuestion(a.question);setAnswerText(a.final_answer||a.draft_answer)}}>Edit answer</button></div>)}{editing!==null&&<div className="preference-card"><h2>{editing?"Edit answer":"Add question"}</h2>{!editing&&<div className="preference-row"><label>Question</label><input value={newQuestion} onChange={e=>setNewQuestion(e.target.value)} placeholder="Paste the application question"/></div>}<div className="preference-row"><label>Answer</label><textarea rows={8} value={answerText} onChange={e=>setAnswerText(e.target.value)} placeholder="Draft your answer"/></div><div className="panel-header-actions"><button className="dark-button" disabled={busy} onClick={()=>void saveAnswer()}>Save answer</button><button className="subtle-button" onClick={()=>setEditing(null)}>Cancel</button></div></div>}</div>}
+    {tab==="answers"&&<div className="job-narrow"><div className="section-row"><div><h2>Application answers</h2><p>Review every draft before using it.</p></div><button className="subtle-button" onClick={()=>{setEditing("");setNewQuestion("");setAnswerText("")}}><Plus size={14}/> Add question</button></div>{answers.length===0&&<div className="panel-empty small"><FileText size={20}/><h2>{drafting ? "Preparing answers" : "No answers yet"}</h2><p role="status">{draftStatus || "Add a question or ask Copilot to draft an answer."}</p>{needsDrafts && !drafting && draftStatus && <button type="button" className="subtle-button" onClick={()=>setDraftAttempt(attempt=>attempt+1)}>Check form again</button>}</div>}{answers.map(a=><div className="preference-card" key={a.id}><h2>{a.question}</h2><p className="job-summary">{a.final_answer||a.draft_answer||"No draft yet"}</p><button className="subtle-button" onClick={()=>{setEditing(a.id);setNewQuestion(a.question);setAnswerText(a.final_answer||a.draft_answer)}}>Edit answer</button></div>)}{editing!==null&&<div className="preference-card"><h2>{editing?"Edit answer":"Add question"}</h2>{!editing&&<div className="preference-row"><label>Question</label><input value={newQuestion} onChange={e=>setNewQuestion(e.target.value)} placeholder="Paste the application question"/></div>}<div className="preference-row"><label>Answer</label><textarea rows={8} value={answerText} onChange={e=>setAnswerText(e.target.value)} placeholder="Draft your answer"/></div><div className="panel-header-actions"><button className="dark-button" disabled={busy} onClick={()=>void saveAnswer()}>Save answer</button><button className="subtle-button" onClick={()=>setEditing(null)}>Cancel</button></div></div>}</div>}
     {tab==="resume"&&<div className="job-narrow"><section className="preference-card"><h2>Tailored resume</h2><p className="panel-intro">Copilot rewrites relevant sections using only your existing experience and knowledge.</p>{resume?<div className="resume-row"><div className="job-card-avatar"><FileText size={16}/></div><div className="list-row-main"><strong>{resume.name}</strong><small>{resume.review_status||"Draft"}</small></div>{resume.pdf_url&&<a href={resume.pdf_url} target="_blank" rel="noopener noreferrer" className="subtle-button">Preview</a>}</div>:<p className="job-summary">No tailored resume for this role yet.</p>}{resume?.review_status==="needs_review"&&<div className="panel-header-actions" style={{marginTop:12}}><button className="dark-button" disabled={busy} onClick={()=>void review("approve")}>Approve resume</button><button className="subtle-button" disabled={busy} onClick={()=>void review("reject")}>Reject</button></div>}<button className="subtle-button" disabled={tailoring} style={{marginTop:14}} onClick={()=>void tailor()}><Sparkles size={14}/>{tailoring?"Tailoring…":resume?"Tailor again":"Tailor my resume"}</button>{tailoring&&<p className="panel-intro" style={{margin:"10px 0 0"}}>{progress}</p>}</section><Link className="subtle-button" href="/resume">View all resumes <ArrowUpRight size={14}/></Link></div>}
     {tab==="apply"&&<div className="job-narrow"><section className="preference-card"><h2>Your application</h2><p className="panel-intro">Review the resume and answers. You control the final submission.</p><div className="application-summary"><div><span>Role</span><strong>{job.title} at {job.company}</strong></div><div><span>Resume</span><strong>{resume?.name||"No tailored resume selected"}</strong></div><div><span>Answers</span><strong>{answers.length} ready</strong></div><div><span>Status</span><strong>{packet?.status||"Not prepared"}</strong></div></div>{!packet?<button className="dark-button" disabled={busy} onClick={()=>void preparePacket()}>Prepare application</button>:!packet.approved_at?<button className="dark-button" disabled={busy} onClick={()=>void approvePacket()}>Approve application</button>:<div className="application-actions"><a className="dark-button" href={packet.destination_url||job.url} target="_blank" rel="noopener noreferrer">Open application <ArrowUpRight size={14}/></a><button className="subtle-button" disabled={busy} onClick={()=>void outcome("submitted")}>I submitted it</button><button className="subtle-button" disabled={busy} onClick={()=>void outcome("needs_follow_up")}>Needs follow up</button></div>}</section></div>}
   </div>

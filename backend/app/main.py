@@ -1029,6 +1029,36 @@ def get_job_detail(
     }
 
 
+@app.post("/api/jobs/{job_id}/answers/draft")
+def queue_application_answer_drafts(
+    job_id: uuid.UUID,
+    request: Request,
+    retry: bool = False,
+    user_id: str = Depends(get_current_user_id),
+):
+    enforce_user_rate_limit(request, user_id, "draft_application_answers", 15, window_seconds=600)
+    job = (
+        get_supabase().table("job_matches").select("url")
+        .eq("id", str(job_id)).eq("user_id", user_id).limit(1).execute().data or []
+    )
+    if not job:
+        raise HTTPException(status_code=404, detail="Job match not found.")
+    url = job[0]["url"]
+    if not url.startswith(("http://", "https://")):
+        return {"run": None}
+    run, created = enqueue_or_get_run(
+        user_id=user_id,
+        workflow_type="manual_job",
+        payload={"application_url": url, "refresh_application_answers": True},
+        idempotency_key="" if retry else f"application-answers:v1:{job_id}",
+        active_dedup_key=f"application-answers:{job_id}",
+        trigger_source="user",
+    )
+    if created:
+        _wake_worker()
+    return {"run": run}
+
+
 class TailorStreamRequest(BaseModel):
     skills_to_add: list[str] = Field(default_factory=list, max_length=40)
     skills_to_remove: list[str] = Field(default_factory=list, max_length=40)
