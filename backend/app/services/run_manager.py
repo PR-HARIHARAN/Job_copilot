@@ -23,6 +23,16 @@ _SUBSCRIBER_LOCK = threading.Lock()
 _SUBSCRIBER_WAITERS: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
 
 
+class LeaseLost(RuntimeError):
+    """Another worker has reclaimed this attempt."""
+
+
+def public_run(row: dict) -> dict:
+    if "_search_checkpoint" in (row.get("result") or {}):
+        return {**row, "result": {}}
+    return row
+
+
 class RunCancelledError(RuntimeError):
     """Raised cleanly when a workflow run is cancelled by the user."""
 
@@ -123,7 +133,7 @@ def enqueue_or_get_run(
             or []
         )
         if existing_idemp:
-            return existing_idemp[0], False
+            return public_run(existing_idemp[0]), False
 
     # 2. Reuse already-queued/running run matching active_dedup_key (per-user lock)
     if clean_dedup:
@@ -139,7 +149,7 @@ def enqueue_or_get_run(
             or []
         )
         if existing_active:
-            return existing_active[0], False
+            return public_run(existing_active[0]), False
 
     run_id = str(uuid.uuid4())
     now = _now_utc()
@@ -180,7 +190,7 @@ def enqueue_or_get_run(
                 or []
             )
             if winner:
-                return winner[0], False
+                return public_run(winner[0]), False
 
         if clean_idemp:
             winner = (
@@ -196,7 +206,7 @@ def enqueue_or_get_run(
                 or []
             )
             if winner:
-                return winner[0], False
+                return public_run(winner[0]), False
         raise
 
 
@@ -212,7 +222,7 @@ def get_run(run_id: str, user_id: str) -> dict[str, Any] | None:
         .data
         or []
     )
-    return rows[0] if rows else None
+    return public_run(rows[0]) if rows else None
 
 
 def list_user_runs(user_id: str, workflow_type: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
@@ -226,7 +236,7 @@ def list_user_runs(user_id: str, workflow_type: str | None = None, limit: int = 
     )
     if workflow_type:
         query = query.eq("workflow_type", workflow_type)
-    return query.execute().data or []
+    return [public_run(row) for row in query.execute().data or []]
 
 
 def append_run_event(
@@ -319,6 +329,7 @@ def cancel_run(run_id: str, user_id: str) -> dict[str, Any] | None:
             .update(
                 {
                     "status": "cancelled",
+                    "result": {},
                     "cancel_requested": True,
                     "error": "Cancelled by user.",
                     "finished_at": now_iso,
@@ -351,7 +362,7 @@ def cancel_run(run_id: str, user_id: str) -> dict[str, Any] | None:
         .data
         or []
     )
-    return updated[0] if updated else existing
+    return public_run(updated[0]) if updated else existing
 
 
 def claim_next_run(worker_id: str, lease_seconds: int = 60) -> dict[str, Any] | None:
@@ -402,10 +413,23 @@ def renew_run_lease(
         return True, False, False
 
 
-def _mark_run_succeeded(run_id: str, user_id: str, result: dict[str, Any], complete_event: dict[str, Any]) -> None:
-    supabase = get_supabase()
+def _update_attempt(run: dict, values: dict) -> None:
+    # A stale worker must never replace a newer attempt's progress or terminal result.
+    rows = (get_supabase().table("workflow_runs").update(values)
+            .eq("id", str(run["id"])).eq("user_id", str(run["user_id"]))
+            .eq("status", "running").eq("lease_owner", run["lease_owner"])
+            .eq("attempt_count", run["attempt_count"]).select("id,cancel_requested").execute().data)
+    if not rows:
+        raise LeaseLost("Run is no longer owned by this attempt.")
+    if rows[0].get("cancel_requested") and "status" not in values:
+        raise RunCancelledError("Run cancelled by user.")
+
+
+def _mark_run_succeeded(run: dict, result: dict[str, Any], complete_event: dict[str, Any]) -> None:
+    run_id, user_id = str(run["id"]), str(run["user_id"])
     now_iso = _now_iso()
-    supabase.table("workflow_runs").update(
+    _update_attempt(
+        run,
         {
             "status": "succeeded",
             "result": result,
@@ -414,22 +438,24 @@ def _mark_run_succeeded(run_id: str, user_id: str, result: dict[str, Any], compl
             "finished_at": now_iso,
             "updated_at": now_iso,
         }
-    ).eq("id", run_id).eq("user_id", user_id).execute()
+    )
     append_run_event(run_id, user_id, "complete", complete_event)
 
 
-def _mark_run_cancelled(run_id: str, user_id: str, message: str = "Cancelled by user.") -> None:
-    supabase = get_supabase()
+def _mark_run_cancelled(run: dict, message: str = "Cancelled by user.") -> None:
+    run_id, user_id = str(run["id"]), str(run["user_id"])
     now_iso = _now_iso()
-    supabase.table("workflow_runs").update(
+    _update_attempt(
+        run,
         {
             "status": "cancelled",
+            "result": {},
             "error": message,
             "leased_until": None,
             "finished_at": now_iso,
             "updated_at": now_iso,
         }
-    ).eq("id", run_id).eq("user_id", user_id).execute()
+    )
     append_run_event(
         run_id,
         user_id,
@@ -439,7 +465,6 @@ def _mark_run_cancelled(run_id: str, user_id: str, message: str = "Cancelled by 
 
 
 def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
-    supabase = get_supabase()
     run_id = str(run["id"])
     user_id = str(run["user_id"])
     attempts = int(run.get("attempt_count") or 1)
@@ -451,15 +476,17 @@ def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
     safe_msg = _sanitize_error_message(exc)
 
     if non_retryable:
-        supabase.table("workflow_runs").update(
+        _update_attempt(
+            run,
             {
                 "status": "failed",
+                "result": {},
                 "error": safe_msg,
                 "leased_until": None,
                 "finished_at": now.isoformat(),
                 "updated_at": now.isoformat(),
             }
-        ).eq("id", run_id).eq("user_id", user_id).execute()
+        )
         append_run_event(
             run_id,
             user_id,
@@ -467,7 +494,8 @@ def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
             {"step": "error", "status": "error", "message": safe_msg},
         )
     else:
-        supabase.table("workflow_runs").update(
+        _update_attempt(
+            run,
             {
                 "status": "queued",
                 "error": safe_msg,
@@ -475,7 +503,7 @@ def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
                 "lease_owner": "",
                 "updated_at": now.isoformat(),
             }
-        ).eq("id", run_id).eq("user_id", user_id).execute()
+        )
         append_run_event(
             run_id,
             user_id,
@@ -523,6 +551,7 @@ def _run_workflow_dispatch(
 
     if workflow_type == "daily_pipeline":
         from app.graphs.daily_pipeline import daily_pipeline_graph
+        from app.services.search_checkpoint import encode_checkpoint, restore_checkpoint
 
         profile = _load_profile(user_id)
         override = payload.get("profile_override") or {}
@@ -533,23 +562,34 @@ def _run_workflow_dispatch(
                     "min_compensation", "search_preferences",
                 ) if key in override
             }}
-        channels = payload.get("channels") or ["tavily", "linkedin", "x"]
+        restored = restore_checkpoint(run, profile)
+        if restored:
+            action = {
+                "discover_jobs": "searching for postings",
+                "extract_jds": "reading job descriptions",
+                "filter_jobs": "verifying remaining postings",
+                "analyze_and_draft": "analyzing remaining matches",
+                "send_digest_email": "finalizing results",
+                "complete": "saving results",
+            }[restored["resume_step"]]
+            emit({"step": "recovery", "status": "thinking", "message": f"Resumed search from saved progress. Now {action}."})
+
+        def checkpoint(step: str, state: dict) -> None:
+            deadline = _parse_iso(run.get("deadline_at"))
+            if deadline and _now_utc() >= deadline:
+                raise RunDeadlineExceededError("Run exceeded execution deadline.")
+            _update_attempt(run, {"result": encode_checkpoint(run, step, state), "updated_at": _now_iso()})
+
+        if run.get("lease_owner"):
+            config["configurable"]["checkpoint"] = checkpoint
         res = daily_pipeline_graph.invoke(
             {
                 "user_profile": profile,
-                "channels": channels,
+                "channels": payload.get("channels") or ["tavily", "linkedin", "x"],
                 "run_id": run_id,
                 "idempotency_key": idempotency_key,
-                "search_plan": {},
-                "search_queries": [],
-                "social_queries": [],
-                "search_urls": [],
-                "social_posts": [],
-                "extracted_jobs": [],
-                "jobs_to_analyze": [],
-                "analyzed_jobs": [],
-                "email_status": "pending",
                 "send_digest": payload.get("send_digest", True),
+                **restored,
             },
             config=config,
         )
@@ -692,6 +732,7 @@ def execute_claimed_run(run: dict[str, Any], worker_id: str) -> None:
     lease_seconds = int(cfg.WORKER_LEASE_SECONDS)
     heartbeat_interval = max(3, int(cfg.WORKER_HEARTBEAT_SECONDS))
 
+    lost = threading.Event()
     cancel_flag = threading.Event()
     deadline_flag = threading.Event()
     stop_heartbeat = threading.Event()
@@ -699,6 +740,8 @@ def execute_claimed_run(run: dict[str, Any], worker_id: str) -> None:
     def _heartbeat_loop() -> None:
         while not stop_heartbeat.wait(heartbeat_interval):
             lease_ok, cancel_req, deadline_hit = renew_run_lease(run_id, worker_id, lease_seconds)
+            if not lease_ok:
+                lost.set()
             if cancel_req:
                 cancel_flag.set()
             if deadline_hit:
@@ -714,6 +757,8 @@ def execute_claimed_run(run: dict[str, Any], worker_id: str) -> None:
     hb_thread.start()
 
     def emit(event: dict[str, Any]) -> None:
+        if lost.is_set():
+            raise LeaseLost()
         if cancel_flag.is_set():
             raise RunCancelledError("Run cancelled by user.")
         deadline = _parse_iso(run.get("deadline_at"))
@@ -733,11 +778,13 @@ def execute_claimed_run(run: dict[str, Any], worker_id: str) -> None:
             )
         result, complete_event = _run_workflow_dispatch(run, emit)
         if cancel_flag.is_set():
-            _mark_run_cancelled(run_id, user_id)
+            _mark_run_cancelled(run)
             return
-        _mark_run_succeeded(run_id, user_id, result, complete_event)
+        _mark_run_succeeded(run, result, complete_event)
+    except LeaseLost:
+        logger.info("Stopped stale worker for run %s", run_id)
     except RunCancelledError:
-        _mark_run_cancelled(run_id, user_id)
+        _mark_run_cancelled(run)
     except Exception as exc:
         logger.warning("Durable run %s (%s) failed: %s", run_id, run.get("workflow_type"), exc)
         _mark_run_failed_or_retry(run, exc)

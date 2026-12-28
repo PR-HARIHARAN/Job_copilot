@@ -53,6 +53,7 @@ from app.services.run_manager import (
     enqueue_or_get_run,
     get_run,
     list_run_events,
+    public_run,
     list_user_runs,
     subscribe_run_sse,
 )
@@ -411,7 +412,7 @@ def list_cron_runs(
         .data
         or []
     )
-    return {"runs": rows}
+    return {"runs": [public_run(row) for row in rows]}
 
 
 @app.post("/api/cron/reconcile")

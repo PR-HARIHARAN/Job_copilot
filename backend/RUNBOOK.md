@@ -15,12 +15,17 @@
 ## 2. Rollback Procedure
 - **Vercel:** Roll back to the previous deployment in Vercel Dashboard → Deployments → Promote to Production.
 - **Render:** Roll back to the previous image/commit in Render Dashboard → Events → Rollback.
-- **Worker Leases:** If a worker is stuck mid-run during rollback, clear expired leases safely in SQL (never drop `workflow_runs`):
+- **Worker leases** are reclaimed automatically by the next available worker after `leased_until` expires. Leave the run row intact. Inspect progress with this read-only query.
   ```sql
-  UPDATE public.workflow_runs
-  SET status = 'queued', worker_id = NULL, lease_expires_at = NULL
-  WHERE status = 'running' AND lease_expires_at < now();
+  SELECT id, status, attempt_count, max_attempts, lease_owner, leased_until, deadline_at,
+         result ? '_search_checkpoint' AS has_checkpoint
+  FROM public.workflow_runs
+  WHERE workflow_type = 'daily_pipeline' AND status IN ('queued', 'running')
+  ORDER BY created_at DESC LIMIT 20;
   ```
+- Scheduled and approved searches store one compressed, encrypted checkpoint in `workflow_runs.result`. The worker replaces it with the final result on success. The app hides checkpoints from run responses. Keep the encryption key or its previous version available until active runs finish.
+- A replacement worker resumes the next stage, reuses completed verification decisions and skips saved analyses. Work in flight before a checkpoint commits can repeat. Digest logging and a per-run Resend idempotency key reduce duplicate sends. SMTP cannot guarantee deduplication after delivery but before logging.
+- Recovery needs a running worker, remaining attempts and time before the original deadline. Look for a `recovery` event in the run history. Rolling back to an older worker without checkpoint support restarts the pipeline.
 - **Migrations:** Migrations `0001`–`0009` are additive/guarded. Prefer forward fixes; only restore from backup if data corruption is confirmed.
 
 ## 3. Credential Rotation (`API_KEY_ENCRYPTION_SECRET`)

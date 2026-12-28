@@ -182,6 +182,7 @@ def send_daily_digest_email(
     keys: "UserRuntimeKeys | None" = None,
     *,
     preview: bool = False,
+    idempotency_key: str = "",
 ) -> str:
     """Send the JobCopilot digest via the user's Gmail SMTP or Resend key."""
     if not to_email:
@@ -224,6 +225,7 @@ def send_daily_digest_email(
             "to": [to_email],
             "subject": subject,
             "html": html_body,
-        }
+        },
+        options={"idempotency_key": idempotency_key} if idempotency_key else None,
     )
     return "sent_resend"

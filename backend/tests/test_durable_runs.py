@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import uuid
 
+import pytest
+
 from fastapi.testclient import TestClient
 
 from app.db import get_current_user_id
@@ -139,7 +141,9 @@ class _TableQuery:
         self._limit: int | None = None
 
     def select(self, *_args, **_kwargs):
-        self._op = "select"
+        # PostgREST select after update controls the returned columns.
+        if self._op != "update":
+            self._op = "select"
         return self
 
     def insert(self, payload):
@@ -582,3 +586,91 @@ def test_idempotent_job_answers_email_vector_and_resume_cleanup():
         except RuntimeError:
             pass
     cleanup_mock.assert_called_once_with("u-res", ["u-res/f.pdf", "u-res/f.typ"])
+
+
+@pytest.mark.parametrize("boundary", ["filter_jobs", "analyze_and_draft", "send_digest_email", "complete"])
+def test_search_reclaims_after_crash_without_repeating_completed_calls(boundary):
+    from app.graphs import daily_pipeline as pipeline
+    from app.services.search_checkpoint import restore_checkpoint
+
+    class WorkerStopped(BaseException):
+        pass
+
+    db = _InMemoryDurableDB()
+    db.profiles = [{"user_id": "owner", "target_roles": ["Engineer"], "resume_text": "private resume"}]
+    keys = SimpleNamespace(groq_api_key="test", tavily_api_key="test", apify_api_token="",
+                           voyage_api_key="", groq_model="test")
+    urls = ["https://example.org/jobs/1", "https://example.org/jobs/2"]
+    plan = pipeline.SearchPlanResult(candidate_summary="Engineer", search_queries=["Engineer"], social_queries=[])
+    decisions = [
+        pipeline.JobFilterResult(company_name=name, role_title="Engineer", company_verified=True,
+            is_good_company=True, company_tier="Startup", is_open=True, location="Remote",
+            posting_year="Not listed", experience_matches=True, priority_rank=9, keep=True, reason="Fit")
+        for name in ("A", "B")
+    ]
+    analyses = [
+        pipeline.JobAnalysisResult(company=name, title="Engineer", match_score=score,
+            compensation="Compensation not mentioned", missing_keywords=[], summary="Fit")
+        for name, score in [("A", 85), ("B", 95)]
+    ]
+    write = run_manager._update_attempt
+
+    def interrupt(run, values):
+        write(run, values)
+        if not values.get("result", {}).get("_search_checkpoint"):
+            return
+        restored = restore_checkpoint(db.runs[run["id"]], {})
+        if restored["resume_step"] != boundary:
+            return
+        if boundary == "filter_jobs" and not restored.get("verified"):
+            return
+        if boundary == "analyze_and_draft" and not restored.get("analyzed_jobs"):
+            return
+        raise WorkerStopped
+
+    with (patch.object(run_manager, "get_supabase", return_value=db),
+          patch("app.services.user_keys.get_effective_keys", return_value=keys),
+          patch.object(pipeline, "get_supabase") as storage,
+          patch.object(pipeline, "TavilyClient") as tavily,
+          patch.object(pipeline, "ChatGroq"),
+          patch.object(pipeline, "_invoke_json_model", side_effect=[plan, *decisions]) as model,
+          patch.object(pipeline, "_analyze_with_recovery", side_effect=analyses) as analyze,
+          patch.object(pipeline, "send_daily_digest_email", return_value="sent_resend") as email):
+        table = storage.return_value.table.return_value
+        query = table.select.return_value.eq.return_value
+        query.execute.return_value.data = [{"url": "https://example.org/old", "company": "Old", "title": "Role"}]
+        query.eq.return_value.limit.return_value.execute.return_value.data = []
+        query.eq.return_value.like.return_value.limit.return_value.execute.return_value.data = []
+        table.insert.return_value.execute.side_effect = [
+            SimpleNamespace(data=[{"id": name, "url": url, "company": name, "title": "Engineer",
+                                   "match_score": score}])
+            for name, url, score in zip(("A", "B"), urls, (85, 95))
+        ] + [SimpleNamespace(data=[])]
+        tavily.return_value.search.return_value = {"results": [{"url": url, "title": "Engineer"} for url in urls]}
+        tavily.return_value.extract.return_value = {"results": [
+            {"url": url, "raw_content": "Engineering role " * 20} for url in urls
+        ]}
+        run, _ = enqueue_or_get_run(user_id="owner", workflow_type="daily_pipeline")
+        first = run_manager.claim_next_run("first")
+        with patch.object(run_manager, "_update_attempt", side_effect=interrupt), pytest.raises(WorkerStopped):
+            execute_claimed_run(first, "first")
+        row = db.runs[run["id"]]
+        assert "_search_checkpoint" in row["result"]
+        assert run_manager.get_run(run["id"], "owner")["result"] == {}
+        assert run_manager.list_user_runs("owner")[0]["result"] == {}
+        with pytest.raises(ValueError, match="restore"):
+            restore_checkpoint({**row, "user_id": "other"}, {})
+        row["leased_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        replacement = run_manager.claim_next_run("replacement")
+        with pytest.raises(run_manager.LeaseLost):
+            run_manager._mark_run_succeeded(first, {}, {})
+        execute_claimed_run(replacement, "replacement")
+        assert row["status"] == "succeeded", row["error"]
+        assert row["result"] == {"jobs_found": 2, "job_ids": ["B", "A"], "email_status": "sent_resend"}
+        assert model.call_count == 3
+        assert tavily.return_value.search.call_count == 5
+        assert tavily.return_value.extract.call_count == 1
+        assert analyze.call_count == 2
+        assert email.call_count == 1
+        assert email.call_args.kwargs["idempotency_key"] == f"digest/{run['id']}"
+        assert any(event["event_type"] == "recovery" for event in db.events)
