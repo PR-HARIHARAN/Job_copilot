@@ -24,9 +24,10 @@ type Message = {
   outcome?: string;
   clarification?: CopilotClarification;
   importRunId?: string;
+  searchRunId?: string;
 };
 type RunEvent = { id: number; event_type: string; payload: { status?: string; message?: string; job_id?: string; provider?: string } };
-type SearchRun = { status: string; result?: { job_ids?: string[]; jobs_found?: number; job_id?: string | null; job?: JobMatch | null }; error?: string; events: RunEvent[] };
+type SearchRun = { status: string; can_resume?: boolean; result?: { job_ids?: string[]; jobs_found?: number; job_id?: string | null; job?: JobMatch | null }; error?: string; events: RunEvent[] };
 type Stored = Omit<Message, "id"> & {
   id: string;
   artifact_refs?: Array<{type: string; request?: CopilotClarification; run_id?: string; workflow_type?: string}>;
@@ -43,6 +44,7 @@ function restoreMessage(message: Stored): Message {
     outcome: message.proposal?.status && message.proposal.status !== "pending" ? message.proposal.status : undefined,
     clarification: message.artifact_refs?.find(ref => ref.type === "clarification")?.request,
     importRunId: message.artifact_refs?.find(ref => ref.type === "run.linked" && ref.workflow_type === "manual_job")?.run_id,
+    searchRunId: message.artifact_refs?.find(ref => ref.type === "run.linked" && ref.workflow_type === "daily_pipeline")?.run_id,
     trace: (message.activity || []).reduce(recordActivity, []),
   };
 }
@@ -81,6 +83,18 @@ function searchTrace(run?: SearchRun): TraceStep[] {
   const stages = new Map<string, TraceStep>();
   for (const event of run?.events ?? []) {
     const status = event.payload.status;
+    if (event.event_type === "error" && run?.status !== "failed") {
+      // A resumed run retains the old events, including waits from the failed attempt.
+      for (const [key, stage] of stages) {
+        if (stage.status === "running") stages.delete(key);
+      }
+      continue;
+    }
+    if (event.event_type === "recovery" || status === "fallback") {
+      const key = status === "fallback" ? event.event_type + "-fallback" : "recovery";
+      if (event.payload.message) stages.set(key, { key, label: event.payload.message, status: "done" });
+      continue;
+    }
     if (event.payload.provider === "tavily" && event.payload.message && status) {
       stages.set("tavily", { key: "tavily", label: event.payload.message,
         status: status === "done" ? "done" : status === "thinking" ? "running" : "error" });
@@ -89,6 +103,10 @@ function searchTrace(run?: SearchRun): TraceStep[] {
     const labels = searchStages[event.event_type];
     if (!labels) continue;
     const key = event.event_type;
+    if (status === "retrying" && event.payload.message) {
+      stages.set(key, { key, label: event.payload.message, status: "running" });
+      continue;
+    }
     if (status === "done") stages.set(key, { key, label: event.payload.job_id ? "Saved a verified match" : labels[1], status });
     else if (status === "thinking" || status === "running" || status === "started") {
       stages.set(key, { key, label: labels[0], status: "running" });
@@ -96,8 +114,12 @@ function searchTrace(run?: SearchRun): TraceStep[] {
       stages.set(key, { key, label: `${labels[0]} failed`, status: "error" });
     }
   }
+  if (run?.status === "queued") stages.set("queued", { key: "queued", label: "Waiting for a worker", status: "running" });
   if (run?.status === "succeeded") stages.set("complete", { key: "complete", label: "Search complete", status: "done" });
   if (run?.status === "failed" || run?.status === "cancelled") {
+    for (const [key, stage] of stages) {
+      if (stage.status === "running") stages.set(key, { key, label: searchStages[key]?.[0] ?? stage.label, status: "error" });
+    }
     stages.set("stopped", { key: "stopped", label: run.status === "failed" ? "Search failed" : "Search stopped", status: "error" });
   }
   return [...stages.values()];
@@ -132,10 +154,26 @@ function JobImportCard({run}: {run?: SearchRun}) {
   </section>;
 }
 
-function SearchCard({proposal,run,resolving,onDecision,onOpenSearch,onOpenJob}:{
-  proposal:CopilotProposal;run?:SearchRun;resolving:boolean;
-  onDecision:(approve:boolean)=>void;onOpenSearch:()=>void;onOpenJob:(job:JobMatch)=>void;
+function SearchCard({proposal,resolving,onDecision,onOpenSearch}:{
+  proposal:CopilotProposal;resolving:boolean;
+  onDecision:(approve:boolean)=>void;onOpenSearch:()=>void;
 }){
+  const status=proposal.status||"pending";
+  return <div className="search-flow-card">
+    {status!=="applied" && <div className="search-flow-step" role="status"><span className="search-flow-dot"/>
+      {status==="pending"?"Waiting for your approval":"Search declined"}
+    </div>}
+    <button type="button" className="search-filter-card" onClick={onOpenSearch}>
+      <span>SEARCH PREFERENCES <ArrowUpRight size={13}/></span>
+      <strong>{proposal.payload.target_roles?.join(" · ")||"Your target roles"}</strong>
+      <small>{proposal.payload.years_experience||0} years experience · {proposal.payload.preferred_locations?.length?proposal.payload.preferred_locations.join(", "):"Any location"}</small>
+      <small>{proposal.payload.min_compensation?`Preferred pay: ${proposal.payload.min_compensation} (informational)`:"No pay preference saved"}</small>
+    </button>
+    {status==="pending"&&<div className="search-flow-actions"><button type="button" className="dark-button" disabled={resolving} onClick={()=>onDecision(true)}>{resolving?"Starting…":"Looks good · Find jobs"}</button><button type="button" className="subtle-button" disabled={resolving} onClick={()=>onDecision(false)}>Not now</button></div>}
+  </div>;
+}
+
+function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=>void}){
   const ids = run?.result?.job_ids ?? [...new Set(
     run?.events.flatMap(event => event.event_type === "analyze" && event.payload.job_id && event.payload.status === "done"
       ? [event.payload.job_id] : []) ?? [],
@@ -155,25 +193,15 @@ function SearchCard({proposal,run,resolving,onDecision,onOpenSearch,onOpenJob}:{
     return () => controller.abort();
   }, [resultKey, attempt]);
   const picks = ids.map(id => loaded?.jobs.find(job => job.id === id)).filter((job): job is JobMatch => Boolean(job));
-  const status=proposal.status||"pending";
   const done=run?.status==="succeeded";
   const steps = searchTrace(run);
   const working = run?.status === "running" || run?.status === "queued";
-  const phase=status==="pending"?"Waiting for your approval":status==="rejected"?"Search declined"
-    :done?"Search complete":run?.status==="failed"?"Search failed":run?.status==="cancelled"?"Search stopped"
-    :run ? `Search ${run.status.replaceAll("_", " ")}` : "Search approved";
   return <div className="search-flow-card">
-    {steps.length === 0 && <div className="search-flow-step" role="status"><span className={`search-flow-dot ${working ? "active" : done ? "complete" : ""}`}/>{phase}</div>}
-    <button type="button" className="search-filter-card" onClick={onOpenSearch}>
-      <span>SEARCH PREFERENCES <ArrowUpRight size={13}/></span>
-      <strong>{proposal.payload.target_roles?.join(" · ")||"Your target roles"}</strong>
-      <small>{proposal.payload.years_experience||0} years experience · {proposal.payload.preferred_locations?.length?proposal.payload.preferred_locations.join(", "):"Any location"}</small>
-      <small>{proposal.payload.min_compensation?`Preferred pay: ${proposal.payload.min_compensation} (informational)`:"No pay preference saved"}</small>
-    </button>
-    {status==="pending"&&<div className="search-flow-actions"><button type="button" className="dark-button" disabled={resolving} onClick={()=>onDecision(true)}>{resolving?"Starting…":"Looks good · Find jobs"}</button><button type="button" className="subtle-button" disabled={resolving} onClick={()=>onDecision(false)}>Not now</button></div>}
-    {status==="applied"&&<>
+      {!steps.length && <p role="status">Checking search progress…</p>}
       {steps.length > 0 && <AgentTrace steps={steps} working={working} countLabel="stage" />}
-      {run?.error&&<p className="search-flow-error">{run.error}</p>}
+      {run?.status==="failed" && <p className="search-flow-error">{run.error}
+        {run.can_resume && <> Your progress is saved. Reply <strong>continue</strong> to retry this search.</>}
+      </p>}
       {(done || picks.length > 0) && <div className="search-picks">
         <div className="search-picks-heading"><strong>Matching jobs</strong><span>{ids.length} {ids.length === 1 ? "role" : "roles"}</span></div>
         {picks.map(job => <article key={job.id} className="search-result-card">
@@ -196,7 +224,6 @@ function SearchCard({proposal,run,resolving,onDecision,onOpenSearch,onOpenJob}:{
               <button type="button" className="subtle-button" onClick={() => { setLoaded(undefined); setAttempt(value => value + 1); }}>Retry</button>
             </p>)}
       </div>}
-    </>}
   </div>;
 }
 
@@ -412,14 +439,15 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
   }, [messages]);
   useEffect(() => { if (editor.current) { editor.current.style.height = "auto"; editor.current.style.height = `${Math.min(editor.current.scrollHeight,140)}px`; } }, [input]);
 
-  const searchRunIds = [...new Set(messages.flatMap(message => [
-    message.importRunId,
+  // A new link to a previously settled run restarts polling, even when the ID is unchanged.
+  const searchRunIds = messages.flatMap(message => [
+    message.importRunId, message.searchRunId,
     message.proposal?.action === "find_jobs" ? message.proposal.payload.run_id : undefined,
-  ]).filter(Boolean))].join(",");
+  ]).filter(Boolean).join(",");
 
   useEffect(() => {
     if (!searchRunIds) return;
-    const runIds = searchRunIds.split(",");
+    const runIds = [...new Set(searchRunIds.split(","))];
     let live = true;
     let timer: number | undefined;
     const snapshots = new Map<string, SearchRun>();
@@ -484,6 +512,10 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
       }
       await streamWorkspaceCopilot(content,jobId,id,(event:CopilotEvent)=>{
         if (request.signal.aborted || active.current !== id) return;
+        if (event.type === "run.linked" && event.workflow_type === "daily_pipeline" && event.run_id && event.status === "queued") {
+          const runId = event.run_id;
+          setSearchRuns(prev => ({ ...prev, [runId]: { status: "queued", events: prev[runId]?.events ?? [] } }));
+        }
         if (event.type === "focus" && event.job_match_id) setJobId(event.job_match_id);
         setMessages((list)=>list.map((m)=>m.id===replyId ? {
           ...m,
@@ -492,6 +524,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
           proposal: event.type === "proposal" ? event.proposal : m.proposal,
           clarification: event.type === "clarification" ? event.request : m.clarification,
           importRunId: event.type === "run.linked" && event.workflow_type === "manual_job" ? event.run_id : m.importRunId,
+          searchRunId: event.type === "run.linked" && event.workflow_type === "daily_pipeline" ? event.run_id : m.searchRunId,
           trace: recordActivity(m.trace || [], event),
         }:m));
       }, request.signal);
@@ -538,6 +571,13 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     finally { setResolving(null); }
   }
 
+  const latestLink = new Map<string, string>();
+  for (const message of messages) {
+    const id = message.searchRunId ?? (message.proposal?.action === "find_jobs" ? message.proposal.payload.run_id : undefined);
+    if (id) latestLink.set(id, message.id);
+  }
+  const resultsByMessage = new Map([...latestLink].map(([runId, messageId]) => [messageId, runId]));
+
   const selectedJob = jobs.find(j => j.id === panelJob);
   return <div className={`chat-page ${panelJob||panelSearch?"with-panel":""}`}>
     <header className="chat-header">
@@ -580,7 +620,8 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
                 : <button type="button" className="subtle-button" onClick={() => editor.current?.focus()}>Reply in chat</button>}
             </div>}
           </section>}
-          {m.proposal?.action==="find_jobs"&&<SearchCard proposal={m.proposal} run={m.proposal.payload.run_id?searchRuns[m.proposal.payload.run_id]:undefined} resolving={resolving===m.proposal.id} onDecision={approve=>void decide(m.proposal!,approve)} onOpenSearch={()=>{setPanelJob(null);setPanelSearch(m.proposal!.id)}} onOpenJob={job=>{setJobs(items=>[job,...items.filter(item=>item.id!==job.id)]);setPanelSearch(null);setPanelJob(job.id)}}/>}
+          {m.proposal?.action==="find_jobs"&&<SearchCard proposal={m.proposal} resolving={resolving===m.proposal.id} onDecision={approve=>void decide(m.proposal!,approve)} onOpenSearch={()=>{setPanelJob(null);setPanelSearch(m.proposal!.id)}}/>}
+          {resultsByMessage.has(m.id) && <SearchResults run={searchRuns[resultsByMessage.get(m.id)!]} onOpenJob={job=>{setJobs(items=>[job,...items.filter(item=>item.id!==job.id)]);setPanelSearch(null);setPanelJob(job.id)}}/>}
           {m.proposal&&m.proposal.action!=="find_jobs"&&<div className="approval-card"><div><span>Review this action</span><strong>{m.proposal.detail || (m.proposal.action==="set_status" ? `Move to ${m.proposal.payload.status}` : "Save application answer")}</strong></div>{m.proposal.action==="save_answer" && <p>{m.proposal.payload.answer}</p>}<div className="approval-footer">{m.outcome ? <span><Check size={14}/>{m.outcome}</span> : <><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,true)} className="dark-button">{resolving===m.proposal.id?"Saving…":"Approve"}</button><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,false)} className="subtle-button">Decline</button></>}</div></div>}
           {m.content && !m.importRunId && <button type="button" className="copy-answer" onClick={async()=>{await navigator.clipboard.writeText(m.content);setCopied(m.id);setTimeout(()=>setCopied(null),1200)}}>{copied===m.id?<Check size={13}/>:<Copy size={13}/>} {copied===m.id?"Copied":"Copy"}</button>}
         </div>}

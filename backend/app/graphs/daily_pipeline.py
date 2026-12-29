@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -83,6 +84,10 @@ class JobAnalysisUnavailable(ValueError):
     """A safe, user-facing failure after job analysis cannot produce a valid result."""
 
 
+class ProviderUnavailable(JobAnalysisUnavailable):
+    """Stop the batch instead of dropping every posting on a provider-wide failure."""
+
+
 def _groq_error_code(exc: Exception) -> str:
     body = getattr(exc, "body", None)
     if not isinstance(body, dict):
@@ -95,32 +100,49 @@ def _analyze_with_recovery(
     api_key: str, model: str, messages: list, config: RunnableConfig, timer: NodeTimer,
     schema: Type[TModel],
 ) -> TModel:
+    return _structured_with_recovery(api_key, model, messages, config, timer, schema, "analyze")
+
+
+def _structured_with_recovery(
+    api_key: str, model: str, messages: list, config: RunnableConfig, timer: NodeTimer,
+    schema: Type[TModel], step: str, clients: dict | None = None,
+) -> TModel:
+    clients = {} if clients is None else clients
+
     def run_attempt(model_id: str, repair: bool = False) -> TModel:
         prompt = messages
         if repair:
             prompt = [
                 SystemMessage(content=messages[0].content + (
-                    "\nOutput exactly one complete JSON object. Use double-quoted keys and strings, "
-                    "and use JSON arrays for questions and drafts. "
-                    "Keep the summary brief and return empty arrays when the posting has no custom questions."
+                    "\nOutput exactly one complete JSON object. Use double-quoted keys and strings. "
+                    "Follow the requested schema exactly. Keep text brief. Do not include markdown."
                 )),
                 messages[1],
             ]
-        llm = ChatGroq(api_key=api_key, model=model_id, temperature=0, timeout=30.0, max_retries=0)
+        if model_id not in clients:
+            clients[model_id] = ChatGroq(api_key=api_key, model=model_id, temperature=0, timeout=30.0, max_retries=0)
+        llm = clients[model_id]
         timer.model = model_id
 
+        def report_wait(seconds: float) -> None:
+            _emit(config, {"step": step, "status": "retrying", "retry_seconds": math.ceil(seconds),
+                           "message": f"Waiting {math.ceil(seconds)} seconds for {model_id} token capacity."})
+
         def call() -> TModel:
-            _emit(config, {"step": "analyze", "status": "thinking", "message": f"Analyzing the job with {model_id}."})
-            tokens = max(800, sum(len(str(message.content)) for message in prompt) // 4 + 600)
-            acquire_groq_tpm_slot(api_key, model_id, tokens)
+            if step == "analyze":
+                tokens = max(800, sum(len(str(message.content)) for message in prompt) // 4 + 600)
+                acquire_groq_tpm_slot(api_key, model_id, tokens, on_wait=report_wait)
+            if step == "analyze" or timer.retries:
+                _emit(config, {"step": step, "status": "thinking", "message": f"Checking the job with {model_id}."})
             return _invoke_json_model(llm, schema, prompt)
 
-        def report_retry() -> None:
+        def report_retry(seconds: int) -> None:
             timer.retries += 1
-            _emit(config, {"step": "analyze", "status": "warning",
-                           "message": "Groq is temporarily unavailable or rate-limited. Retrying shortly."})
+            _emit(config, {"step": step, "status": "retrying", "retry_seconds": seconds,
+                           "message": f"Groq is busy or rate-limited. Retrying {model_id} in {seconds} seconds."})
 
-        result, _ = invoke_with_jitter_backoff(call, max_retries=1, on_retry=report_retry)
+        result, _ = invoke_with_jitter_backoff(call, max_retries=1 if repair else 2,
+                                               base_delay=4, max_delay=20, on_retry=report_retry)
         return result
 
     def invalid_output(exc: Exception) -> bool:
@@ -134,7 +156,7 @@ def _analyze_with_recovery(
         failure = exc
 
     if invalid_output(failure):
-        _emit(config, {"step": "analyze", "status": "warning",
+        _emit(config, {"step": step, "status": "retrying",
                        "message": "Groq returned an invalid response. Retrying with a stricter format."})
         timer.retries += 1
         try:
@@ -147,7 +169,7 @@ def _analyze_with_recovery(
     if getattr(failure, "status_code", None) in {401, 403} and _groq_error_code(failure) not in {
         "model_not_found", "model_decommissioned", "model_permission_blocked",
     }:
-        raise JobAnalysisUnavailable("Groq rejected this request. Check your Groq API key in Settings.") from failure
+        raise ProviderUnavailable("Groq rejected this request. Check your Groq API key in Settings.") from failure
 
     try:
         available = fetch_available_groq_models(api_key)["models"]
@@ -160,7 +182,7 @@ def _analyze_with_recovery(
         alternate = None
 
     if alternate:
-        _emit(config, {"step": "analyze", "status": "warning",
+        _emit(config, {"step": step, "status": "fallback",
                        "message": f"Switching to available Groq model {alternate}."})
         timer.retries += 1
         try:
@@ -170,12 +192,9 @@ def _analyze_with_recovery(
         except Exception as exc:
             failure = exc
 
-    message = (
-        "Groq is temporarily unavailable or rate-limited. Try importing the job again shortly."
-        if is_retryable_llm_error(failure)
-        else "Groq couldn't return a valid job analysis. Try importing again or choose a different Groq model in Settings."
-    )
-    raise JobAnalysisUnavailable(message) from failure
+    if is_retryable_llm_error(failure):
+        raise ProviderUnavailable("Groq is still busy or rate-limited after retries. Please try again later.") from failure
+    raise JobAnalysisUnavailable("Groq couldn't return a valid result. Check your model in Settings.") from failure
 
 
 def _norm_role_key(company: str, title: str) -> tuple[str, str]:
@@ -692,13 +711,9 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     seen_roles = set(state.get("saved_roles", []))
 
     plan_summary = (state.get("search_plan") or {}).get("candidate_summary", "")
-    llm = ChatGroq(
-        api_key=keys.groq_api_key,
-        model="openai/gpt-oss-20b",
-        temperature=0,
-        timeout=30.0,
-        max_retries=1,
-    )
+    timer = NodeTimer("daily_pipeline", "filter_jobs", user_id, run_id=state.get("run_id", ""))
+    timer.model = "openai/gpt-oss-20b"
+    clients = {}
 
     surviving: list[dict] = []
     checks = failures = 0
@@ -727,9 +742,8 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
             if cached:
                 decision = JobFilterResult.model_validate(cached)
             else:
-                decision: JobFilterResult = _invoke_json_model(
-                    llm,
-                    JobFilterResult,
+                decision: JobFilterResult = _structured_with_recovery(
+                    keys.groq_api_key, timer.model,
                     [
                         SystemMessage(
                             content=(
@@ -753,7 +767,7 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
                         HumanMessage(
                             content=f"Candidate Criteria:\n{criteria}\n\nURL: {job['url']}\n\nJob Posting:\n{_posting_excerpt(job['jd_markdown'], 3500)}"
                         ),
-                    ],
+                    ], config, timer, JobFilterResult, "filter", clients,
                 )
                 verified[job["url"]] = decision.model_dump()
             eligible = (decision.keep and decision.is_open and decision.company_verified
@@ -792,7 +806,7 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
                 job["posting_year"] = decision.posting_year
                 job["priority_rank"] = decision.priority_rank
                 surviving.append(job)
-        except (LeaseLost, RunCancelledError, RunDeadlineExceededError):
+        except (LeaseLost, RunCancelledError, RunDeadlineExceededError, ProviderUnavailable):
             raise
         except Exception as exc:
             failures += 1
@@ -809,6 +823,7 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
 
     if checks and checks == failures:
         raise ValueError("Groq could not verify any postings. Check model access and usage before retrying.")
+    timer.finish("ok")
     surviving.sort(key=lambda j: j.get("priority_rank", 5), reverse=True)
     _emit(config, {
         "step": "filter",
@@ -1015,6 +1030,10 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
         ]
         try:
             analysis = _analyze_with_recovery(keys.groq_api_key, model_name, messages, config, timer, JobAnalysisResult)
+            model_name = timer.model
+        except ProviderUnavailable:
+            timer.finish("failed")
+            raise
         except JobAnalysisUnavailable as exc:
             analysis_failures += 1
             logger.warning("Job analysis exhausted its recovery options for %s: %s", job["url"], exc)

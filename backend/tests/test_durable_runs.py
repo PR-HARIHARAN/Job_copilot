@@ -674,3 +674,81 @@ def test_search_reclaims_after_crash_without_repeating_completed_calls(boundary)
         assert email.call_count == 1
         assert email.call_args.kwargs["idempotency_key"] == f"digest/{run['id']}"
         assert any(event["event_type"] == "recovery" for event in db.events)
+
+
+def test_continue_after_limit_reuses_approved_search_and_only_scores_unfinished_postings():
+    from app.graphs import copilot, daily_pipeline as pipeline
+    from app.services.search_checkpoint import encode_checkpoint
+
+    db = _InMemoryDurableDB()
+    db.profiles = [{"user_id": "owner", "target_roles": ["Engineer"]}]
+    urls = ["https://example.org/first", "https://example.org/second"]
+    state = {"user_profile": db.profiles[0], "saved_roles": [],
+             "jobs_to_analyze": [{"url": url, "jd_markdown": "Engineer", "source_ats": "other"} for url in urls]}
+    keys = SimpleNamespace(groq_api_key="test", groq_model="test", voyage_api_key="")
+    analyses = [pipeline.JobAnalysisResult(company=name, title="Engineer", match_score=score,
+                compensation="Unknown", missing_keywords=[], summary="Fit") for name, score in [("A", 85), ("B", 95)]]
+
+    with (patch.object(run_manager, "get_supabase", return_value=db),
+          patch("app.services.user_keys.get_effective_keys", return_value=keys),
+          patch.object(pipeline, "get_supabase") as storage,
+          patch.object(pipeline, "TavilyClient") as tavily,
+          patch.object(pipeline, "_analyze_with_recovery", side_effect=[
+              analyses[0], pipeline.ProviderUnavailable("Groq rate limit"), analyses[1],
+          ]) as analyze):
+        table = storage.return_value.table.return_value
+        table.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = []
+        table.insert.return_value.execute.side_effect = [
+            SimpleNamespace(data=[{"id": name, "url": url, "company": name, "title": "Engineer", "match_score": score}])
+            for name, url, score in zip(("A", "B"), urls, (85, 95))
+        ]
+        run, _ = enqueue_or_get_run(user_id="owner", workflow_type="daily_pipeline",
+                                    idempotency_key="search-plan:plan", max_attempts=1,
+                                    payload={"send_digest": False})
+        row = db.runs[run["id"]]
+        row["result"] = encode_checkpoint(row, "analyze_and_draft", state)
+        execute_claimed_run(run_manager.claim_next_run("first"), "first")
+        assert row["status"] == "failed"
+        assert run_manager.public_run(row)["can_resume"]
+        assert run_manager.public_run(row)["result"] == {}
+        assert run_manager.resume_chat_search("another", "plan", run["id"], 1) == "unavailable"
+        assert run_manager.resume_chat_search("owner", "other", run["id"], 1) == "unavailable"
+        assert run_manager.resume_chat_search("owner", "plan", run["id"], 0) == "changed"
+        assert row["status"] == "failed"
+
+        chat = MagicMock()
+        plans = MagicMock()
+        for method in ("select", "eq", "limit"):
+            getattr(plans, method).return_value = plans
+        plans.execute.return_value.data = [{"status": "applied", "payload": {"run_id": run["id"]}}]
+        chat.table.side_effect = {"copilot_proposals": plans, "workflow_runs": db.table("workflow_runs")}.__getitem__
+        turn = copilot.CopilotState(user_id="owner", conversation_id="thread", message="continue")
+        history = [{"role": "assistant", "proposal_id": "plan", "content": "No listings have been searched yet."}]
+        turn.recent_search = copilot._recent_search(chat, turn, history)
+        plans.eq.assert_any_call("conversation_id", "thread")
+        assert "failed" in history[0]["content"]
+        events = []
+        with patch.object(copilot, "classify_request", side_effect=AssertionError("router should not be needed")):
+            turn.decision = copilot.route_request(turn, events.append)["decision"]
+        assert copilot.next_step(turn) == "continue_search"
+        copilot.continue_search(turn, events.append)
+        assert any(e.get("run_id") == run["id"] and e["type"] == "run.linked" for e in events)
+        assert any(e["type"] == "token" for e in events)
+        assert row["status"] == "queued"
+        assert run_manager.resume_chat_search("owner", "plan", run["id"], 1) == "queued"
+        execute_claimed_run(run_manager.claim_next_run("second"), "second")
+        assert row["status"] == "succeeded", row["error"]
+        assert row["result"]["job_ids"] == ["B", "A"]
+        assert analyze.call_count == 3
+        assert len(db.runs) == 1
+        tavily.assert_not_called()
+
+
+def test_no_restart_when_failed_search_has_no_checkpoint():
+    db = _InMemoryDurableDB()
+    with patch.object(run_manager, "get_supabase", return_value=db):
+        run, _ = enqueue_or_get_run(user_id="owner", workflow_type="daily_pipeline",
+                                    idempotency_key="search-plan:plan")
+        db.runs[run["id"]]["status"] = "failed"
+        assert run_manager.resume_chat_search("owner", "plan", run["id"], 0) == "unavailable"
+        assert db.runs[run["id"]]["status"] == "failed"

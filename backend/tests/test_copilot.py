@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -7,6 +8,65 @@ from fastapi import HTTPException
 
 from app.graphs.copilot import CopilotState, Decision, next_step, propose, resolve_target
 from app.graphs.daily_pipeline import discover_jobs
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_chat_waits_and_falls_back_only_before_streaming(partial):
+    from app.graphs import copilot
+
+    class Limited(Exception):
+        status_code = 429
+        response = SimpleNamespace(headers={"retry-after": "6"})
+
+    calls = []
+    events = []
+
+    class Model:
+        def __init__(self, **kwargs):
+            calls.append(kwargs["model"])
+
+        async def astream(self, _prompt):
+            if partial:
+                yield SimpleNamespace(content="partial")
+            if calls[-1] == "primary":
+                raise Limited()
+            yield SimpleNamespace(content="answer")
+
+    turn = CopilotState(user_id="owner", conversation_id="thread", message="Which skills?")
+    keys = SimpleNamespace(groq_api_key="fixture", groq_model="primary")
+    with (patch.object(copilot, "get_effective_keys", return_value=keys),
+          patch.object(copilot, "routing_models", return_value=["primary", "backup"]),
+          patch.object(copilot, "ChatGroq", Model),
+          patch("app.graphs.copilot.asyncio.sleep") as sleep):
+        if partial:
+            with pytest.raises(Limited):
+                asyncio.run(copilot.respond(turn, events.append))
+            sleep.assert_not_called()
+            assert calls == ["primary"]
+        else:
+            assert asyncio.run(copilot.respond(turn, events.append)) == {"result": "answer"}
+            sleep.assert_awaited_once_with(6)
+            assert calls == ["primary", "primary", "backup"]
+        assert len([e for e in events if e["type"] == "token"]) == 1
+
+
+@pytest.mark.parametrize("status", ["pending", "rejected", "cancelled", "succeeded", "running", "queued", "failed"])
+def test_search_followups_never_approve_duplicate_or_restart_when_only_viewing(status):
+    from app.graphs import copilot
+    from app.graphs.copilot_state import ChatSearch
+
+    approved = status not in {"pending", "rejected"}
+    search = ChatSearch(proposal_id="p", run_id="r" if approved else "", status=status, immediate=True)
+    intent = "show_search" if status == "failed" else "continue_search"
+    state = CopilotState(user_id="me", conversation_id="thread", message="show results" if status == "failed" else "continue",
+                         recent_search=search, decision=Decision(intent=intent))
+    events = []
+    with patch.object(copilot, "resume_chat_search") as resume:
+        copilot.continue_search(state, events.append)
+    resume.assert_not_called()
+    assert events[-1]["type"] == "token"
+    assert not any(e["type"] == "proposal" for e in events)
+    assert any(e.get("run_id") == "r" for e in events) == (approved and status != "cancelled")
 
 
 @pytest.mark.parametrize("key", ["", "tvly-test"])

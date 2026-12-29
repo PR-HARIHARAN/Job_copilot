@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import logging
+import math
 import re
 import uuid
 import threading
@@ -8,18 +9,19 @@ import time
 from datetime import datetime, timezone
 from typing import AsyncIterator
 
-from groq import BadRequestError, NotFoundError, RateLimitError
+from groq import BadRequestError, NotFoundError
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import StreamWriter
 from pydantic import ValidationError
 
-from app.graphs.copilot_state import Clarification, CopilotState, Decision, RouteRequest
+from app.graphs.copilot_state import ChatSearch, Clarification, CopilotState, Decision, RouteRequest
 
 from app.db import get_supabase
 from app.services.embeddings import embed_query
-from app.services.run_manager import enqueue_or_get_run, list_user_runs
+from app.services.llm_throttle import is_retryable_llm_error, retry_after_seconds
+from app.services.run_manager import enqueue_or_get_run, list_user_runs, resume_chat_search
 from app.services.telemetry import NodeTimer, extract_token_usage
 from app.services.url_guard import validate_public_web_url
 from app.services.user_keys import fetch_available_groq_models, get_effective_keys
@@ -74,7 +76,9 @@ def classify_request(api_key: str, prompt: list, writer: StreamWriter | None = N
                     writer({"type": "tool", "tool": f"route:{model_id}", "status": "done",
                             "detail": f"{model_id} returned {decision.intent.replace('_', ' ')}"})
                 return decision, model_id
-        except (BadRequestError, NotFoundError, RateLimitError, ValidationError):
+        except Exception as exc:
+            if not isinstance(exc, (BadRequestError, NotFoundError, ValidationError)) and not is_retryable_llm_error(exc):
+                raise
             logger.info("Copilot routing unavailable with model %s; trying the next available model", model_id)
         if writer:
             writer({"type": "tool", "tool": f"route:{model_id}", "status": "error",
@@ -82,6 +86,44 @@ def classify_request(api_key: str, prompt: list, writer: StreamWriter | None = N
     with _ROUTER_LOCK:
         _ROUTER_CACHE.pop(hashlib.sha256(api_key.encode()).digest(), None)
     raise ValueError("No available Groq model could route this request. Check your Groq model access and try again.")
+
+def _recent_search(db, state: CopilotState, history: list[dict]) -> ChatSearch | None:
+    """Resolve the most recent search card against server state, never model-supplied IDs."""
+    for index, row in enumerate(history):
+        if row["role"] != "assistant":
+            continue
+        proposal_id = row.get("proposal_id") or next((
+            ref.get("proposal_id") for ref in row.get("artifact_refs") or []
+            if ref.get("type") == "run.linked" and ref.get("workflow_type") == "daily_pipeline"
+        ), None)
+        if not proposal_id:
+            continue
+        plans = (db.table("copilot_proposals").select("status,payload")
+                 .eq("user_id", state.user_id).eq("conversation_id", state.conversation_id)
+                 .eq("id", proposal_id).eq("action", "find_jobs").limit(1).execute().data)
+        if not plans:
+            continue
+        payload = plans[0].get("payload") or {}
+        search = ChatSearch(proposal_id=proposal_id, immediate=index == 0, status=plans[0]["status"],
+                            roles=payload.get("target_roles") or [])
+        if search.status == "applied" and payload.get("run_id"):
+            runs = (db.table("workflow_runs").select("id,status,attempt_count,error,job_ids:result->job_ids")
+                    .eq("id", payload["run_id"]).eq("user_id", state.user_id)
+                    .eq("workflow_type", "daily_pipeline").eq("idempotency_key", f"search-plan:{proposal_id}")
+                    .limit(1).execute().data)
+            if runs:
+                run = runs[0]
+                search.run_id = run["id"]
+                search.attempt = run["attempt_count"]
+                search.status = run["status"]
+                search.job_ids = run.get("job_ids") or []
+                if search.status == "failed" and (run.get("error") or "").startswith("Groq"):
+                    search.error = run["error"][:180]
+        # The persisted proposal text describes the pre-approval state only.
+        row["content"] = search.summary()
+        return search
+    return None
+
 
 def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
     timer = NodeTimer("copilot", "candidates", state.user_id)
@@ -96,10 +138,11 @@ def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
         extra = (db.table("job_matches").select("id,company,title,status,match_score")
                  .eq("user_id", uid).eq("id", hint).limit(1).execute().data or [])
         jobs.extend(extra)
-    prior = (db.table("copilot_messages").select("role,content,job_match_id,artifact_refs")
+    prior = (db.table("copilot_messages").select("role,content,job_match_id,artifact_refs,proposal_id")
              .eq("user_id", uid).eq("conversation_id", state.conversation_id)
              .order("created_at", desc=True).order("sequence", desc=True).order("id", desc=True)
              .limit(6).execute().data or [])
+    search = _recent_search(db, state, prior)
     prior = [
         {
             "role": row["role"],
@@ -113,7 +156,7 @@ def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
     writer({"type": "tool", "tool": "jobs", "status": "done", "detail": f"Found {len(jobs)} applications"})
     writer({"type": "node", "node": "candidates", "status": "done", "detail": "Application context ready"})
     timer.finish("ok")
-    return {"candidate_jobs": jobs, "recent_history": list(reversed(prior))}
+    return {"candidate_jobs": jobs, "recent_history": list(reversed(prior)), "recent_search": search}
 
 
 def resolve_target(decision: Decision, candidates: list[dict]) -> str | None:
@@ -128,6 +171,14 @@ def route_request(state: CopilotState, writer: StreamWriter) -> dict:
     writer({"type": "node", "node": "route", "status": "running", "detail": "Understanding request"})
     hint_id = state.job_hint_id
     candidates = state.candidate_jobs
+    # A direct reply to a search card must still work while the router itself is rate limited.
+    if state.recent_search and state.recent_search.immediate and re.fullmatch(
+        r"(?:please\s+)?(?:continue|resume|retry|try again|carry on|keep going)"
+        r"(?:\s+(?:(?:the|that|my) )?(?:previous )?search)?(?:\s+please)?[.!?]*", state.message.strip(), re.I,
+    ):
+        writer({"type": "node", "node": "route", "status": "done", "detail": "Using the previous search"})
+        timer.finish("ok")
+        return {"decision": Decision(intent="continue_search"), "job_match_id": None}
     keys = get_effective_keys(state.user_id)
     if not keys.groq_api_key:
         timer.finish("error")
@@ -138,6 +189,11 @@ def route_request(state: CopilotState, writer: StreamWriter) -> dict:
             "Call RouteRequest to classify the user's latest message by meaning, in any language. "
             "Classifying a message never authorizes an action. Available intents:\n"
             "- find_jobs: user explicitly asks to search/discover new matching jobs.\n"
+            "- continue_search: user explicitly asks to resume or retry the previous search. "
+            "Use the latest search state even if the original proposal said it was awaiting approval. "
+            "Never start a fresh search for a follow-up. For questions about why it failed, use answer. "
+            "Do not resume a search when the user has moved to another topic.\n"
+            "- show_search: user wants to see previous search results or progress without retrying.\n"
             "- review_resume: user wants feedback on their master resume without tailoring for a job.\n"
             "- review_tasks: user wants to inspect recent agent runs or their progress.\n"
             "- greeting: standalone greetings with no other request.\n"
@@ -162,6 +218,7 @@ def route_request(state: CopilotState, writer: StreamWriter) -> dict:
             f"<untrusted_data>\n"
             f"Owned applications: {compact_jobs}\n"
             f"Recent conversation: {state.recent_history}\n"
+            f"Latest search: {state.recent_search.summary() if state.recent_search else 'none'}\n"
             f"</untrusted_data>\n"
             f"Direct user request: {state.message}"
         )),
@@ -269,6 +326,8 @@ def load_context(state: CopilotState, writer: StreamWriter) -> dict:
 
 def next_step(state: CopilotState) -> str:
     intent = state.decision.intent
+    if intent in {"continue_search", "show_search"}:
+        return "continue_search"
     if intent in ("greeting", "help"):
         return "greet"
     if intent == "review_tasks":
@@ -280,6 +339,35 @@ def next_step(state: CopilotState) -> str:
     if intent in ("import_job", "tailor_resume"):
         return "execute_action"
     return "respond"
+
+
+def continue_search(state: CopilotState, writer: StreamWriter) -> dict:
+    def reply(text: str) -> dict:
+        writer({"type": "token", "token": text})
+        return {"result": text}
+
+    search = state.recent_search
+    if not search or not search.run_id:
+        if search and search.status == "pending":
+            return reply("That search is still waiting for approval. Review the search card above to start it.")
+        return reply("I couldn't find an approved search to continue in this conversation.")
+    status = search.status
+    if status == "failed" and state.decision.intent == "continue_search":
+        status = resume_chat_search(state.user_id, search.proposal_id, search.run_id, search.attempt)
+    if status in {"queued", "running", "succeeded", "failed"}:
+        writer({"type": "run.linked", "workflow_type": "daily_pipeline", "run_id": search.run_id,
+                "proposal_id": search.proposal_id, "status": status})
+    messages = {
+        "queued": ("I queued the same search to resume from its saved progress."
+                   if search.status == "failed" else "Your search is already queued."),
+        "running": "Your search is still running. Here’s its current progress.",
+        "succeeded": "Your search is complete. Here are the saved results.",
+        "failed": "That search stopped before it finished.",
+        "cancelled": "That search was cancelled. Ask for a new search when you're ready.",
+        "changed": "The search changed while I checked it. Check its latest progress before retrying.",
+    }
+    return reply(messages.get(status, "I can’t recover the saved progress for that search. "
+                              "Ask for a new search to start again."))
 
 
 def greet(state: CopilotState, writer: StreamWriter) -> dict:
@@ -463,9 +551,6 @@ async def respond(state: CopilotState, writer: StreamWriter) -> dict:
     writer({"type": "node", "node": "respond", "status": "running", "detail": "Writing response"})
     keys = await asyncio.to_thread(get_effective_keys, state.user_id)
     model_name = keys.groq_model or "openai/gpt-oss-120b"
-    timer.model = model_name
-    model = ChatGroq(api_key=keys.groq_api_key, model=model_name,
-                     temperature=0.2, streaming=True, timeout=45.0, max_retries=2)
     reference = state.context
     if state.decision.intent == "general_question":
         reference = "\n".join(f"{turn['role']}: {turn['content']}" for turn in state.recent_history)
@@ -484,15 +569,45 @@ async def respond(state: CopilotState, writer: StreamWriter) -> dict:
         HumanMessage(content=f"<untrusted_reference>\n{reference}\n</untrusted_reference>\n\nUser request:\n{state.message}"),
     ]
     parts = []
-    async for token in model.astream(prompt):
-        in_tok, out_tok = extract_token_usage(token)
-        if in_tok:
-            timer.input_tokens = max(timer.input_tokens, in_tok)
-        if out_tok:
-            timer.output_tokens = max(timer.output_tokens, out_tok)
-        if isinstance(token.content, str) and token.content:
-            parts.append(token.content)
-            writer({"type": "token", "token": token.content})
+    # Retry only before the first visible token. Replaying a partial answer would duplicate text.
+    switched = False
+    while True:
+        timer.model = model_name
+        model = ChatGroq(api_key=keys.groq_api_key, model=model_name,
+                         temperature=0.2, streaming=True, timeout=45.0, max_retries=0)
+        try:
+            async for token in model.astream(prompt):
+                in_tok, out_tok = extract_token_usage(token)
+                timer.input_tokens = max(timer.input_tokens, in_tok)
+                timer.output_tokens = max(timer.output_tokens, out_tok)
+                if isinstance(token.content, str) and token.content:
+                    parts.append(token.content)
+                    writer({"type": "token", "token": token.content})
+            break
+        except Exception as exc:
+            if parts or not is_retryable_llm_error(exc):
+                raise
+            wait = retry_after_seconds(exc) or 4
+            if timer.retries == 0 and wait <= 10:
+                timer.retries += 1
+                writer({"type": "tool", "tool": "reply_retry", "status": "running",
+                        "detail": f"Groq is busy. Retrying in {math.ceil(wait)} seconds."})
+                await asyncio.sleep(math.ceil(wait))
+                writer({"type": "tool", "tool": "reply_retry", "status": "done",
+                        "detail": f"Retried after {math.ceil(wait)} seconds"})
+                continue
+            if not switched:
+                available = await asyncio.to_thread(routing_models, keys.groq_api_key)
+                alternate = next((name for name in available if name != model_name), None)
+                if alternate:
+                    timer.retries += 1
+                    switched = True
+                    model_name = alternate
+                    writer({"type": "tool", "tool": "reply_fallback", "status": "done",
+                            "detail": f"Switched to {alternate}"})
+                    continue
+            timer.finish("failed")
+            raise ValueError("Groq is still busy or rate-limited. Please try again later.") from exc
     writer({"type": "node", "node": "respond", "status": "done", "detail": "Response complete"})
     timer.finish("ok")
     return {"result": "".join(parts)}
@@ -512,19 +627,21 @@ def build_copilot_graph():
     graph.add_node("respond", respond)
     graph.add_node("greet", greet)
     graph.add_node("review_tasks", review_tasks)
+    graph.add_node("continue_search", continue_search)
     graph.add_edge(START, "candidates")
     graph.add_edge("candidates", "route")
     graph.add_conditional_edges(
         "route",
         next_step,
         {"propose": "propose", "execute_action": "execute_action", "respond": "context",
-         "general_response": "respond",
+         "general_response": "respond", "continue_search": "continue_search",
          "greet": "greet", "review_tasks": "review_tasks"},
     )
     graph.add_conditional_edges("context", after_context,
                                 {"asked": END, "ready": "respond"})
     graph.add_edge("greet", END)
     graph.add_edge("review_tasks", END)
+    graph.add_edge("continue_search", END)
     graph.add_edge("propose", END)
     graph.add_edge("execute_action", END)
     graph.add_edge("respond", END)

@@ -44,6 +44,48 @@ def decision(**overrides):
     return pipeline.JobFilterResult(**{**fields, **overrides})
 
 
+class Limited(Exception):
+    status_code = 429
+    response = SimpleNamespace(headers={"retry-after": "6.2"})
+
+
+@pytest.mark.parametrize("stage", ["filter", "analyze"])
+def test_provider_waits_then_switches_models_without_leaking_response(stage):
+    events = []
+    timer = pipeline.NodeTimer("daily_pipeline", stage, "owner")
+    errors = [Limited("sensitive response") for _ in range(3)]
+    with (patch.object(pipeline, "ChatGroq") as model,
+          patch.object(pipeline, "acquire_groq_tpm_slot"),
+          patch.object(pipeline, "_invoke_json_model", side_effect=[*errors, decision()]),
+          patch.object(pipeline, "fetch_available_groq_models",
+                       return_value={"models": [{"id": "primary"}, {"id": "compound"}, {"id": "alternate"}]}),
+          patch("app.services.llm_throttle.time.sleep") as sleep):
+        value = pipeline._structured_with_recovery("test", "primary", [
+            pipeline.SystemMessage(content="Return JSON"), pipeline.HumanMessage(content="job"),
+        ], {"configurable": {"emit": events.append}}, timer, pipeline.JobFilterResult, stage)
+    assert value.keep
+    assert [call.args[0] for call in sleep.call_args_list] == [7, 9]
+    assert [e["retry_seconds"] for e in events if e["status"] == "retrying"] == [7, 9]
+    assert [call.kwargs["model"] for call in model.call_args_list] == ["primary", "alternate"]
+    assert any(e["status"] == "fallback" and "alternate" in e["message"] for e in events)
+    assert "sensitive response" not in str(events)
+
+
+def test_long_cooldown_does_not_hammer_each_remaining_posting():
+    limited = Limited("Please try again in 1m12.5s.")
+    limited.response = None
+    jobs = [{"url": URL + str(idx), "jd_markdown": "details " * 30} for idx in range(3)]
+    with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
+          patch.object(pipeline, "ChatGroq"),
+          patch.object(pipeline, "_invoke_json_model", side_effect=limited) as call,
+          patch.object(pipeline, "fetch_available_groq_models", return_value={"models": [{"id": "alt"}]}),
+          patch("app.services.llm_throttle.time.sleep") as sleep,
+          pytest.raises(pipeline.ProviderUnavailable, match="rate-limited")):
+        pipeline.filter_jobs({"user_profile": PROFILE, "extracted_jobs": jobs}, {})
+    sleep.assert_not_called()
+    assert call.call_count == 2
+
+
 @pytest.mark.parametrize("field", ["company_verified", "is_good_company", "is_open", "experience_matches"])
 def test_contradictory_keep_is_rejected(field):
     state = {"user_profile": PROFILE, "extracted_jobs": [{"url": URL, "jd_markdown": "details " * 30}]}

@@ -6,7 +6,7 @@ from typing_extensions import NotRequired, TypedDict
 
 Intent = Literal[
     "greeting", "help", "general_question", "answer", "explain_match", "review_resume", "review_tasks",
-    "find_jobs", "import_job", "tailor_resume", "set_status", "save_answer",
+    "find_jobs", "continue_search", "show_search", "import_job", "tailor_resume", "set_status", "save_answer",
 ]
 
 
@@ -52,6 +52,20 @@ class HistoryTurn(TypedDict):
     clarification: NotRequired[str | None]
 
 
+class ChatSearch(BaseModel):
+    proposal_id: str
+    immediate: bool
+    status: str
+    roles: list[str] = Field(default_factory=list)
+    run_id: str = ""
+    attempt: int = 0
+    job_ids: list[str] = Field(default_factory=list)
+    error: str = ""
+
+    def summary(self) -> str:
+        return f"Search for {self.roles}: {self.status}. Matched job IDs: {self.job_ids}. {self.error}"
+
+
 class CopilotState(BaseModel):
     """Shared state for one turn. Ownership and history come from the server."""
 
@@ -62,6 +76,7 @@ class CopilotState(BaseModel):
     job_match_id: str | None = None
     candidate_jobs: list[CandidateJob] = Field(default_factory=list)
     recent_history: list[HistoryTurn] = Field(default_factory=list)
+    recent_search: ChatSearch | None = None
     decision: Decision = Field(default_factory=Decision)
     clarification: Clarification | None = None
     context: str = ""

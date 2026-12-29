@@ -29,7 +29,10 @@ class LeaseLost(RuntimeError):
 
 def public_run(row: dict) -> dict:
     if "_search_checkpoint" in (row.get("result") or {}):
-        return {**row, "result": {}}
+        return {**row, "result": {}, "can_resume": (
+            row.get("status") == "failed" and not row.get("cancel_requested")
+            and str(row.get("idempotency_key", "")).startswith("search-plan:")
+        )}
     return row
 
 
@@ -464,6 +467,41 @@ def _mark_run_cancelled(run: dict, message: str = "Cancelled by user.") -> None:
     )
 
 
+def resume_chat_search(user_id: str, proposal_id: str, run_id: str, attempt: int) -> str:
+    """Requeue only the observed failed attempt of an approved interactive search."""
+    from app.services.search_checkpoint import restore_checkpoint
+
+    db = get_supabase()
+
+    def owned(query):
+        return (query.eq("user_id", user_id).eq("id", run_id).eq("workflow_type", "daily_pipeline")
+                .eq("idempotency_key", f"search-plan:{proposal_id}"))
+
+    rows = owned(db.table("workflow_runs").select("*")).limit(1).execute().data
+    if not rows:
+        return "unavailable"
+    run = rows[0]
+    if run["status"] != "failed" or run.get("cancel_requested"):
+        return "cancelled" if run.get("cancel_requested") else run["status"]
+    if run["attempt_count"] != attempt:
+        return "changed"
+    try:
+        restored = restore_checkpoint(run, {})
+    except ValueError:
+        return "unavailable"
+    if not restored:
+        return "unavailable"
+    now = _now_utc()
+    updated = (owned(db.table("workflow_runs").update({
+        "status": "queued", "error": "", "finished_at": None, "heartbeat_at": None,
+        "lease_owner": "", "leased_until": None, "updated_at": now.isoformat(),
+        "deadline_at": (now + timedelta(minutes=15)).isoformat(),
+        "max_attempts": max(attempt + 1, run["max_attempts"]),
+    })).eq("status", "failed").eq("attempt_count", attempt).eq("cancel_requested", False)
+        .select("id").execute().data)
+    return "queued" if updated else "changed"
+
+
 def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
     run_id = str(run["id"])
     user_id = str(run["user_id"])
@@ -480,7 +518,9 @@ def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
             run,
             {
                 "status": "failed",
-                "result": {},
+                # Leave the latest encrypted checkpoint in place, not this worker's initial snapshot.
+                **({} if run.get("workflow_type") == "daily_pipeline"
+                    and str(run.get("idempotency_key", "")).startswith("search-plan:") else {"result": {}}),
                 "error": safe_msg,
                 "leased_until": None,
                 "finished_at": now.isoformat(),
@@ -771,7 +811,7 @@ def execute_claimed_run(run: dict[str, Any], worker_id: str) -> None:
         if attempts > 1:
             emit(
                 {
-                    "step": "plan",
+                    "step": "retry",
                     "status": "thinking",
                     "message": f"Retrying interrupted run (attempt {attempts}/{max_attempts})...",
                 }
