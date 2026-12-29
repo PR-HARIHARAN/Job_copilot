@@ -60,10 +60,12 @@ class ChatSearch(BaseModel):
     run_id: str = ""
     attempt: int = 0
     job_ids: list[str] = Field(default_factory=list)
+    filter_counts: dict[str, int] = Field(default_factory=dict)
     error: str = ""
 
     def summary(self) -> str:
-        return f"Search for {self.roles}: {self.status}. Matched job IDs: {self.job_ids}. {self.error}"
+        checks = f" Screening outcomes: {self.filter_counts}." if self.filter_counts else ""
+        return f"Search for {self.roles}: {self.status}. Matched job IDs: {self.job_ids}.{checks} {self.error}"
 
 
 class CopilotState(BaseModel):

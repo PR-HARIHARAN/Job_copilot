@@ -637,6 +637,9 @@ def _run_workflow_dispatch(
         email_status = res.get("email_status", "unknown")
         result = {"jobs_found": jobs_found, "email_status": email_status,
                   "job_ids": [job["id"] for job in (res.get("analyzed_jobs") or []) if job.get("id")]}
+        if payload.get("send_digest") is False:
+            result["filter_counts"] = res.get("filter_counts") or {}
+            result["review_jobs"] = res.get("review_jobs") or []
         complete_event = {
             "step": "complete",
             "status": "done",

@@ -37,10 +37,14 @@ def test_deadline_after_intro_is_visible():
     assert "closed yesterday" in excerpt
 
 
+def test_application_link_survives_long_requirements_section():
+    text = "AI internship " * 300 + ("\nQualifications for this role " * 150) + "\nApply now"
+    assert "Apply now" in pipeline._posting_excerpt(text, 3500)
+
+
 def decision(**overrides):
-    fields = dict(company_name="Example", role_title="AI Intern", company_verified=True, is_good_company=True,
-                  company_tier="Startup", is_open=True, location="Bangalore", posting_year="Not listed",
-                  experience_matches=True, priority_rank=9, keep=True, reason="Relevant")
+    fields = dict(company_name="Example", role_title="AI Intern", location="Bangalore",
+                  posting_year="Not listed", priority_rank=9, verdict="open", reason="Relevant")
     return pipeline.JobFilterResult(**{**fields, **overrides})
 
 
@@ -63,7 +67,7 @@ def test_provider_waits_then_switches_models_without_leaking_response(stage):
         value = pipeline._structured_with_recovery("test", "primary", [
             pipeline.SystemMessage(content="Return JSON"), pipeline.HumanMessage(content="job"),
         ], {"configurable": {"emit": events.append}}, timer, pipeline.JobFilterResult, stage)
-    assert value.keep
+    assert value.verdict == "open"
     assert [call.args[0] for call in sleep.call_args_list] == [7, 9]
     assert [e["retry_seconds"] for e in events if e["status"] == "retrying"] == [7, 9]
     assert [call.kwargs["model"] for call in model.call_args_list] == ["primary", "alternate"]
@@ -87,12 +91,16 @@ def test_long_cooldown_does_not_hammer_each_remaining_posting():
 
 
 @pytest.mark.parametrize("field", ["company_verified", "is_good_company", "is_open", "experience_matches"])
-def test_contradictory_keep_is_rejected(field):
-    state = {"user_profile": PROFILE, "extracted_jobs": [{"url": URL, "jd_markdown": "details " * 30}]}
+def test_legacy_checkpoint_with_contradictory_keep_is_rejected(field):
+    old = dict(company_name="Example", role_title="AI Intern", priority_rank=9, reason="Relevant",
+               company_verified=True, is_good_company=True, is_open=True, experience_matches=True, keep=True)
+    old[field] = False
+    state = {"user_profile": PROFILE, "extracted_jobs": [{"url": URL, "jd_markdown": "details " * 30}],
+             "verified": {URL: old}}
     with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
-          patch.object(pipeline, "ChatGroq"),
-          patch.object(pipeline, "_invoke_json_model", return_value=decision(**{field: False}))):
+          patch.object(pipeline, "_invoke_json_model") as model):
         assert pipeline.filter_jobs(state, {})["jobs_to_analyze"] == []
+        model.assert_not_called()
 
 
 def test_interactive_run_uses_one_key_read_and_never_sends_digest():
@@ -148,3 +156,89 @@ def test_empty_extraction_is_not_a_successful_search():
         tavily.return_value.extract.return_value = {"results": [], "failed_results": [{"url": URL}]}
         with pytest.raises(ValueError, match="No readable"):
             pipeline.extract_jds({"user_profile": PROFILE, "search_urls": [URL]}, {})
+
+
+def test_27_candidates_refill_without_new_search_and_separate_uncertain_roles():
+    urls = [f"https://example.org/jobs/{idx}" for idx in range(27)]
+    buckets = iter([urls[n:n+6] for n in range(0, 27, 6)])
+    plan = pipeline.SearchPlanResult(candidate_summary="Student", search_queries=["AI intern"], social_queries=[])
+    decisions = [
+        decision(verdict=kind, company_name=f"Employer {idx}", priority_rank=10)
+        for idx, kind in enumerate(["uncertain", "unsafe", "closed", "experience", "listing", "role",
+                                    "location", "closed", "open", "uncertain", "role", "closed"])
+    ]
+    analysis = pipeline.JobAnalysisResult(company="Employer 8", title="AI Intern", match_score=88,
+                                          compensation="Compensation not mentioned", missing_keywords=[], summary="Fit")
+    events = []
+    with (patch.object(run_manager, "_load_profile", return_value=PROFILE),
+          patch("app.services.user_keys.get_effective_keys", return_value=KEYS),
+          patch.object(pipeline, "get_supabase") as db,
+          patch.object(pipeline, "TavilyClient") as tavily,
+          patch.object(pipeline, "ChatGroq"),
+          patch.object(pipeline, "_invoke_json_model", side_effect=[plan, *decisions]) as model,
+          patch.object(pipeline, "_analyze_with_recovery", return_value=analysis) as score,
+          patch.object(pipeline, "send_daily_digest_email") as email):
+        table = db.return_value.table.return_value
+        query = table.select.return_value.eq.return_value
+        query.execute.return_value.data = []
+        query.eq.return_value.limit.return_value.execute.return_value.data = []
+        table.insert.return_value.execute.return_value.data = [{"id": "confirmed", "match_score": 88}]
+        client = tavily.return_value
+        client.search.side_effect = lambda **kwargs: {"results": [
+            {"url": url, "title": "AI Engineer Intern"} for url in next(buckets)]}
+        client.extract.side_effect = lambda urls: {"results": [
+            {"url": url, "raw_content": "AI Engineer Intern in Bengaluru " * 10} for url in urls]}
+        result, _ = run_manager._run_workflow_dispatch(
+            {"id": "run", "user_id": "owner", "workflow_type": "daily_pipeline",
+             "payload": {"send_digest": False}}, events.append,
+        )
+    assert any("27 potential postings" in event["message"] for event in events)
+    assert client.search.call_count == 5
+    batches = [call.kwargs["urls"] for call in client.extract.call_args_list]
+    assert list(map(len, batches)) == [8, 4]
+    assert not set(batches[0]).intersection(batches[1])
+    assert model.call_count == 13  # Plan and 12 unique checks, including the reserve.
+    assert result["filter_counts"] == {"open": 1, "uncertain": 2, "closed": 3, "unsafe": 1, "listing": 1,
+                                       "experience": 1, "role": 2, "location": 1}
+    assert result["job_ids"] == ["confirmed"]
+    assert [j["company"] for j in result["review_jobs"]] == ["Employer 0", "Employer 9"]
+    score.assert_called_once()
+    email.assert_not_called()
+
+
+def test_uncertain_listing_is_not_scored_and_confirmed_duplicate_takes_precedence():
+    jobs = [{"url": URL + str(i), "jd_markdown": "AI internship " * 20} for i in range(3)]
+    state = {"user_profile": PROFILE, "extracted_jobs": jobs, "reserve_urls": [URL + "backup"]}
+    with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
+          patch.object(pipeline, "extract_jds") as extract,
+          patch.object(pipeline, "_structured_with_recovery", side_effect=[
+              decision(verdict="uncertain"), decision(verdict="open"), decision(verdict="uncertain")])):
+        result = pipeline.filter_jobs(state, {})
+    extract.assert_not_called()
+    assert [j["url"] for j in result["jobs_to_analyze"]] == [jobs[1]["url"]]
+    assert not result["review_jobs"]
+
+
+def test_unconfirmed_matches_still_visible_when_reserve_is_unreadable():
+    state = {"user_profile": PROFILE, "extracted_jobs": [{"url": URL, "jd_markdown": "AI internship " * 20}],
+             "reserve_urls": [URL + "backup"]}
+    with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
+          patch.object(pipeline, "extract_jds", side_effect=ValueError("Unreadable")),
+          patch.object(pipeline, "_structured_with_recovery", return_value=decision(verdict="uncertain"))):
+        result = pipeline.filter_jobs(state, {})
+    assert result["jobs_to_analyze"] == []
+    assert result["review_jobs"][0]["url"] == URL
+    assert result["filter_counts"] == {"uncertain": 1}
+
+
+def test_resumed_search_retains_review_links_without_publishing_them_as_matches():
+    from app.services.search_checkpoint import encode_checkpoint, restore_checkpoint
+    run = {"id": "run", "user_id": "owner"}
+    state = {"user_profile": PROFILE, "review_jobs": [{"company": "Example", "title": "AI Intern", "url": URL}],
+             "filter_counts": {"uncertain": 1}, "analyzed_jobs": []}
+    for step in ("analyze_and_draft", "send_digest_email", "complete"):
+        run["result"] = encode_checkpoint(run, step, state)
+        restored = restore_checkpoint(run, {})
+        assert restored["review_jobs"] == state["review_jobs"]
+        assert restored["filter_counts"] == {"uncertain": 1}
+        assert restored["analyzed_jobs"] == []

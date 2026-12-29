@@ -27,7 +27,14 @@ type Message = {
   searchRunId?: string;
 };
 type RunEvent = { id: number; event_type: string; payload: { status?: string; message?: string; job_id?: string; provider?: string } };
-type SearchRun = { status: string; can_resume?: boolean; result?: { job_ids?: string[]; jobs_found?: number; job_id?: string | null; job?: JobMatch | null }; error?: string; events: RunEvent[] };
+type ReviewJob = Pick<JobMatch, "company" | "title" | "url"> & { location: string };
+type SearchRun = {
+  status: string; can_resume?: boolean; error?: string; events: RunEvent[];
+  result?: {
+    job_ids?: string[]; jobs_found?: number; job_id?: string | null; job?: JobMatch | null;
+    review_jobs?: ReviewJob[]; filter_counts?: Record<string, number>;
+  };
+};
 type Stored = Omit<Message, "id"> & {
   id: string;
   artifact_refs?: Array<{type: string; request?: CopilotClarification; run_id?: string; workflow_type?: string}>;
@@ -107,7 +114,11 @@ function searchTrace(run?: SearchRun): TraceStep[] {
       stages.set(key, { key, label: event.payload.message, status: "running" });
       continue;
     }
-    if (status === "done") stages.set(key, { key, label: event.payload.job_id ? "Saved a verified match" : labels[1], status });
+    if (status === "done") {
+      const summary = ["discover", "extract", "filter", "analyze"].includes(key) && !event.payload.job_id;
+      const label = summary && event.payload.message ? event.payload.message : labels[1];
+      stages.set(key, { key, label: event.payload.job_id ? "Saved a verified match" : label, status });
+    }
     else if (status === "thinking" || status === "running" || status === "started") {
       stages.set(key, { key, label: labels[0], status: "running" });
     } else if (status === "error" || status === "failed") {
@@ -173,6 +184,28 @@ function SearchCard({proposal,resolving,onDecision,onOpenSearch}:{
   </div>;
 }
 
+const filterReasons: Record<string, string> = {
+  closed: "closed", unsafe: "flagged for safety", listing: "incomplete or generic",
+  role: "role mismatch", experience: "experience mismatch", location: "location mismatch",
+  duplicate: "already seen", failed: "checks failed", uncertain: "availability unclear", excluded: "previously excluded",
+};
+
+function ScreeningSummary({run}: {run: SearchRun}) {
+  const counts = run.result?.filter_counts;
+  if (!counts || !Object.keys(counts).length) {
+    // Older searches stored the verification total only in the final filter event.
+    const summary = run.events.findLast(e => e.event_type === "filter" && e.payload.status === "done");
+    return <p className="search-empty">{summary?.payload.message || "No new matches were saved."}</p>;
+  }
+  const checked = Object.values(counts).reduce((sum, n) => sum + n, 0);
+  const reasons = Object.entries(filterReasons).filter(([key]) => counts[key])
+    .map(([key, label]) => `${counts[key]} ${label}`);
+  return <div className="search-empty">
+    <p>{checked} checked · {counts.open ?? 0} passed verification</p>
+    {reasons.length > 0 && <p>{reasons.join(" · ")}</p>}
+  </div>;
+}
+
 function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=>void}){
   const ids = run?.result?.job_ids ?? [...new Set(
     run?.events.flatMap(event => event.event_type === "analyze" && event.payload.job_id && event.payload.status === "done"
@@ -194,6 +227,7 @@ function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=
   }, [resultKey, attempt]);
   const picks = ids.map(id => loaded?.jobs.find(job => job.id === id)).filter((job): job is JobMatch => Boolean(job));
   const done=run?.status==="succeeded";
+  const review = run?.result?.review_jobs ?? [];
   const steps = searchTrace(run);
   const working = run?.status === "running" || run?.status === "queued";
   return <div className="search-flow-card">
@@ -217,13 +251,24 @@ function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=
           </button>
           <JobSourceCard job={job} />
         </article>)}
-        {!ids.length && <p className="search-empty">No new roles passed the checks this time.</p>}
+        {done && (!ids.length || run.result?.filter_counts) && <ScreeningSummary run={run} />}
         {ids.length > picks.length && (loaded?.key !== resultKey
           ? <p className="search-empty" role="status">Loading saved matches…</p>
           : <p className="search-empty" role="status">{loaded.failed ? "Couldn’t load the saved matches." : "Some matches are no longer available."}{" "}
               <button type="button" className="subtle-button" onClick={() => { setLoaded(undefined); setAttempt(value => value + 1); }}>Retry</button>
             </p>)}
       </div>}
+      {done && review.length > 0 && <section className="search-picks">
+        <div className="search-picks-heading"><strong>Needs verification</strong><span>{review.length} to review</span></div>
+        <p className="search-empty">These roles fit your search, but I couldn't confirm they're still open. Check the source before applying.</p>
+        {review.map(job => <article key={job.url} className="search-result-card">
+          <div className="search-pick">
+            <span className="job-card-avatar">{job.company.slice(0, 1)}</span>
+            <span><strong>{job.company}</strong><span>{job.title}</span>{job.location && <small>{job.location}</small>}</span>
+          </div>
+          <JobSourceCard job={job} />
+        </article>)}
+      </section>}
   </div>;
 }
 

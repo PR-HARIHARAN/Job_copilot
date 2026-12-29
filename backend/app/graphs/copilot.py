@@ -107,7 +107,8 @@ def _recent_search(db, state: CopilotState, history: list[dict]) -> ChatSearch |
         search = ChatSearch(proposal_id=proposal_id, immediate=index == 0, status=plans[0]["status"],
                             roles=payload.get("target_roles") or [])
         if search.status == "applied" and payload.get("run_id"):
-            runs = (db.table("workflow_runs").select("id,status,attempt_count,error,job_ids:result->job_ids")
+            runs = (db.table("workflow_runs").select(
+                        "id,status,attempt_count,error,job_ids:result->job_ids,filter_counts:result->filter_counts")
                     .eq("id", payload["run_id"]).eq("user_id", state.user_id)
                     .eq("workflow_type", "daily_pipeline").eq("idempotency_key", f"search-plan:{proposal_id}")
                     .limit(1).execute().data)
@@ -117,6 +118,7 @@ def _recent_search(db, state: CopilotState, history: list[dict]) -> ChatSearch |
                 search.attempt = run["attempt_count"]
                 search.status = run["status"]
                 search.job_ids = run.get("job_ids") or []
+                search.filter_counts = run.get("filter_counts") or {}
                 if search.status == "failed" and (run.get("error") or "").startswith("Groq"):
                     search.error = run["error"][:180]
         # The persisted proposal text describes the pre-approval state only.
@@ -361,7 +363,9 @@ def continue_search(state: CopilotState, writer: StreamWriter) -> dict:
         "queued": ("I queued the same search to resume from its saved progress."
                    if search.status == "failed" else "Your search is already queued."),
         "running": "Your search is still running. Here’s its current progress.",
-        "succeeded": "Your search is complete. Here are the saved results.",
+        "succeeded": ("Your search finished without a new verified match. Here’s what I checked."
+                      if not search.job_ids and search.status == "succeeded"
+                      else "Your search is complete. Here are the saved results."),
         "failed": "That search stopped before it finished.",
         "cancelled": "That search was cancelled. Ask for a new search when you're ready.",
         "changed": "The search changed while I checked it. Check its latest progress before retrying.",
