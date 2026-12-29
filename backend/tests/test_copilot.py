@@ -177,27 +177,33 @@ def test_target_resolution_requires_confident_owned_match():
     assert resolve_target(Decision(job_match_id="", target_confident=True), jobs) is None
 
 
-def test_proposal_requires_selected_owned_job_and_never_applies_it():
-    events = []
+def test_proposal_requires_selected_owned_job_and_never_applies_it(rest_db):
+    jobs = rest_db.rows["job_matches"]
+    jobs.extend([
+        {"id": "other", "user_id": "someone-else", "company": "Beta", "title": "Dev", "status": "new"},
+        {"id": "selected", "user_id": "person", "company": "Acme", "title": "Engineer", "status": "saved"},
+    ])
     state = CopilotState(
-        user_id="person", conversation_id="chat", message="mark applied", job_match_id="selected",
+        user_id="person", conversation_id="chat", message="mark applied", job_match_id="other",
         decision=Decision(intent="set_status", job_match_id="other", status="applied"),
     )
-    db = MagicMock()
-    db.table.return_value.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [
-        {"id": "selected", "company": "Acme", "title": "Engineer", "status": "saved"}
-    ]
-    db.table.return_value.insert.return_value.execute.return_value.data = [{"id": "proposal-id"}]
-    with patch("app.graphs.copilot.get_supabase", return_value=db):
+    events = []
+    with patch("app.graphs.copilot.get_supabase", return_value=rest_db.client):
+        assert next_step(state) == "propose"
+        propose(state, events.append)
+        assert not rest_db.rows["copilot_proposals"]
+        assert not any(e["type"] == "proposal" for e in events)
+
+        # The selected job, not the router's other job, is proposed for review.
+        state.job_match_id = "selected"
         result = propose(state, events.append)
-    assert next_step(state) == "propose"
     assert result["result"].startswith("Review")
-    record = db.table.return_value.insert.call_args.args[0]
-    assert record["job_match_id"] == "selected"
+    record, = rest_db.rows["copilot_proposals"]
+    assert record["user_id"] == "person" and record["job_match_id"] == "selected"
     assert record["payload"] == {"status": "applied"}
     assert record["conversation_id"] == "chat"
-    assert next(event for event in events if event["type"] == "proposal")["proposal"]["id"] == "proposal-id"
-    db.table.return_value.update.assert_not_called()
+    assert next(e for e in events if e["type"] == "proposal")["proposal"]["id"] == record["id"]
+    assert [row["status"] for row in jobs] == ["new", "saved"]
 
 
 @pytest.mark.parametrize(("message", "intent"), [

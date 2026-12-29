@@ -689,14 +689,26 @@ def _posting_excerpt(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     head = text[:limit - 900]
-    lines = re.split(r"[\n]+|(?<=[.!?])\s+", text[len(head):])
+    # Keep the call to action and its URL together, including when the excerpt
+    # boundary falls between them. Reserve space before lower-priority criteria.
+    apply_link = re.compile(
+        r"\[?\b(?:apply (?:now|here)|how to apply|submit (?:your )?application)[:\s]*(?:\]\()?https?://\S+",
+        re.I,
+    )
+    link = next((m for m in apply_link.finditer(text) if m.end() > len(head)), None)
+    tail = text[len(head):]
+    evidence = []
+    if link and len(link[0]) <= limit - len(head) - len("\n...\n"):
+        tail = text[len(head):link.start()] + "\n" + text[link.end():]
+        head = head[:link.start()]
+        evidence.append(link[0])
+    lines = re.split(r"[\n]+|(?<=[.!?])\s+", tail)
     # Job boards often place the only application link or closure notice after the requirements.
     availability = re.compile(
         r"deadline|closed|expired|no longer|apply (?:by|now|here|for this)|how to apply|submit (?:your )?application",
         re.I,
     )
     criteria = re.compile(r"years? of|qualifications|eligib|salary|stipend|compensation|remote|location", re.I)
-    evidence = []
     for pattern in (availability, criteria):
         for line in lines:
             match = pattern.search(line)

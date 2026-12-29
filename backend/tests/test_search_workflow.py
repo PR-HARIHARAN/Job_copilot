@@ -37,9 +37,24 @@ def test_deadline_after_intro_is_visible():
     assert "closed yesterday" in excerpt
 
 
-def test_application_link_survives_long_requirements_section():
-    text = "AI internship " * 300 + ("\nQualifications for this role " * 150) + "\nApply now"
-    assert "Apply now" in pipeline._posting_excerpt(text, 3500)
+@pytest.mark.parametrize("separator", [" ", "\n", "\n\n"])
+def test_application_link_survives_long_requirements_section(separator):
+    url = "https://jobs.example.org/roles/123?source=board&ref=intern"
+    text = ("AI internship " * 300 + "\nQualifications for this role " * 150
+            + "\nApply now" + separator + url + "\n" + "Footer " * 800)
+    excerpt = pipeline._posting_excerpt(text, 3500)
+    assert len(excerpt) <= 3500
+    assert "Apply now" in excerpt
+    assert url in excerpt
+
+
+def test_application_url_crossing_excerpt_boundary_stays_intact():
+    url = "https://jobs.example.org/apply/456"
+    link = f"[Apply now]({url})"
+    text = "X" * 2585 + "\n" + link + "\n" + "Footer " * 600
+    excerpt = pipeline._posting_excerpt(text, 3500)
+    assert len(excerpt) <= 3500
+    assert link in excerpt and excerpt.count(url) == 1
 
 
 def decision(**overrides):

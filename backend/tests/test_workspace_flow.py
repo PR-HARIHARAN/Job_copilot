@@ -62,25 +62,34 @@ def test_exhausted_resume_cannot_publish():
     assert _route_a4_fit({"revision_count": 3, "a4_fit": True}) == "store"
 
 
-def test_save_review_checks_job_ownership_and_recovers_a_retried_insert():
-    db = MagicMock()
-    scope = db.table.return_value.select.return_value.eq.return_value
-    owned = scope.eq.return_value.limit.return_value.execute.return_value
+def test_save_review_checks_job_ownership_and_recovers_a_retried_insert(rest_db):
+    rest_db.rows["job_matches"].extend([
+        {"id": "foreign", "user_id": "other"}, {"id": "job", "user_id": "user"},
+    ])
     payload = main.NewAnswer(id=uuid4(), question="A project?", final_answer="My answer")
-    with patch.object(main, "get_supabase", return_value=db):
-        owned.data = []
+    with patch.object(main, "get_supabase", return_value=rest_db.client):
         with pytest.raises(HTTPException) as exc:
-            main.add_reviewed_answer("job", payload, "user")
+            main.add_reviewed_answer("foreign", payload, "user")
         assert exc.value.status_code == 404
-        db.table.return_value.upsert.assert_not_called()
+        assert all(req.method == "GET" for req in rest_db.requests)
 
-        owned.data = [{"id": "job"}]
-        db.table.return_value.upsert.return_value.execute.return_value.data = []
-        existing = {"id": str(payload.id), "question": payload.question, "final_answer": payload.final_answer}
-        scope.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = [existing]
-        assert main.add_reviewed_answer("job", payload, "user") == {"answer": existing}
-        record = db.table.return_value.upsert.call_args.args[0]
-        assert record["job_match_id"] == "job" and record["user_id"] == "user"
+        first = main.add_reviewed_answer("job", payload, "user")
+        assert main.add_reviewed_answer("job", payload, "user") == first
+        lookup = rest_db.requests[-1].url
+        assert lookup.path.endswith("/application_answers")
+        assert lookup.params["id"] == f"eq.{payload.id}"
+        assert lookup.params["user_id"] == "eq.user"
+        assert lookup.params["job_match_id"] == "eq.job"
+
+        changed = payload.model_copy(update={"final_answer": "A different answer"})
+        with pytest.raises(HTTPException) as conflict:
+            main.add_reviewed_answer("job", changed, "user")
+        assert conflict.value.status_code == 409
+    row, = rest_db.rows["application_answers"]
+    assert row == first["answer"]
+    assert row["job_match_id"] == "job" and row["user_id"] == "user"
+    assert row["final_answer"] == "My answer"
+
 
 def test_manual_graph_opens_existing_match_without_calling_a_model():
     from app.graphs import daily_pipeline

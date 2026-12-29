@@ -1,5 +1,6 @@
 from collections import Counter
 from pathlib import Path
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -39,11 +40,24 @@ def test_ordered_migration_manifest_and_repeatable_guards():
     versions = [m["version"] for m in ordered]
     assert versions == [f"{i:04d}" for i in range(1, 15)]
 
-    # Verify incremental migrations guard policy creation idempotently.
+    # Match each incremental CREATE to its own earlier DROP on the same table.
+    policy = re.compile(
+        r'^\s*(create\s+policy|drop\s+policy\s+if\s+exists)\s+'
+        r'("[^"]+"|\w+)\s+on\s+([\w.]+)', re.I | re.M,
+    )
     for entry in ordered[1:]:
-        sql_lower = entry["sql"].lower()
-        if "create policy " in sql_lower:
-            assert "drop policy if exists " in sql_lower, f"{entry['file']} has unguarded CREATE POLICY"
+        sql = entry["sql"]
+        guards = set()
+        creates = 0
+        for action, name, table in policy.findall(sql):
+            key = (table.lower(), name if name.startswith('"') else name.lower())
+            if action.lower().startswith("create"):
+                assert key in guards, f"{entry['file']} missing DROP POLICY IF EXISTS for {key}"
+                guards.remove(key)
+                creates += 1
+            else:
+                guards.add(key)
+        assert creates == len(re.findall(r"^\s*create\s+policy\b", sql, re.I | re.M)), entry["file"]
 
 
 def test_paginated_selective_reads_for_jobs_resumes_and_conversations():

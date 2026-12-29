@@ -319,53 +319,25 @@ def list_run_events(
 
 def cancel_run(run_id: str, user_id: str) -> dict[str, Any] | None:
     supabase = get_supabase()
-    existing = get_run(run_id, user_id)
-    if not existing:
-        return None
-    if existing["status"] in _TERMINAL_STATUSES:
-        return existing
-
-    now_iso = _now_iso()
-    if existing["status"] == "queued":
-        updated = (
-            supabase.table("workflow_runs")
-            .update(
-                {
-                    "status": "cancelled",
-                    "result": {},
-                    "cancel_requested": True,
-                    "error": "Cancelled by user.",
-                    "finished_at": now_iso,
-                    "updated_at": now_iso,
-                }
-            )
-            .eq("id", run_id)
-            .eq("user_id", user_id)
-            .eq("status", "queued")
-            .execute()
-            .data
-            or []
-        )
-        if updated:
+    # Only a running worker can stop its own work. Queued runs can be cancelled
+    # immediately. Retry a lost status race without mutating a finished row.
+    for status in ("running", "queued", "running"):
+        now = _now_iso()
+        values = {"cancel_requested": True, "updated_at": now}
+        if status == "queued":
+            values.update(status="cancelled", result={}, error="Cancelled by user.", finished_at=now)
+        updated = (supabase.table("workflow_runs").update(values)
+                   .eq("id", run_id).eq("user_id", user_id).eq("status", status)
+                   .execute().data or [])
+        if not updated:
+            continue
+        if status == "queued":
             append_run_event(
-                run_id,
-                user_id,
-                "cancelled",
+                run_id, user_id, "cancelled",
                 {"step": "cancelled", "status": "error", "message": "Run cancelled by user."},
             )
-            return updated[0]
-
-    # Already running: set cooperative cancel flag
-    updated = (
-        supabase.table("workflow_runs")
-        .update({"cancel_requested": True, "updated_at": now_iso})
-        .eq("id", run_id)
-        .eq("user_id", user_id)
-        .execute()
-        .data
-        or []
-    )
-    return public_run(updated[0]) if updated else existing
+        return public_run(updated[0])
+    return get_run(run_id, user_id)
 
 
 def claim_next_run(worker_id: str, lease_seconds: int = 60) -> dict[str, Any] | None:
@@ -418,14 +390,21 @@ def renew_run_lease(
 
 def _update_attempt(run: dict, values: dict) -> None:
     # A stale worker must never replace a newer attempt's progress or terminal result.
-    rows = (get_supabase().table("workflow_runs").update(values)
-            .eq("id", str(run["id"])).eq("user_id", str(run["user_id"]))
-            .eq("status", "running").eq("lease_owner", run["lease_owner"])
-            .eq("attempt_count", run["attempt_count"]).select("id,cancel_requested").execute().data)
+    query = (get_supabase().table("workflow_runs").update(values)
+             .eq("id", str(run["id"])).eq("user_id", str(run["user_id"]))
+             .eq("status", "running").eq("lease_owner", run["lease_owner"])
+             .eq("attempt_count", run["attempt_count"]))
+    # Cancellation can arrive between heartbeats. Check it atomically with the write.
+    if values.get("status") != "cancelled":
+        query = query.eq("cancel_requested", False)
+    rows = query.select("id").execute().data
     if not rows:
+        current = get_run(str(run["id"]), str(run["user_id"]))
+        if (current and current["status"] == "running" and current["cancel_requested"]
+                and current["lease_owner"] == run["lease_owner"]
+                and current["attempt_count"] == run["attempt_count"]):
+            raise RunCancelledError("Run cancelled by user.")
         raise LeaseLost("Run is no longer owned by this attempt.")
-    if rows[0].get("cancel_requested") and "status" not in values:
-        raise RunCancelledError("Run cancelled by user.")
 
 
 def _mark_run_succeeded(run: dict, result: dict[str, Any], complete_event: dict[str, Any]) -> None:
@@ -837,7 +816,12 @@ def execute_claimed_run(run: dict[str, Any], worker_id: str) -> None:
         _mark_run_cancelled(run)
     except Exception as exc:
         logger.warning("Durable run %s (%s) failed: %s", run_id, run.get("workflow_type"), exc)
-        _mark_run_failed_or_retry(run, exc)
+        try:
+            _mark_run_failed_or_retry(run, exc)
+        except RunCancelledError:
+            _mark_run_cancelled(run)
+        except LeaseLost:
+            logger.info("Stopped stale worker for run %s", run_id)
     finally:
         stop_heartbeat.set()
         hb_thread.join(timeout=2.0)

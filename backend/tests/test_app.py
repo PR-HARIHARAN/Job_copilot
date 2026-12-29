@@ -1,4 +1,5 @@
 from unittest.mock import MagicMock, patch
+import pytest
 from fastapi.testclient import TestClient
 from app.main import _extract_text_from_bytes, _strip_latex_to_text, app
 from app.graphs.daily_pipeline import _detect_ats
@@ -431,10 +432,12 @@ def test_resume_parser_retries_when_a_source_section_is_missing():
     assert parse.call_count == 2
 
 
-def test_extract_text_from_tex_and_txt():
-    tex = b"\\section{Experience}\nBuilt FastAPI & LangGraph pipelines."
-    out = _extract_text_from_bytes("resume.tex", tex)
-    assert "FastAPI & LangGraph" in out
+@pytest.mark.parametrize("suffix", ["tex", "txt", "md"])
+def test_extract_text_from_tex_and_txt(suffix):
+    text = "Résumés • FastAPI & LangGraph\nBengaluru ₹25,000"
+    if suffix == "tex":
+        text = "\\section{Experience}\n" + text
+    assert _extract_text_from_bytes(f"resume.{suffix}", text.encode()) == text
 
 
 def test_strip_latex_to_text():

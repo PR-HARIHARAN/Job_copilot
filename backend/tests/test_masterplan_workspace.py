@@ -8,39 +8,39 @@ from app.graphs import copilot
 from app.main import app
 
 
-def test_edit_search_preferences_updates_only_pending_owned_proposal():
+def test_edit_search_preferences_updates_only_pending_owned_proposal(rest_db):
     client = TestClient(app)
-    proposal_id = str(uuid.uuid4())
-    original = {"search_preferences": {"existing": True}}
-    query = MagicMock()
-    for method in ("select", "eq", "limit", "update", "gt"):
-        getattr(query, method).return_value = query
-    query.execute.side_effect = [
-        MagicMock(data=[{"payload": original}]),
-        MagicMock(data=[{"payload": {"target_roles": ["Engineer"]}}]),
-        MagicMock(data=[{"payload": original}]),
-        MagicMock(data=[]),
-    ]
-    db = MagicMock()
-    db.table.return_value = query
+    plans = rest_db.rows["copilot_proposals"]
+    for owner, status, expiry in [
+        ("owner", "pending", "2099"), ("other", "pending", "2099"),
+        ("owner", "applied", "2099"), ("owner", "pending", "2000"),
+        ("owner", "pending", "2099"),
+    ]:
+        plans.append({
+            "id": str(uuid.uuid4()), "user_id": owner, "action": "find_jobs",
+            "expires_at": f"{expiry}-01-01T00:00:00+00:00", "status": status,
+            "payload": {"search_preferences": {"existing": True}},
+        })
+    filters = {"target_roles": [" Engineer ", "Engineer"], "preferred_locations": ["Remote"],
+               "years_experience": 2, "min_compensation": "1000"}
     app.dependency_overrides[get_current_user_id] = lambda: "owner"
     try:
-        with patch("app.main.get_supabase", return_value=db):
-            path = f"/api/copilot/proposals/{proposal_id}/search-preferences"
-            filters = {"target_roles": [" Engineer ", "Engineer"], "preferred_locations": ["Remote"],
-                       "years_experience": 2, "min_compensation": "1000"}
-            updated = client.patch(path, json=filters)
-            resolved = client.patch(path, json=filters)
-        assert updated.status_code == 200
-        assert resolved.status_code == 409
-        saved = query.update.call_args.args[0]["payload"]
-        assert saved["target_roles"] == ["Engineer"]
-        assert saved["search_preferences"] == original["search_preferences"]
-        query.eq.assert_any_call("user_id", "owner")
-        query.eq.assert_any_call("status", "pending")
-        db.table.assert_called_with("copilot_proposals")
+        with patch("app.main.get_supabase", return_value=rest_db.client):
+            for plan, expected in zip(plans, [200, 404, 409, 409]):
+                path = f"/api/copilot/proposals/{plan['id']}/search-preferences"
+                assert client.patch(path, json=filters).status_code == expected
     finally:
         app.dependency_overrides.pop(get_current_user_id, None)
+
+    updates = [req.url.params for req in rest_db.requests if req.method == "PATCH"]
+    assert updates
+    for params in updates:
+        assert params["user_id"] == "eq.owner"
+        assert params["action"] == "eq.find_jobs" and params["status"] == "eq.pending"
+        assert params["expires_at"].startswith("gt.")
+    assert plans[0]["payload"] == {**filters, "target_roles": ["Engineer"],
+                                   "search_preferences": {"existing": True}}
+    assert all(p["payload"] == {"search_preferences": {"existing": True}} for p in plans[1:])
 
 
 def test_copilot_workspace_default_conversation_and_action_enqueue():

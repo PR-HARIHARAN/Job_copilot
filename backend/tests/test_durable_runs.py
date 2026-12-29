@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import uuid
@@ -258,38 +259,32 @@ class _TableQuery:
 
 def test_durable_run_dedup_and_idempotency_prevents_duplicate_discovery():
     db = _InMemoryDurableDB()
-    with patch("app.services.run_manager.get_supabase", return_value=db):
-        r1, created1 = enqueue_or_get_run(
-            user_id="user-1",
-            workflow_type="daily_pipeline",
-            payload={"channels": ["tavily"]},
-            idempotency_key="cron:2026-12-18",
-            active_dedup_key="discovery",
-            trigger_source="cron",
-        )
-        # Repeat same-day cron reuses existing run
-        r2, created2 = enqueue_or_get_run(
-            user_id="user-1",
-            workflow_type="daily_pipeline",
-            payload={"channels": ["tavily"]},
-            idempotency_key="cron:2026-12-18",
-            active_dedup_key="discovery",
-            trigger_source="cron",
-        )
-        # Concurrent manual discovery while cron run is queued/running locks to the SAME active run
-        r3, created3 = enqueue_or_get_run(
-            user_id="user-1",
-            workflow_type="daily_pipeline",
-            payload={"channels": ["tavily", "linkedin"]},
-            idempotency_key="",
-            active_dedup_key="discovery",
-            trigger_source="user",
+    def daily(day, user="user-1"):
+        return enqueue_or_get_run(
+            user_id=user, workflow_type="daily_pipeline", payload={"channels": ["tavily"]},
+            idempotency_key=f"cron:{day}", active_dedup_key="discovery", trigger_source="cron",
         )
 
-    assert created1 is True
-    assert created2 is False and r2["id"] == r1["id"]
-    assert created3 is False and r3["id"] == r1["id"]
-    assert len(db.runs) == 1
+    with patch.object(run_manager, "get_supabase", return_value=db):
+        original, created = daily("2026-12-18")
+        assert created
+        manual, created = enqueue_or_get_run(
+            user_id="user-1", workflow_type="daily_pipeline", active_dedup_key="discovery",
+        )
+        assert not created and manual["id"] == original["id"]
+
+        # A finished run releases the active lock. Only the date key can prevent a repeat.
+        claimed = run_manager.claim_next_run("worker")
+        run_manager._mark_run_succeeded(claimed, {}, {"step": "complete"})
+        finished = cancel_run(claimed["id"], "user-1")
+        assert finished["status"] == "succeeded" and finished["cancel_requested"] is False
+        same, created = daily("2026-12-18")
+        assert not created and same["id"] == original["id"] and same["status"] == "succeeded"
+        tomorrow, created = daily("2026-12-19")
+        assert created and tomorrow["id"] != original["id"]
+        other, created = daily("2026-12-18", user="user-2")
+        assert created and other["id"] != original["id"]
+    assert len(db.runs) == 3
 
 
 def test_worker_crash_reclaim_single_execution_and_retry_exhaustion():
@@ -406,7 +401,7 @@ def test_cron_enqueues_durably_records_per_user_errors_and_serves_runs():
         assert runs_res.json()["runs"][0]["user_id"] == "u-ok"
 
 
-def test_sse_reconnects_via_last_event_id_and_cancel_stops_worker():
+def test_sse_reconnects_via_last_event_id():
     db = _InMemoryDurableDB()
     with patch("app.services.run_manager.get_supabase", return_value=db):
         run, _ = enqueue_or_get_run(
@@ -435,99 +430,117 @@ def test_sse_reconnects_via_last_event_id_and_cancel_stops_worker():
         assert len(frames) == 2
         assert "id: 3" in frames[0] and "Step 3" in frames[0]
         assert "id: 4" in frames[1] and "Done" in frames[1]
-
-        # Test cooperative cancel stops active run cleanly
-        with patch("app.services.run_manager.get_supabase", return_value=db):
-            c_run, _ = enqueue_or_get_run(
-                user_id="u-sse",
-                workflow_type="manual_job",
-                payload={"jd_text": "Role"},
-                idempotency_key="cancel-1",
-                active_dedup_key="manual:cancel-1",
-            )
-            claimed = run_manager.claim_next_run("worker-c", 60)
-            cancel_run(c_run["id"], "u-sse")
-
-            def slow_dispatch(_r, emit):
-                # Emulating heartbeat detecting cancel_requested
-                emit({"step": "extract", "status": "thinking", "message": "Working..."})
-                return {}, {}
-
-            # Pre-set cancel via renew_run_lease or immediate check
-            with patch("app.services.run_manager.RunCancelledError", run_manager.RunCancelledError):
-                def _cancel_immediately(r, emit):
-                    raise run_manager.RunCancelledError("Run cancelled by user.")
-
-                with patch("app.services.run_manager._run_workflow_dispatch", side_effect=_cancel_immediately):
-                    execute_claimed_run(claimed, "worker-c")
-            assert db.runs[c_run["id"]]["status"] == "cancelled"
     finally:
         app.dependency_overrides.clear()
 
 
-def test_idempotent_job_answers_email_vector_and_resume_cleanup():
-    from app.graphs import daily_pipeline, github_kb_agent, resume_tailor
-    from app.services.rendercv_builder import (
-        StructuredEducation,
-        StructuredProject,
-        StructuredResumeData,
-        StructuredSkillRow,
+def test_only_owner_can_cancel_queued_run_and_repeated_request_is_safe():
+    db = _InMemoryDurableDB()
+    with patch.object(run_manager, "get_supabase", return_value=db):
+        run, _ = enqueue_or_get_run(user_id="owner", workflow_type="manual_job")
+        assert cancel_run(run["id"], "other") is None
+        assert db.runs[run["id"]]["status"] == "queued"
+        assert cancel_run(run["id"], "owner")["status"] == "cancelled"
+        assert run_manager.claim_next_run("worker") is None
+        assert cancel_run(run["id"], "owner")["status"] == "cancelled"
+        assert [e["event_type"] for e in db.events] == ["cancelled"]
+
+
+@pytest.mark.parametrize("outcome", ["heartbeat", "success", "retry", "failure"])
+def test_cancel_stops_worker_even_between_heartbeats(outcome):
+    db = _InMemoryDurableDB()
+    cfg = SimpleNamespace(WORKER_LEASE_SECONDS=60, WORKER_HEARTBEAT_SECONDS=3, MAX_RUN_EVENTS_PER_RUN=200)
+    steps = []
+
+    def dispatch(run, emit):
+        cancel_run(run["id"], run["user_id"])
+        steps.append("requested")
+        if outcome == "heartbeat":
+            # Let the real lease renewal observe the persisted flag during work.
+            deadline = time.monotonic() + 7
+            while time.monotonic() < deadline:
+                time.sleep(0.1)
+                emit({"step": "extract", "status": "thinking"})
+            steps.append("kept working")
+        if outcome == "retry":
+            raise TimeoutError("provider timeout")
+        if outcome == "failure":
+            raise ValueError("invalid response")
+        return {"jobs_found": 1}, {"step": "complete"}
+
+    with (patch.object(run_manager, "get_supabase", return_value=db),
+          patch.object(run_manager, "get_settings", return_value=cfg),
+          patch.object(run_manager, "_run_workflow_dispatch", side_effect=dispatch)):
+        run, _ = enqueue_or_get_run(user_id="owner", workflow_type="manual_job")
+        claimed = run_manager.claim_next_run("worker")
+        execute_claimed_run(claimed, "worker")
+
+    row = db.runs[run["id"]]
+    assert row["cancel_requested"] is True
+    assert steps == ["requested"]
+    assert row["status"] == "cancelled" and row["result"] == {}
+    assert row["leased_until"] is None
+    assert [e["event_type"] for e in db.events if e["event_type"] != "extract"] == ["cancelled"]
+
+
+def test_idempotent_digest_email_is_scoped_to_user_and_day(rest_db):
+    from app.graphs import daily_pipeline
+
+    def deliver(user, day):
+        state = {
+            "user_profile": {"user_id": user, "email": f"{user}@example.com"},
+            "analyzed_jobs": [{"id": "j1", "title": "AI Intern", "company": "Acme"}],
+            "run_id": f"{user}-{day}", "idempotency_key": f"cron:{day}",
+        }
+        return daily_pipeline.send_digest_email_node(state, None)["email_status"]
+
+    with (patch.object(daily_pipeline, "get_supabase", return_value=rest_db.client),
+          patch.object(daily_pipeline, "get_effective_keys"),
+          patch.object(daily_pipeline, "send_daily_digest_email",
+                       side_effect=["error", "sent_resend", "sent_resend", "sent_resend"]) as send):
+        assert deliver("anna", "2026-12-18") == "error"
+        assert deliver("anna", "2026-12-18") == "sent_resend"
+        assert deliver("anna", "2026-12-18") == "already_sent"
+        assert deliver("ben", "2026-12-18") == "sent_resend"
+        assert deliver("anna", "2026-12-19") == "sent_resend"
+    assert [c.kwargs["idempotency_key"] for c in send.call_args_list] == [
+        "digest/anna-2026-12-18", "digest/anna-2026-12-18",
+        "digest/ben-2026-12-18", "digest/anna-2026-12-19",
+    ]
+    assert len(rest_db.rows["digest_logs"]) == 4
+
+
+def test_job_answer_retry_preserves_reviewed_text(rest_db):
+    from app.graphs import daily_pipeline
+
+    question = "Describe your search project?"
+    job = {"id": "job", "user_id": "owner", "url": "https://example.org/job", "match_score": 80}
+    rest_db.rows["job_matches"].append(job)
+    state = {"user_profile": {"user_id": "owner"}, "refresh_application_answers": True,
+             "jobs_to_analyze": [{"url": job["url"], "jd_markdown": question, "source_ats": "other"}]}
+    keys = SimpleNamespace(groq_api_key="fixture", groq_model="fixture", voyage_api_key="")
+    analysis = daily_pipeline.JobAnalysisResult(
+        company="Acme", title="Engineer", compensation="Unknown", match_score=80,
+        missing_keywords=[], summary="Relevant", extracted_questions=[question], draft_answers=["Draft"],
     )
+    with (patch.object(daily_pipeline, "get_supabase", return_value=rest_db.client),
+          patch.object(daily_pipeline, "get_effective_keys", return_value=keys),
+          patch.object(daily_pipeline, "_analyze_with_recovery", return_value=analysis)):
+        daily_pipeline.analyze_and_draft(state, {})
+        saved, = rest_db.rows["application_answers"]
+        assert saved["user_id"] == "owner" and saved["job_match_id"] == "job"
+        assert saved["question"] == question and saved["draft_answer"] == "Draft"
+        saved["final_answer"] = "Human revision"
+        analysis.extracted_questions = ["DESCRIBE  your search project?"]
+        daily_pipeline.analyze_and_draft(state, {})
+    assert len(rest_db.rows["application_answers"]) == 1
+    assert saved["final_answer"] == "Human revision"
+    assert len([req for req in rest_db.requests if req.method == "POST"]) == 1
 
-    # 1) Digest email idempotency: second run with same idempotency_key skips resend
-    sent_log_rows = []
 
-    class _DigestQuery:
-        def __init__(self):
-            self._op = "select"
-            self._row = None
+def test_github_vector_ids_are_stable_per_owner_and_repository():
+    from app.graphs import github_kb_agent
 
-        def select(self, *_a):
-            self._op = "select"
-            return self
-
-        def insert(self, row):
-            self._op = "insert"
-            self._row = row
-            return self
-
-        def eq(self, *_a):
-            return self
-
-        def like(self, *_a):
-            return self
-
-        def limit(self, *_a):
-            return self
-
-        def execute(self):
-            if self._op == "insert":
-                sent_log_rows.append(self._row)
-                return MagicMock(data=[self._row])
-            already = [r for r in sent_log_rows if str(r.get("email_status", "")).startswith("sent")]
-            return MagicMock(data=already)
-
-    fake_sb = MagicMock()
-    fake_sb.table.return_value = _DigestQuery()
-    keys = SimpleNamespace(groq_api_key="gsk", voyage_api_key="", upstash_vector_rest_url="", upstash_vector_rest_token="")
-
-    state = {
-        "user_profile": {"user_id": "u-idemp", "email": "u@example.com"},
-        "analyzed_jobs": [{"id": "j1", "title": "AI Intern", "company": "Acme"}],
-        "run_id": "run-email-1",
-        "idempotency_key": "cron:2026-12-18",
-    }
-    with patch.object(daily_pipeline, "get_supabase", return_value=fake_sb), patch.object(
-        daily_pipeline, "get_effective_keys", return_value=keys
-    ), patch.object(daily_pipeline, "send_daily_digest_email", return_value="sent_resend") as send_mail:
-        out1 = daily_pipeline.send_digest_email_node(state, None)
-        out2 = daily_pipeline.send_digest_email_node(state, None)
-
-    assert out1["email_status"] == "sent_resend"
-    assert out2["email_status"] == "already_sent"
-    assert send_mail.call_count == 1
-
-    # 2) GitHub vector deterministic IDs
     upserted_ids = []
     with patch.object(
         github_kb_agent,
@@ -546,9 +559,19 @@ def test_idempotent_job_answers_email_vector_and_resume_cleanup():
         }
         github_kb_agent.embed_and_store_kb(gh_state, None)
         github_kb_agent.embed_and_store_kb(gh_state, None)
-    assert len(upserted_ids) == 2 and upserted_ids[0] == upserted_ids[1]
+        github_kb_agent.embed_and_store_kb({**gh_state, "user_id": "other"}, None)
+        gh_state["synthesized_items"][0]["full_name"] = "Org/Other"
+        github_kb_agent.embed_and_store_kb(gh_state, None)
+    assert upserted_ids[0] == upserted_ids[1]
+    assert len(set(upserted_ids)) == 3
 
-    # 3) Resume store compensating cleanup when DB insert fails after storage uploads
+
+def test_resume_upload_cleanup_after_database_failure():
+    from app.graphs import resume_tailor
+    from app.services.rendercv_builder import (
+        StructuredEducation, StructuredProject, StructuredResumeData, StructuredSkillRow,
+    )
+
     cv = StructuredResumeData(
         name="Alex",
         email="alex@example.com",
@@ -580,11 +603,8 @@ def test_idempotent_job_answers_email_vector_and_resume_cleanup():
         "upload_resume_object",
         side_effect=["u-res/f.pdf", "u-res/f.typ"],
     ), patch.object(resume_tailor, "delete_resume_objects") as cleanup_mock:
-        try:
+        with pytest.raises(RuntimeError, match="DB outage"):
             resume_tailor.store_and_map_resume_node(tailor_state, None)
-            assert False, "Expected DB outage to propagate"
-        except RuntimeError:
-            pass
     cleanup_mock.assert_called_once_with("u-res", ["u-res/f.pdf", "u-res/f.typ"])
 
 
