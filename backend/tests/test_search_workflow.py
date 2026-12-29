@@ -119,7 +119,7 @@ def test_interactive_run_uses_one_key_read_and_never_sends_digest():
         query = table.select.return_value.eq.return_value
         query.execute.return_value.data = []
         query.eq.return_value.limit.return_value.execute.return_value.data = []
-        table.insert.return_value.execute.return_value.data = [{"id": "job", "match_score": 88}]
+        table.insert.return_value.execute.return_value.data = [{"id": "job", "url": URL, "match_score": 88}]
         tavily.return_value.search.return_value = {"results": [{"url": URL, "title": "AI Intern"}]}
         tavily.return_value.extract.return_value = {"results": [{"url": URL, "raw_content": "AI internship " * 20}]}
         result, _ = run_manager._run_workflow_dispatch(
@@ -127,6 +127,7 @@ def test_interactive_run_uses_one_key_read_and_never_sends_digest():
              "payload": {"send_digest": False}}, lambda _: None,
         )
         assert result["job_ids"] == ["job"]
+        assert result["screened_jobs"][0]["job_id"] == "job"
         assert result["email_status"] == "skipped_interactive_search"
         load.assert_called_once_with("owner")
         email.assert_not_called()
@@ -201,6 +202,8 @@ def test_27_candidates_refill_without_new_search_and_separate_uncertain_roles():
     assert result["filter_counts"] == {"open": 1, "uncertain": 2, "closed": 3, "unsafe": 1, "listing": 1,
                                        "experience": 1, "role": 2, "location": 1}
     assert result["job_ids"] == ["confirmed"]
+    assert len(result["screened_jobs"]) == 12
+    assert {job["url"] for job in result["screened_jobs"]} == set(batches[0] + batches[1])
     assert [j["company"] for j in result["review_jobs"]] == ["Employer 0", "Employer 9"]
     score.assert_called_once()
     email.assert_not_called()
@@ -235,10 +238,41 @@ def test_resumed_search_retains_review_links_without_publishing_them_as_matches(
     from app.services.search_checkpoint import encode_checkpoint, restore_checkpoint
     run = {"id": "run", "user_id": "owner"}
     state = {"user_profile": PROFILE, "review_jobs": [{"company": "Example", "title": "AI Intern", "url": URL}],
+             "screened_jobs": [{"company": "Example", "title": "AI Intern", "url": URL,
+                                "verdict": "uncertain", "reason": "Opening status unclear."}],
              "filter_counts": {"uncertain": 1}, "analyzed_jobs": []}
     for step in ("analyze_and_draft", "send_digest_email", "complete"):
         run["result"] = encode_checkpoint(run, step, state)
         restored = restore_checkpoint(run, {})
         assert restored["review_jobs"] == state["review_jobs"]
+        assert restored["screened_jobs"] == state["screened_jobs"]
         assert restored["filter_counts"] == {"uncertain": 1}
         assert restored["analyzed_jobs"] == []
+
+
+def test_interactive_search_preserves_all_eleven_screening_decisions():
+    verdicts = ["open", "open", "role", "closed", "listing", "listing", "listing",
+                "location", "location", "location", "experience"]
+    jobs = [{"url": f"https://example.org/jobs/{i}", "jd_markdown": "private posting text " * 15}
+            for i in range(len(verdicts))]
+    jobs[2]["discovery_source_url"] = "https://linkedin.com/posts/example"
+    jobs[4]["jd_markdown"] = "too short"
+    jobs[4]["source_title"] = "Jobs directory"
+    decisions = [decision(company_name=f"Employer {i}", verdict=v, reason=f"Reason {i}")
+                 for i, v in enumerate(verdicts)]
+    state = {"user_profile": PROFILE, "send_digest": False, "extracted_jobs": jobs,
+             "verified": {jobs[0]["url"]: decisions[0].model_dump()}}
+    events = []
+    with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
+          patch.object(pipeline, "_structured_with_recovery", side_effect=decisions[1:4] + decisions[5:]) as model):
+        result = pipeline.filter_jobs(state, {"configurable": {"emit": events.append}})
+    assert model.call_count == 9
+    assert [j["url"] for j in result["jobs_to_analyze"]] == [j["url"] for j in jobs[:2]]
+    cards = result["screened_jobs"]
+    assert cards == events[-1]["screened_jobs"]
+    assert [p["url"] for p in cards] == [j["url"] for j in jobs]
+    assert [p["verdict"] for p in cards] == verdicts
+    assert all(p["reason"] and "jd_markdown" not in p for p in cards)
+    assert cards[2]["discovery_source_url"] == jobs[2]["discovery_source_url"]
+    assert cards[4]["title"] == "Jobs directory"
+    assert cards[-1]["reason"] == "Reason 10"

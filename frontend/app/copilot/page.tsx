@@ -11,6 +11,7 @@ import type { JobMatch } from "@/lib/supabase";
 import { AgentTrace, type TraceStep } from "@/components/ui/AgentTrace";
 import { ReplyLoading } from "@/components/ui/ReplyLoading";
 import { JobSourceCard } from "@/components/JobSourceCard";
+import { PostingLink, ScreenedPostings, type ScreenedPosting } from "@/components/ScreenedPostings";
 
 type Conversation = { id: string; title: string; job_match_id: string | null; updated_at: string };
 type Message = {
@@ -26,13 +27,17 @@ type Message = {
   importRunId?: string;
   searchRunId?: string;
 };
-type RunEvent = { id: number; event_type: string; payload: { status?: string; message?: string; job_id?: string; provider?: string } };
+type RunEvent = { id: number; event_type: string; payload: {
+  status?: string; message?: string; job_id?: string; provider?: string;
+  company?: string; verdict?: string; screened_jobs?: ScreenedPosting[];
+} };
 type ReviewJob = Pick<JobMatch, "company" | "title" | "url"> & { location: string };
 type SearchRun = {
   status: string; can_resume?: boolean; error?: string; events: RunEvent[];
   result?: {
     job_ids?: string[]; jobs_found?: number; job_id?: string | null; job?: JobMatch | null;
     review_jobs?: ReviewJob[]; filter_counts?: Record<string, number>;
+    screened_jobs?: ScreenedPosting[];
   };
 };
 type Stored = Omit<Message, "id"> & {
@@ -206,6 +211,22 @@ function ScreeningSummary({run}: {run: SearchRun}) {
   </div>;
 }
 
+function otherPostings(run: SearchRun, matches: JobMatch[]): ScreenedPosting[] {
+  const screened = run.result?.screened_jobs ??
+    run.events.findLast(e => e.event_type === "filter" && e.payload.screened_jobs)?.payload.screened_jobs;
+  if (screened) {
+    return screened.filter(posting => !posting.job_id &&
+      !(posting.verdict === "open" && matches.some(job => job.url === posting.url)));
+  }
+  // Older searches saved links only for uncertain roles. Reuse recorded reasons without inventing URLs.
+  const review = (run.result?.review_jobs ?? []).map(job => ({ ...job, verdict: "uncertain" }));
+  const rejected = run.events.flatMap(({event_type, payload}) =>
+    event_type === "filter" && payload.status === "reject" && payload.verdict
+      ? [{company: payload.company ?? "", verdict: payload.verdict, reason: payload.message}]
+      : []);
+  return [...review, ...rejected];
+}
+
 function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=>void}){
   const ids = run?.result?.job_ids ?? [...new Set(
     run?.events.flatMap(event => event.event_type === "analyze" && event.payload.job_id && event.payload.status === "done"
@@ -227,7 +248,7 @@ function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=
   }, [resultKey, attempt]);
   const picks = ids.map(id => loaded?.jobs.find(job => job.id === id)).filter((job): job is JobMatch => Boolean(job));
   const done=run?.status==="succeeded";
-  const review = run?.result?.review_jobs ?? [];
+  const other = run && (done || run.status === "failed") ? otherPostings(run, picks) : [];
   const steps = searchTrace(run);
   const working = run?.status === "running" || run?.status === "queued";
   return <div className="search-flow-card">
@@ -249,7 +270,10 @@ function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=
             </span>
             <span className="score-pill">{job.match_score}%</span>
           </button>
-          <JobSourceCard job={job} />
+          <div className="match-actions">
+            <JobSourceCard job={job} />
+            <PostingLink url={job.url} name={`${job.company} ${job.title}`} />
+          </div>
         </article>)}
         {done && (!ids.length || run.result?.filter_counts) && <ScreeningSummary run={run} />}
         {ids.length > picks.length && (loaded?.key !== resultKey
@@ -258,17 +282,7 @@ function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=
               <button type="button" className="subtle-button" onClick={() => { setLoaded(undefined); setAttempt(value => value + 1); }}>Retry</button>
             </p>)}
       </div>}
-      {done && review.length > 0 && <section className="search-picks">
-        <div className="search-picks-heading"><strong>Needs verification</strong><span>{review.length} to review</span></div>
-        <p className="search-empty">These roles fit your search, but I couldn't confirm they're still open. Check the source before applying.</p>
-        {review.map(job => <article key={job.url} className="search-result-card">
-          <div className="search-pick">
-            <span className="job-card-avatar">{job.company.slice(0, 1)}</span>
-            <span><strong>{job.company}</strong><span>{job.title}</span>{job.location && <small>{job.location}</small>}</span>
-          </div>
-          <JobSourceCard job={job} />
-        </article>)}
-      </section>}
+      <ScreenedPostings postings={other} />
   </div>;
 }
 

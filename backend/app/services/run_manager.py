@@ -640,6 +640,13 @@ def _run_workflow_dispatch(
         if payload.get("send_digest") is False:
             result["filter_counts"] = res.get("filter_counts") or {}
             result["review_jobs"] = res.get("review_jobs") or []
+            if "screened_jobs" in res:
+                saved = {job["url"]: job["id"] for job in res.get("analyzed_jobs") or []
+                         if job.get("url") and job.get("id")}
+                result["screened_jobs"] = [
+                    {**posting, "job_id": saved.get(posting["url"]) if posting["verdict"] == "open" else None}
+                    for posting in res["screened_jobs"]
+                ]
         complete_event = {
             "step": "complete",
             "status": "done",

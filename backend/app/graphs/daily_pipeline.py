@@ -226,6 +226,7 @@ class PipelineState(TypedDict, total=False):
     search_urls: list[str]
     reserve_urls: list[str]
     review_jobs: list[dict]
+    screened_jobs: list[dict]
     filter_counts: dict[str, int]
     manual_application_url: str
     refresh_application_answers: bool
@@ -642,6 +643,7 @@ def extract_jds(state: PipelineState, config: RunnableConfig) -> dict:
                 if url and raw_content:
                     extracted_by_url[url] = {
                         "url": url,
+                        "source_title": (item.get("title") or "")[:180],
                         "source_ats": _detect_ats(url),
                         "jd_markdown": raw_content[:12000],
                     }
@@ -733,26 +735,39 @@ def filter_jobs(state: PipelineState, config: RunnableConfig) -> dict:
     checked = sum(counts.values())
     eligible = counts.get("open", 0)
     failures = counts.get("failed", 0)
-    if failures and not eligible and not result["review_jobs"]:
-        raise ValueError(f"Groq could not verify {failures} of {checked} postings. Retry to finish checking them.")
+    incomplete = failures and not eligible and not result["review_jobs"]
+    if state.get("send_digest") is not False:
+        result.pop("screened_jobs")
     _emit(config, {
-        "step": "filter", "status": "done", "counts": counts,
+        "step": "filter", "status": "error" if incomplete else "done", "counts": counts,
+        **({"screened_jobs": result["screened_jobs"]} if "screened_jobs" in result else {}),
         "message": f"{eligible} of {checked} descriptions passed the checks. "
                    f"{len(result['jobs_to_analyze'])} selected for scoring.",
     })
+    if incomplete:
+        raise ValueError(f"Groq could not verify {failures} of {checked} postings. Retry to finish checking them.")
     result.pop("verified")
     return result
 
 
 def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
     jobs = state.get("extracted_jobs") or []
+    screened = []
     counts: dict[str, int] = {}
     review = {}
     if not jobs:
-        return {"jobs_to_analyze": [], "review_jobs": [], "filter_counts": counts, "verified": {}}
+        return {"jobs_to_analyze": [], "review_jobs": [], "screened_jobs": [], "filter_counts": counts, "verified": {}}
 
-    def count(reason: str):
-        counts[reason] = counts.get(reason, 0) + 1
+    def record(job: dict, verdict: str, reason: str, decision: JobFilterResult | None = None):
+        # Project only display fields. The destination comes from discovery, never model output.
+        counts[verdict] = counts.get(verdict, 0) + 1
+        screened.append({
+            "url": job["url"], "discovery_source_url": job.get("discovery_source_url"),
+            "company": decision.company_name.strip()[:150] if decision else "",
+            "title": (decision.role_title.strip() if decision else "")[:180] or job.get("source_title", ""),
+            "location": decision.location.strip()[:150] if decision else "",
+            "verdict": verdict, "reason": reason.strip()[:300],
+        })
 
     profile = state["user_profile"]
     user_id = profile["user_id"]
@@ -786,7 +801,7 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
 
     for index, job in enumerate(jobs):
         if _is_generic_listing_url(job["url"]) or len((job.get("jd_markdown") or "").strip()) < 120:
-            count("listing")
+            record(job, "listing", "The page lists multiple roles or has too little detail to verify one opening.")
             _emit(config, {
                 "step": "filter",
                 "status": "reject",
@@ -828,18 +843,23 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
                     }
                 else:
                     verdict = "duplicate"
-            count(verdict)
+            reason = decision.reason
+            if verdict == "duplicate":
+                reason = "This employer and role already appear in your jobs or in this search."
+            elif verdict == "listing" and decision.verdict != verdict:
+                reason = "The posting did not identify both the employer and the role."
             if not cached:
                 _emit(config, {
                     "step": "filter", "verdict": verdict,
                     "status": {"open": "keep", "uncertain": "review"}.get(verdict, "reject"),
                     "company": decision.company_name,
-                    "message": "Already in your matches." if verdict == "duplicate" else decision.reason[:300],
+                    "message": reason[:300],
                 })
+            record(job, verdict, reason, decision)
         except (LeaseLost, RunCancelledError, RunDeadlineExceededError, ProviderUnavailable):
             raise
         except Exception as exc:
-            count("failed")
+            record(job, "failed", "Verification failed. You can check the posting directly.")
             logger.warning("Filter verification failed (%s)", type(exc).__name__)
             _emit(config, {
                 "step": "filter",
@@ -854,7 +874,8 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
     timer.finish("ok")
     surviving.sort(key=lambda j: j["priority_rank"], reverse=True)
     leads = sorted(review.values(), key=lambda j: j["priority_rank"], reverse=True)
-    return {"jobs_to_analyze": surviving[:5], "review_jobs": leads[:5], "filter_counts": counts, "verified": verified}
+    return {"jobs_to_analyze": surviving[:5], "review_jobs": leads[:5], "screened_jobs": screened,
+            "filter_counts": counts, "verified": verified}
 
 
 _TRIVIAL_FIELD_RE = re.compile(

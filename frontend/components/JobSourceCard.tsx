@@ -18,7 +18,7 @@ const platforms = [
   ["ycombinator.com", "Y Combinator"],
 ] as const;
 
-function readSourceUrl(value?: string | null) {
+export function readSourceUrl(value?: string | null) {
   if (!value) return null;
   try {
     const url = new URL(value);
