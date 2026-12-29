@@ -5,31 +5,30 @@ on:
     - cron: '0 4 * * *' # 04:00 UTC = 09:30 IST.
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-job-digest
+  cancel-in-progress: false
+
 jobs:
   trigger-digest:
     runs-on: ubuntu-latest
+    timeout-minutes: 22
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: backend/scripts
+
       - name: Wake Render Backend
         env:
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
-        run: |
-          base_url="${BACKEND_URL%/}"
-          curl -fsS --retry 3 --retry-delay 10 --max-time 60 "${base_url}/health"
-          echo ""
+        run: python3 -u backend/scripts/daily_digest.py health
 
       - name: Trigger Backend Daily Digest
         env:
           BACKEND_URL: ${{ secrets.BACKEND_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
-        run: |
-          base_url="${BACKEND_URL%/}"
-          response=$(curl -s -w "\n%{http_code}" --max-time 600 -X POST "${base_url}/api/cron/daily-digest" \
-            -H "Authorization: Bearer ${CRON_SECRET}" \
-            -H "Content-Type: application/json")
-          http_code=$(echo "$response" | tail -n1)
-          body=$(echo "$response" | sed '$d')
-          echo "HTTP Status: $http_code"
-          echo "Response: $body"
-          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
-            exit 1
-          fi
+        run: python3 -u backend/scripts/daily_digest.py trigger

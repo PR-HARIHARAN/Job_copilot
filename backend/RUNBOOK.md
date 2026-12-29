@@ -38,6 +38,8 @@
 ## 4. Incident Response & Monitoring
 - Check Render logs for `client_error` / `node_metric` JSON entries (structured telemetry omits resumes, chats, JDs, and API keys).
 - Check `GET /api/cron/runs` with `CRON_SECRET` to inspect queued/failed daily discovery runs.
+- The daily GitHub Action targets 04:00 UTC (09:30 IST). Check the run creation time separately from the duration of the Render wake step. For a read-only check, set `BACKEND_URL` to the HTTPS service URL and run `python scripts/daily_digest.py health` from `backend/`. The workflow waits up to ten minutes for `/health` to return HTTP 200 with `{"status":"ok"}`. If it times out, inspect Render Events and Logs for startup failures.
+- The trigger makes up to three attempts on transient failures or partial queue errors. A successful trigger confirms queue acceptance only. After recovery, use **Daily Job Digest Pipeline → Run workflow** on `main` to retry for the current UTC day. Existing non-cancelled cron runs for that day are reused, including failed runs. Check individual results before retrying across a UTC date change.
 - Run orphan reconciliation manually if Storage/vector drift is suspected:
   ```bash
   cd backend && python scripts/reconcile_orphans.py
