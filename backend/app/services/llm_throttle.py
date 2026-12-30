@@ -37,6 +37,18 @@ def _bucket_key(api_key: str, model: str) -> str:
     return f"{key_hash}:{(model or 'default').strip().lower()}"
 
 
+class CapacityWait(RuntimeError):
+    """A future reservation is needed. No tokens have been charged."""
+    def __init__(self, seconds: float):
+        self.seconds = max(1, math.ceil(seconds))
+        super().__init__(f"Model is rate-limited. Retry in {self.seconds} seconds.")
+
+
+def reserve_prompt(api_key: str, model: str, messages: list, *, max_wait: float = 60.5) -> float:
+    estimate = sum(len(str(msg.content)) for msg in messages) // 4 + 600
+    return acquire_groq_tpm_slot(api_key, model, estimate, max_wait_seconds=max_wait)
+
+
 def acquire_groq_tpm_slot(
     api_key: str,
     model: str,
@@ -60,11 +72,17 @@ def acquire_groq_tpm_slot(
             while dq and dq[0][0] <= cutoff:
                 dq.popleft()
             used = sum(tok for _, tok in dq)
-            if used + tokens <= budget or not dq or slept >= max_wait_seconds:
+            if used + tokens <= budget:
                 dq.append((now, tokens))
                 return slept
-            oldest_ts = dq[0][0]
-            wait_for = max(0.2, min(max_wait_seconds - slept, (oldest_ts + _WINDOW_SECONDS) - now + 0.15))
+            # Wait until enough reservations expire, not just the oldest one.
+            for ts, count in dq:
+                used -= count
+                if used + tokens <= budget:
+                    wait_for = max(0.2, ts + _WINDOW_SECONDS - now + 0.15)
+                    break
+            if slept + wait_for > max_wait_seconds:
+                raise CapacityWait(wait_for)
 
         if on_wait:
             on_wait(wait_for)

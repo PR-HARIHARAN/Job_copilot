@@ -7,6 +7,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langchain_groq import ChatGroq
+from app.services.llm_throttle import reserve_prompt, acquire_groq_tpm_slot
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, Field, ValidationError
 
@@ -77,6 +78,8 @@ def _invoke_json(
     conv = list(messages)
 
     for attempt in range(max_retries + 1):
+        if isinstance(llm.model_name, str):
+            reserve_prompt(llm.groq_api_key.get_secret_value(), llm.model_name, conv)
         resp = json_llm.invoke(conv)
         raw = str(resp.content).strip()
         raw_clean = re.sub(r"^```(?:json)?\s*", "", raw)
@@ -372,6 +375,7 @@ def generate_resume_suggestions(user_id: str, job_match_id: str) -> dict:
     ).with_structured_output(ResumeSuggestionsOutput, method="json_schema")
 
     missing_kw = ", ".join(job.get("missing_keywords") or [])
+    acquire_groq_tpm_slot(keys.groq_api_key, "openai/gpt-oss-20b", 2500, max_wait_seconds=60.5)
     res: ResumeSuggestionsOutput = llm.invoke(
         [
             SystemMessage(
@@ -742,6 +746,7 @@ def groundedness_verifier_node(state: TailorState, config: RunnableConfig) -> di
     ).with_structured_output(GroundednessVerdict, method="json_schema")
 
     cv_text = structured_cv_to_text(StructuredResumeData.model_validate(state["structured_cv"]))
+    acquire_groq_tpm_slot(keys.groq_api_key, "openai/gpt-oss-20b", 3400, max_wait_seconds=60.5)
     verdict: GroundednessVerdict = llm.invoke(
         [
             SystemMessage(

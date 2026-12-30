@@ -13,6 +13,7 @@ from typing import Any
 
 from app.config import get_settings
 from app.db import get_supabase
+from app.services.llm_throttle import CapacityWait
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,8 @@ class LeaseLost(RuntimeError):
 
 
 def public_run(row: dict) -> dict:
+    if "_scoring_checkpoint" in (row.get("result") or {}):
+        return {**row, "result": {k: v for k, v in row["result"].items() if k != "_scoring_checkpoint"}}
     if "_search_checkpoint" in (row.get("result") or {}):
         return {**row, "result": {}, "can_resume": (
             row.get("status") == "failed" and not row.get("cancel_requested")
@@ -446,6 +449,41 @@ def _mark_run_cancelled(run: dict, message: str = "Cancelled by user.") -> None:
     )
 
 
+def retry_scoring(user_id: str, run_id: str, group: str, attempt: int) -> bool:
+    """Atomically resume only the requested batch from a completed interactive run."""
+    from app.services.search_checkpoint import encode_checkpoint, restore_checkpoint
+
+    db = get_supabase()
+    def owned(query):
+        return (query.eq("user_id", user_id).eq("id", run_id).eq("workflow_type", "daily_pipeline")
+                .eq("status", "succeeded").eq("attempt_count", attempt).eq("cancel_requested", False))
+
+    rows = owned(db.table("workflow_runs").select("*")).limit(1).execute().data
+    if not rows or group not in ("failed", "deferred"):
+        return False
+    run = rows[0]
+    token = (run.get("result") or {}).get("_scoring_checkpoint")
+    if not token or (run.get("payload") or {}).get("send_digest") is not False:
+        return False
+    profile = {}
+    state = restore_checkpoint({**run, "result": {"_search_checkpoint": token}}, profile)
+    backlog = state["scoring_backlog"]
+    selected = [job for job in backlog if job["scoring"] == group][:5]
+    if not selected:
+        return False
+    state.update(user_profile=profile, jobs_to_analyze=selected,
+                 scoring_backlog=[job for job in backlog if job not in selected])
+    now = _now_utc()
+    updated = owned(db.table("workflow_runs").update({
+        "status": "queued", "error": "", "finished_at": None, "heartbeat_at": None,
+        "lease_owner": "", "leased_until": None, "updated_at": now.isoformat(),
+        "deadline_at": (now + timedelta(minutes=15)).isoformat(),
+        "max_attempts": max(attempt + 1, run["max_attempts"]),
+        "result": encode_checkpoint(run, "analyze_and_draft", state),
+    })).select("id").execute().data
+    return bool(updated)
+
+
 def resume_chat_search(user_id: str, proposal_id: str, run_id: str, attempt: int) -> str:
     """Requeue only the observed failed attempt of an approved interactive search."""
     from app.services.search_checkpoint import restore_checkpoint
@@ -489,6 +527,22 @@ def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
     deadline = _parse_iso(run.get("deadline_at"))
     now = _now_utc()
     deadline_hit = isinstance(exc, RunDeadlineExceededError) or (deadline is not None and now >= deadline)
+    if isinstance(exc, CapacityWait) and run.get("workflow_type") == "daily_pipeline":
+        eligible = now + timedelta(seconds=exc.seconds)
+        if deadline and eligible >= deadline:
+            deadline_hit = True
+        else:
+            # The claim RPC ignores queued rows until leased_until. Preserve the
+            # encrypted checkpoint and retry allowance. The deadline remains fixed.
+            _update_attempt(run, {
+                "status": "queued", "lease_owner": "", "leased_until": eligible.isoformat(),
+                "max_attempts": max_attempts + 1, "error": "", "updated_at": now.isoformat(),
+            })
+            append_run_event(run_id, user_id, "retry", {
+                "step": "retry", "status": "retrying", "retry_seconds": exc.seconds,
+                "message": f"Waiting {exc.seconds}s for model capacity. Progress saved.",
+            })
+            return
     non_retryable = isinstance(exc, ValueError) or deadline_hit or attempts >= max_attempts
     safe_msg = _sanitize_error_message(exc)
 
@@ -622,8 +676,17 @@ def _run_workflow_dispatch(
             if "screened_jobs" in res:
                 saved = {job["url"]: job["id"] for job in res.get("analyzed_jobs") or []
                          if job.get("url") and job.get("id")}
+                backlog = res.get("scoring_backlog") or []
+                pending = {job["url"]: job["scoring"] for job in backlog}
+                if backlog:
+                    result["scoring_counts"] = {key: list(pending.values()).count(key)
+                                                 for key in ("failed", "deferred")}
+                    result["_scoring_checkpoint"] = encode_checkpoint(
+                        run, "analyze_and_draft", {**res, "user_profile": profile, "jobs_to_analyze": []}
+                    )["_search_checkpoint"]
                 result["screened_jobs"] = [
-                    {**posting, "job_id": saved.get(posting["url"]) if posting["verdict"] == "open" else None}
+                    {**posting, "job_id": saved.get(posting["url"]) if posting["verdict"] == "open" else None,
+                     **({"scoring": pending[posting["url"]]} if posting["url"] in pending else {})}
                     for posting in res["screened_jobs"]
                 ]
         complete_event = {
@@ -797,7 +860,7 @@ def execute_claimed_run(run: dict[str, Any], worker_id: str) -> None:
         append_run_event(run_id, user_id, step_name, event)
 
     try:
-        if attempts > 1:
+        if attempts > 1 and not (run.get("result") or {}).get("_search_checkpoint"):
             emit(
                 {
                     "step": "retry",

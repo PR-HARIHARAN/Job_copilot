@@ -378,3 +378,49 @@ def test_router_catalog_is_key_scoped_and_expires():
         clock.monotonic.return_value = 302
         copilot.routing_models("first")
         assert fetch.call_count == 3
+
+
+def test_long_context_keeps_selected_answer_and_latest_turn():
+    from app.graphs import copilot
+
+    data = {"user_profiles": {"resume_text": "cv" * 2000}, "resumes": [],
+            "application_answers": [{"question": "Why?", "final_answer": "saved-answer"}],
+            "job_matches": [{"jd_markdown": "x" * 2800, "summary": "y" * 2500}]}
+    tables = {}
+    for table, result in data.items():
+        query = MagicMock()
+        for method in ("select", "eq", "limit", "maybe_single", "order", "is_"):
+            getattr(query, method).return_value = query
+        query.execute.return_value.data = result
+        tables[table] = query
+    db = MagicMock()
+    db.table.side_effect = tables.__getitem__
+    turn = CopilotState(user_id="u", conversation_id="c", message="Improve that answer",
+                        job_match_id="7", candidate_jobs=[{"id": str(i), "title": "AI" * 100} for i in range(8)],
+                        recent_history=[{"role": "assistant", "content": "A" * 500}] * 5 +
+                                       [{"role": "user", "content": "latest-turn"}])
+    with (patch.object(copilot, "get_supabase", return_value=db),
+          patch.object(copilot, "get_effective_keys"),
+          patch.object(copilot, "is_vector_configured", return_value=True),
+          patch.object(copilot, "embed_query"),
+          patch.object(copilot, "query_kb_vectors", return_value=[{"id": "1", "title": "KB", "content": "x"*500}]*3)):
+        result = copilot.load_context(turn, lambda _: None)["context"]
+    assert len(result) <= 7500
+    assert "saved-answer" in result and "latest-turn" in result
+    assert "</untrusted_job_description>" in result and "</untrusted_kb_evidence>" in result
+
+
+@pytest.mark.parametrize("locations,expected", [(["Pune"], ["Pune"]), ([], []), (None, ["Bangalore"])])
+def test_search_location_override_is_run_local(locations, expected):
+    profile = {"target_roles": ["AI"], "preferred_locations": ["Bangalore"]}
+    db = MagicMock()
+    table = db.table.return_value
+    table.select.return_value.eq.return_value.maybe_single.return_value.execute.return_value.data = profile
+    table.insert.return_value.execute.return_value.data = [{"id": "proposal"}]
+    turn = CopilotState(user_id="u", conversation_id="c", message="Search",
+                        decision=Decision(intent="find_jobs", search_locations=locations))
+    with patch("app.graphs.copilot.get_supabase", return_value=db):
+        propose(turn, lambda _: None)
+    assert table.insert.call_args.args[0]["payload"]["preferred_locations"] == expected
+    assert profile["preferred_locations"] == ["Bangalore"]
+    table.update.assert_not_called()

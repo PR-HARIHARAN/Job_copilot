@@ -10,6 +10,13 @@ import pytest
 from postgrest import SyncPostgrestClient
 
 
+@pytest.fixture(autouse=True)
+def isolated_model_budget(monkeypatch):
+    """Each test owns its reservations, even when fixtures reuse a fake API key."""
+    from app.services import llm_throttle
+    monkeypatch.setattr(llm_throttle, "_TOKEN_WINDOW", {})
+
+
 @pytest.fixture
 def rest_db():
     rows = defaultdict(list)

@@ -33,10 +33,11 @@ type RunEvent = { id: number; event_type: string; payload: {
 } };
 type ReviewJob = Pick<JobMatch, "company" | "title" | "url"> & { location: string };
 type SearchRun = {
-  status: string; can_resume?: boolean; error?: string; events: RunEvent[];
+  leased_until?:string|null; attempt_count?: number; status: string; can_resume?: boolean; error?: string; events: RunEvent[];
   result?: {
     job_ids?: string[]; jobs_found?: number; job_id?: string | null; job?: JobMatch | null;
     review_jobs?: ReviewJob[]; filter_counts?: Record<string, number>;
+    scoring_counts?: {failed:number;deferred:number};
     screened_jobs?: ScreenedPosting[];
   };
 };
@@ -130,8 +131,14 @@ function searchTrace(run?: SearchRun): TraceStep[] {
       stages.set(key, { key, label: `${labels[0]} failed`, status: "error" });
     }
   }
-  if (run?.status === "queued") stages.set("queued", { key: "queued", label: "Waiting for a worker", status: "running" });
-  if (run?.status === "succeeded") stages.set("complete", { key: "complete", label: "Search complete", status: "done" });
+  if (run?.status === "queued") {
+    const label = run.leased_until ? "Model cooldown until " + new Date(run.leased_until).toLocaleTimeString() : "Waiting for a worker";
+    stages.set("queued", {key:"queued", label, status:"running"});
+  }
+  if (run?.status === "succeeded") {
+    for (const [key, stage] of stages) if (stage.status === "running") stages.delete(key);
+    stages.set("complete", { key: "complete", label: run.result?.scoring_counts ? "Partial results" : "Search complete", status: "done" });
+  } else stages.delete("complete");
   if (run?.status === "failed" || run?.status === "cancelled") {
     for (const [key, stage] of stages) {
       if (stage.status === "running") stages.set(key, { key, label: searchStages[key]?.[0] ?? stage.label, status: "error" });
@@ -227,7 +234,7 @@ function otherPostings(run: SearchRun, matches: JobMatch[]): ScreenedPosting[] {
   return [...review, ...rejected];
 }
 
-function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=>void}){
+function SearchResults({run,onBatch,onOpenJob}:{run?:SearchRun;onBatch:(group:"failed"|"deferred")=>Promise<void>;onOpenJob:(job:JobMatch)=>void}){
   const ids = run?.result?.job_ids ?? [...new Set(
     run?.events.flatMap(event => event.event_type === "analyze" && event.payload.job_id && event.payload.status === "done"
       ? [event.payload.job_id] : []) ?? [],
@@ -248,6 +255,12 @@ function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=
   }, [resultKey, attempt]);
   const picks = ids.map(id => loaded?.jobs.find(job => job.id === id)).filter((job): job is JobMatch => Boolean(job));
   const done=run?.status==="succeeded";
+  const counts=done ? run?.result?.scoring_counts : undefined;
+  const [retrying,setRetrying]=useState(false);
+  async function score(group:"failed"|"deferred"){
+    setRetrying(true);
+    try { await onBatch(group); } finally { setRetrying(false); }
+  }
   const other = run && (done || run.status === "failed") ? otherPostings(run, picks) : [];
   const steps = searchTrace(run);
   const working = run?.status === "running" || run?.status === "queued";
@@ -257,6 +270,10 @@ function SearchResults({run,onOpenJob}:{run?:SearchRun;onOpenJob:(job:JobMatch)=
       {run?.status==="failed" && <p className="search-flow-error">{run.error}
         {run.can_resume && <> Your progress is saved. Reply <strong>continue</strong> to retry this search.</>}
       </p>}
+      {counts && <div className="search-flow-actions">
+        {counts.failed>0 && <button className="subtle-button" disabled={retrying} onClick={()=>void score("failed")}>Retry scoring ({counts.failed})</button>}
+        {counts.deferred>0 && <button className="subtle-button" disabled={retrying} onClick={()=>void score("deferred")}>Score next {Math.min(5,counts.deferred)} of {counts.deferred}</button>}
+      </div>}
       {(done || picks.length > 0) && <div className="search-picks">
         <div className="search-picks-heading"><strong>Matching jobs</strong><span>{ids.length} {ids.length === 1 ? "role" : "roles"}</span></div>
         {picks.map(job => <article key={job.id} className="search-result-card">
@@ -325,7 +342,7 @@ function SearchPreferencesPanel({ proposal, busy, save }: {
     }}>
       <p className="panel-intro">These edits apply only to this search. Enter one role or location per line.</p>
       <div className="preference-row"><label htmlFor="run-roles">Target roles</label><textarea id="run-roles" rows={3} value={roles} onChange={event => setRoles(event.target.value)} required disabled={busy} /></div>
-      <div className="preference-row"><label htmlFor="run-locations">Locations</label><textarea id="run-locations" rows={3} value={locations} onChange={event => setLocations(event.target.value)} placeholder="Remote if left blank" disabled={busy} /></div>
+      <div className="preference-row"><label htmlFor="run-locations">Locations</label><textarea id="run-locations" rows={3} value={locations} onChange={event => setLocations(event.target.value)} placeholder="Any location if left blank" disabled={busy} /></div>
       <div className="preference-row"><label htmlFor="run-experience">Years of experience</label><input id="run-experience" type="number" min={0} max={60} value={experience} onChange={event => setExperience(event.target.value)} required disabled={busy} /></div>
       <div className="preference-row"><label htmlFor="run-pay">Preferred compensation (informational)</label><input id="run-pay" value={pay} onChange={event => setPay(event.target.value)} maxLength={200} disabled={busy} /></div>
       {error && <p className="search-flow-error" role="alert">{error}</p>}
@@ -339,7 +356,7 @@ function SearchPreferencesPanel({ proposal, busy, save }: {
   return <>
     <p className="panel-intro">{pending ? "Review or edit the filters for this search before approving it." : "Filters saved for this search."}</p>
     <div className="side-detail"><span>Target roles</span><strong>{payload.target_roles?.join(", ") || "None saved"}</strong></div>
-    <div className="side-detail"><span>Locations</span><strong>{payload.preferred_locations?.join(", ") || "Remote"}</strong></div>
+    <div className="side-detail"><span>Locations</span><strong>{payload.preferred_locations?.join(", ") || "Any location"}</strong></div>
     <div className="side-detail"><span>Experience</span><strong>{payload.years_experience ?? 0} years</strong></div>
     <div className="side-detail"><span>Preferred compensation (informational)</span><strong>{payload.min_compensation || "No pay preference saved"}</strong></div>
     {pending && <button type="button" className="subtle-button" disabled={busy} onClick={() => {
@@ -390,7 +407,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const preserveScroll = useRef<{ height: number; top: number } | null>(null);
   const [reuseHistory] = useState(() => Boolean(cached && Date.now() - cached.loadedAt < HISTORY_REUSE_MS));
-  const [loadingConversation, setLoadingConversation] = useState(!newRequested && !requestedJob && !reuseHistory);
+  const [loadingConversation, setLoadingConversation] = useState(!newRequested && !reuseHistory);
   const [historyError, setHistoryError] = useState("");
   const [historyAttempt, setHistoryAttempt] = useState(0);
 
@@ -421,22 +438,22 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
   }, [requestedConversation, router, forgetHistory]);
 
   useEffect(() => {
-    if (newRequested || requestedJob || reuseHistory) return;
+    if (newRequested || reuseHistory) return;
     const request = new AbortController();
     historyRequest.current = request;
-    const path = requestedConversation
+    const path = requestedJob ? `/api/copilot/jobs/${encodeURIComponent(requestedJob)}/history` : requestedConversation
       ? `/api/copilot/conversations/${encodeURIComponent(requestedConversation)}/messages`
       : "/api/copilot/default-conversation/messages";
     apiFetch<HistoryPage>(`${path}?limit=${HISTORY_PAGE_SIZE}`, { signal: request.signal })
       .then(page => {
-        if (request.signal.aborted) return;
+        if (request.signal.aborted || !page) return;
         const { conversation, messages: history } = page;
         active.current = conversation.id;
         setConversationId(conversation.id);
         setJobId(conversation.job_match_id);
         setMessages(history.map(restoreMessage));
         setNextOffset(page.next_offset);
-        rememberHistory(historyKey, page);
+        rememberHistory(requestedJob ? conversation.id : historyKey, page);
       })
       .catch((cause: Error) => { if (!request.signal.aborted) setHistoryError(cause.message); })
       .finally(() => {
@@ -471,9 +488,9 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     }
   }
 
-  const linkedJobIds = [...new Set(messages.flatMap(message =>
+  const linkedJobIds = [...new Set([...(jobId && !jobs.some(job=>job.id===jobId) ? [jobId] : []),...messages.flatMap(message =>
     message.job_match_id && !jobs.some(job => job.id === message.job_match_id) ? [message.job_match_id] : [],
-  ))].join(",");
+  )])].join(",");
   useEffect(() => {
     if (!linkedJobIds) return;
     const request = new AbortController();
@@ -499,6 +516,16 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
   useEffect(() => { if (editor.current) { editor.current.style.height = "auto"; editor.current.style.height = `${Math.min(editor.current.scrollHeight,140)}px`; } }, [input]);
 
   // A new link to a previously settled run restarts polling, even when the ID is unchanged.
+  const [pollVersion,setPollVersion]=useState(0);
+  async function scoreBatch(id:string, group:"failed"|"deferred") {
+    const run=searchRuns[id];
+    if (!run?.attempt_count) return;
+    try {
+      await apiFetch("/api/runs/"+id+"/score/"+group+"?attempt="+run.attempt_count,{method:"POST"});
+      setSearchRuns(prev=>({...prev,[id]:{...run,status:"queued"}}));
+    } catch(cause){setError((cause as Error).message)}
+    setPollVersion(v=>v+1);
+  }
   const searchRunIds = messages.flatMap(message => [
     message.importRunId, message.searchRunId,
     message.proposal?.action === "find_jobs" ? message.proposal.payload.run_id : undefined,
@@ -518,6 +545,9 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
           const cursor = previous?.events.at(-1)?.id ?? 0;
           const data = await apiFetch<{run: Omit<SearchRun, "events">; events: RunEvent[]}>(`/api/runs/${id}/events?after_id=${cursor}`);
           const run: SearchRun = { ...data.run, events: [...(previous?.events || []), ...data.events] };
+          if (!run.result?.job_ids && ["queued","running"].includes(run.status)) {
+            run.result = previous?.result ?? searchRuns[id]?.result;
+          }
           snapshots.set(id, run);
           // Drain any remaining event pages before retiring this run.
           if (["succeeded", "failed", "cancelled"].includes(run.status) && data.events.length < 100 &&
@@ -533,7 +563,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     };
     void refresh();
     return () => { live = false; window.clearTimeout(timer); };
-  }, [searchRunIds]);
+  }, [searchRunIds,pollVersion]);
 
   function startNew() {
     historyRequest.current?.abort();
@@ -680,7 +710,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
             </div>}
           </section>}
           {m.proposal?.action==="find_jobs"&&<SearchCard proposal={m.proposal} resolving={resolving===m.proposal.id} onDecision={approve=>void decide(m.proposal!,approve)} onOpenSearch={()=>{setPanelJob(null);setPanelSearch(m.proposal!.id)}}/>}
-          {resultsByMessage.has(m.id) && <SearchResults run={searchRuns[resultsByMessage.get(m.id)!]} onOpenJob={job=>{setJobs(items=>[job,...items.filter(item=>item.id!==job.id)]);setPanelSearch(null);setPanelJob(job.id)}}/>}
+          {resultsByMessage.has(m.id) && <SearchResults onBatch={group=>scoreBatch(resultsByMessage.get(m.id)!,group)} run={searchRuns[resultsByMessage.get(m.id)!]} onOpenJob={job=>{setJobs(items=>[job,...items.filter(item=>item.id!==job.id)]);setPanelSearch(null);setPanelJob(job.id);setJobId(job.id)}}/>}
           {m.proposal&&m.proposal.action!=="find_jobs"&&<div className="approval-card"><div><span>Review this action</span><strong>{m.proposal.detail || (m.proposal.action==="set_status" ? `Move to ${m.proposal.payload.status}` : "Save application answer")}</strong></div>{m.proposal.action==="save_answer" && <p>{m.proposal.payload.answer}</p>}<div className="approval-footer">{m.outcome ? <span><Check size={14}/>{m.outcome}</span> : <><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,true)} className="dark-button">{resolving===m.proposal.id?"Saving…":"Approve"}</button><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,false)} className="subtle-button">Decline</button></>}</div></div>}
           {m.content && !m.importRunId && <button type="button" className="copy-answer" onClick={async()=>{await navigator.clipboard.writeText(m.content);setCopied(m.id);setTimeout(()=>setCopied(null),1200)}}>{copied===m.id?<Check size={13}/>:<Copy size={13}/>} {copied===m.id?"Copied":"Copy"}</button>}
         </div>}
@@ -689,6 +719,10 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     <div className="composer-zone"><div className="composer-column">
       {error && <div className="chat-error" role="alert">{error}<button type="button" aria-label="Dismiss" onClick={()=>setError("")}><X size={14}/></button></div>}
       {attachOpen && <form className="attach-popover" onSubmit={(e)=>{e.preventDefault();if(attachUrl.trim()){void send(`Import and analyze this job link for me: ${attachUrl.trim()}`);setAttachOpen(false);setAttachUrl("")}}}><input type="url" value={attachUrl} onChange={(e)=>setAttachUrl(e.target.value)} placeholder="Paste a job URL" required/><button type="submit">Import</button></form>}
+      {jobId && <button className="chip" type="button" onClick={()=>setJobId(null)} title="Clear selected job">
+        Discussing {jobs.find(job=>job.id===jobId)?.company || "selected job"} {jobs.find(job=>job.id===jobId)?.title}
+        <X size={13} aria-label="Clear selected job"/>
+      </button>}
       <form className="chat-composer" onSubmit={(e)=>{e.preventDefault();void send(input)}}><div className="composer-input-row"><textarea ref={editor} value={input} onChange={(e)=>setInput(e.target.value)} onKeyDown={(e)=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();void send(input)}}} placeholder="Message JobCopilot" aria-label="Message JobCopilot" rows={1}/><button className="send-button" type="submit" disabled={busy || loadingConversation || Boolean(historyError) || !input.trim()} aria-label="Send message">{busy?<LoaderCircle className="spin" size={18}/>:<ArrowUp size={18}/>}</button></div><div className="composer-tools"><Link href="/settings"><SlidersHorizontal size={15}/>Your search</Link><div><div className="actions-anchor"><button type="button" className="tool-button" onClick={()=>setActionsOpen(!actionsOpen)}><Sparkles size={15}/>Actions</button>{actionsOpen && <div className="actions-menu">{actions.map(({label,prompt,icon:Icon})=><button type="button" key={label} onClick={()=>void send(prompt)}><Icon size={16}/>{label}</button>)}</div>}</div><button type="button" className="tool-button" onClick={()=>setAttachOpen(!attachOpen)}><Paperclip size={15}/>Attach</button></div></div></form>
     </div></div>
     {(panelSearch||selectedJob)&&<aside className="copilot-side-panel" aria-label={panelSearch?"Search preferences":"Role details"}>

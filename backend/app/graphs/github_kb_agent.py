@@ -7,6 +7,7 @@ import httpx
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_groq import ChatGroq
+from app.services.llm_throttle import acquire_groq_tpm_slot
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel, Field
 
@@ -242,6 +243,8 @@ def synthesize_project_context(state: GitHubKBState, config: RunnableConfig) -> 
 
         if llm and (readme or user_notes or gh_desc):
             try:
+                acquire_groq_tpm_slot(keys.groq_api_key, "openai/gpt-oss-20b",
+                                      len(readme[:6500]) // 4 + 900, max_wait_seconds=60.5)
                 structured = llm.with_structured_output(ProjectKBSynthesis)
                 res: ProjectKBSynthesis = structured.invoke([
                     SystemMessage(

@@ -112,7 +112,7 @@ class _RpcCall:
                     and (leased_until is None or leased_until <= now)
                     and row["attempt_count"] < row["max_attempts"]
                 )
-                if row["status"] == "queued" or eligible_running:
+                if (row["status"] == "queued" and (leased_until is None or leased_until <= now)) or eligible_running:
                     candidates.append(row)
 
             if not candidates:
@@ -772,3 +772,80 @@ def test_no_restart_when_failed_search_has_no_checkpoint():
         db.runs[run["id"]]["status"] = "failed"
         assert run_manager.resume_chat_search("owner", "plan", run["id"], 0) == "unavailable"
         assert db.runs[run["id"]]["status"] == "failed"
+
+
+def test_deferred_worker_releases_slot_and_keeps_checkpoint():
+    from app.services.llm_throttle import CapacityWait
+
+    db = _InMemoryDurableDB()
+    with patch.object(run_manager, "get_supabase", return_value=db):
+        task, _ = enqueue_or_get_run(user_id="owner", workflow_type="daily_pipeline")
+        row = db.runs[task["id"]]
+        row["result"] = {"_search_checkpoint": "private"}
+        attempt = run_manager.claim_next_run("worker")
+        run_manager._mark_run_failed_or_retry(attempt, CapacityWait(42))
+        assert row["status"] == "queued" and not row["lease_owner"]
+        assert row["result"] == {"_search_checkpoint": "private"}
+        assert run_manager.claim_next_run("worker") is None
+        other, _ = enqueue_or_get_run(user_id="other", workflow_type="manual_job")
+        assert run_manager.claim_next_run("worker")["id"] == other["id"]
+        row["leased_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        assert run_manager.claim_next_run("worker")["id"] == row["id"]
+
+
+def test_partial_search_recovers_only_selected_batch_without_another_search():
+    from app.graphs import daily_pipeline as pipeline
+    from app.services.search_checkpoint import encode_checkpoint
+
+    db = _InMemoryDurableDB()
+    db.profiles = [{"user_id": "owner", "target_roles": ["Engineer"]}]
+    jobs = [{"url": f"https://example.org/jobs/{n}", "jd_markdown": f"Description {n}",
+             "source_ats": "other"} for n in range(7)]
+    state = {"user_profile": db.profiles[0], "jobs_to_analyze": jobs[:5],
+             "scoring_backlog": [{**job, "scoring": "deferred"} for job in jobs[5:]],
+             "screened_jobs": [{"url": j["url"], "verdict": "open"} for j in jobs]}
+    keys = SimpleNamespace(groq_api_key="fixture", groq_model="fixture", voyage_api_key="")
+    visited = []
+    def score(_key, _model, messages, *_args):
+        index = next(i for i in range(7) if f"Description {i}" in messages[1].content)
+        visited.append(index)
+        if index == 3 and visited.count(index) == 1:
+            raise pipeline.CapacityWait(30)
+        if 1 <= index <= 4 and visited.count(index) == (2 if index == 3 else 1):
+            raise pipeline.JobAnalysisUnavailable("test")
+        return pipeline.JobAnalysisResult(company="Example", title="Engineer", match_score=80,
+                                          compensation="Unknown", missing_keywords=[], summary="Fit")
+
+    with (patch.object(run_manager, "get_supabase", return_value=db),
+          patch("app.services.user_keys.get_effective_keys", return_value=keys),
+          patch.object(pipeline, "get_supabase") as storage,
+          patch.object(pipeline, "TavilyClient") as tavily,
+          patch.object(pipeline, "_analyze_with_recovery", side_effect=score)):
+        table = storage.return_value.table.return_value
+        table.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = []
+        table.insert.side_effect = lambda data: MagicMock(execute=lambda: SimpleNamespace(data=[{**data, "id": data["url"][-1]}]))
+        task, _ = enqueue_or_get_run(user_id="owner", workflow_type="daily_pipeline",
+                                     idempotency_key="search-plan:plan", payload={"send_digest": False})
+        row = db.runs[task["id"]]
+        row["result"] = encode_checkpoint(row, "analyze_and_draft", state)
+        execute_claimed_run(run_manager.claim_next_run("one"), "one")
+        assert visited == [0, 1, 2, 3] and row["status"] == "queued"
+        row["leased_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+        execute_claimed_run(run_manager.claim_next_run("resume"), "resume")
+        assert visited == [0, 1, 2, 3, 3, 4]
+        public = run_manager.public_run(row)["result"]
+        assert public["job_ids"] == ["0"]
+        assert public["scoring_counts"] == {"failed": 4, "deferred": 2}
+        assert "_scoring_checkpoint" not in public and "Description" not in str(public)
+        assert not run_manager.retry_scoring("other", task["id"], "failed", 2)
+        assert run_manager.retry_scoring("owner", task["id"], "failed", 2)
+        assert not run_manager.retry_scoring("owner", task["id"], "failed", 2)
+        execute_claimed_run(run_manager.claim_next_run("two"), "two")
+        assert visited == [0, 1, 2, 3, 3, 4, 1, 2, 3, 4]
+        assert row["result"]["scoring_counts"] == {"failed": 0, "deferred": 2}
+        assert run_manager.retry_scoring("owner", task["id"], "deferred", 3)
+        execute_claimed_run(run_manager.claim_next_run("three"), "three")
+        assert visited[-2:] == [5, 6]
+        assert sorted(row["result"]["job_ids"]) == list("0123456")
+        assert "_scoring_checkpoint" not in row["result"]
+        tavily.assert_not_called()

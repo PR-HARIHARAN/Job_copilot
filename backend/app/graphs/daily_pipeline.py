@@ -21,10 +21,13 @@ from app.db import get_supabase
 from app.services.apify_search import search_linkedin_posts, search_x_posts, social_openings, source_only
 from app.services.emailer import send_daily_digest_email
 from app.services.embeddings import embed_query
-from app.services.llm_throttle import acquire_groq_tpm_slot, invoke_with_jitter_backoff, is_retryable_llm_error
+from app.services.llm_throttle import (
+    CapacityWait, acquire_groq_tpm_slot, invoke_with_jitter_backoff,
+    is_retryable_llm_error, retry_after_seconds,
+)
 from app.services.run_manager import LeaseLost, RunCancelledError, RunDeadlineExceededError
 from app.services.search_checkpoint import STEPS
-from app.services.search_ranking import posting_key, shortlist
+from app.services.search_ranking import posting_key, shortlist, directory_entries
 from app.services.telemetry import NodeTimer
 from app.services.user_keys import fetch_available_groq_models, get_effective_keys
 from app.services.vector_store import is_vector_configured, query_kb_vectors
@@ -66,7 +69,8 @@ def _is_generic_listing_url(url: str) -> bool:
 def _default_web_query(roles: list[str], locations: list[str]) -> str:
     joined_roles = " OR ".join(f'"{role[:55]}"' for role in roles[:3])
     joined_locations = " OR ".join(f'"{location[:35]}"' for location in locations[:4])
-    return f"({joined_roles}) ({joined_locations}) jobs hiring apply".strip()
+    location = f" ({joined_locations})" if joined_locations else ""
+    return f"({joined_roles}){location} jobs hiring apply"
 
 
 def _invoke_json_model(llm: ChatGroq, schema_cls: Type[TModel], messages: list) -> TModel:
@@ -129,9 +133,10 @@ def _structured_with_recovery(
                            "message": f"Waiting {math.ceil(seconds)} seconds for {model_id} token capacity."})
 
         def call() -> TModel:
-            if step == "analyze":
-                tokens = max(800, sum(len(str(message.content)) for message in prompt) // 4 + 600)
-                acquire_groq_tpm_slot(api_key, model_id, tokens, on_wait=report_wait)
+            tokens = max(800, sum(len(str(message.content)) for message in prompt) // 4 + 600)
+            durable = bool((config or {}).get("configurable", {}).get("checkpoint"))
+            acquire_groq_tpm_slot(api_key, model_id, tokens, on_wait=report_wait,
+                                  max_wait_seconds=2 if durable else 60.5)
             if step == "analyze" or timer.retries:
                 _emit(config, {"step": step, "status": "thinking", "message": f"Checking the job with {model_id}."})
             return _invoke_json_model(llm, schema, prompt)
@@ -150,7 +155,7 @@ def _structured_with_recovery(
 
     try:
         return run_attempt(model)
-    except (LeaseLost, RunCancelledError, RunDeadlineExceededError):
+    except (CapacityWait, LeaseLost, RunCancelledError, RunDeadlineExceededError):
         raise
     except Exception as exc:
         failure = exc
@@ -161,7 +166,7 @@ def _structured_with_recovery(
         timer.retries += 1
         try:
             return run_attempt(model, repair=True)
-        except (LeaseLost, RunCancelledError, RunDeadlineExceededError):
+        except (CapacityWait, LeaseLost, RunCancelledError, RunDeadlineExceededError):
             raise
         except Exception as exc:
             failure = exc
@@ -187,12 +192,15 @@ def _structured_with_recovery(
         timer.retries += 1
         try:
             return run_attempt(alternate, repair=True)
-        except (LeaseLost, RunCancelledError, RunDeadlineExceededError):
+        except (CapacityWait, LeaseLost, RunCancelledError, RunDeadlineExceededError):
             raise
         except Exception as exc:
             failure = exc
 
     if is_retryable_llm_error(failure):
+        delay = retry_after_seconds(failure)
+        if delay and (config or {}).get("configurable", {}).get("checkpoint"):
+            raise CapacityWait(delay) from failure
         raise ProviderUnavailable("Groq is still busy or rate-limited after retries. Please try again later.") from failure
     raise JobAnalysisUnavailable("Groq couldn't return a valid result. Check your model in Settings.") from failure
 
@@ -225,6 +233,7 @@ class PipelineState(TypedDict, total=False):
     social_queries: list[str]
     search_urls: list[str]
     reserve_urls: list[str]
+    known_urls: list[str]
     review_jobs: list[dict]
     screened_jobs: list[dict]
     filter_counts: dict[str, int]
@@ -235,6 +244,7 @@ class PipelineState(TypedDict, total=False):
     social_posts: list[dict]
     extracted_jobs: list[dict]
     jobs_to_analyze: list[dict]
+    scoring_backlog: list[dict]
     analyzed_jobs: list[dict]
     email_status: str
     send_digest: bool
@@ -347,7 +357,7 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
     roles = [role.strip() for role in profile.get("target_roles") or [] if role.strip()]
     if not roles:
         raise ValueError("Add a target role in Your search before starting discovery.")
-    locations = profile.get("preferred_locations") or ["Remote"]
+    locations = profile.get("preferred_locations") or []
     exp = profile.get("years_experience", 0)
     resume_text = profile.get("resume_text") or ""
 
@@ -356,7 +366,7 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
         "status": "thinking",
         "message": (
             f"Reading your Master Resume for {len(roles)} role(s) ({', '.join(roles)}) "
-            f"in {', '.join(locations)}..."
+            f"in {', '.join(locations) or 'any location'}..."
         ),
     })
 
@@ -391,6 +401,9 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
     )
 
     try:
+        acquire_groq_tpm_slot(keys.groq_api_key, "openai/gpt-oss-20b",
+                              min(len(resume_text), 4000) // 4 + 800,
+                              max_wait_seconds=2 if (config or {}).get("configurable", {}).get("checkpoint") else 60.5)
         plan: SearchPlanResult = _invoke_json_model(
             llm,
             SearchPlanResult,
@@ -414,7 +427,7 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
                 clean_social.append(" ".join(words))
         if not clean_social:
             clean_social = [
-                f"{roles[0]} hiring {locations[0]}".strip(),
+                f"{roles[0]} hiring {locations[0] if locations else ''}".strip(),
                 f"{roles[1] if len(roles) > 1 else roles[0]} hiring".strip(),
             ]
         _emit(config, {
@@ -427,7 +440,7 @@ def draft_search_plan(state: PipelineState, config: RunnableConfig) -> dict:
             "search_queries": [q.strip() for q in plan.search_queries if q.strip() and not re.search(r"\bsite\s*:", q, re.I) and len(q) <= 400][:4] or fallback_queries,
             "social_queries": clean_social[:2],
         }
-    except (LeaseLost, RunCancelledError, RunDeadlineExceededError):
+    except (CapacityWait, LeaseLost, RunCancelledError, RunDeadlineExceededError):
         raise
     except Exception as exc:
         logger.warning("Search plan drafting failed (%s); using default queries", type(exc).__name__)
@@ -477,7 +490,7 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
         start_date = (datetime.now(timezone.utc).date() - timedelta(days=14)).isoformat()
         exact_query = _default_web_query(
             profile.get("target_roles") or [queries[0]],
-            profile.get("preferred_locations") or ["Remote"],
+            profile.get("preferred_locations") or [],
         )
         searches = [
             (queries[index % len(queries)], domains, start_date)
@@ -572,7 +585,7 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
                 continue
             try:
                 output.extend(future.result())
-            except (LeaseLost, RunCancelledError, RunDeadlineExceededError):
+            except (CapacityWait, LeaseLost, RunCancelledError, RunDeadlineExceededError):
                 raise
             except Exception as exc:
                 failed_sources.append(name)
@@ -612,7 +625,7 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
         "status": "done",
         "message": f"Discovered {len(selected)} portal URL(s) and {len(social_posts)} LinkedIn/X.com post(s).",
     })
-    return {"search_urls": selected, "reserve_urls": reserve, "social_posts": social_posts, "saved_roles": saved_roles}
+    return {"known_urls": [row["url"] for row in existing_resp.data or [] if row.get("url")], "search_urls": selected, "reserve_urls": reserve, "social_posts": social_posts, "saved_roles": saved_roles}
 
 
 def extract_jds(state: PipelineState, config: RunnableConfig) -> dict:
@@ -647,6 +660,29 @@ def extract_jds(state: PipelineState, config: RunnableConfig) -> dict:
                         "source_ats": _detect_ats(url),
                         "jd_markdown": raw_content[:12000],
                     }
+            # Expand at most one level, with a single bounded request for all directories.
+            children = []
+            seen = {posting_key(url) for url in [*urls, *(state.get("known_urls") or [])]}
+            for page in extracted_by_url.values():
+                entries = directory_entries(page, TAVILY_BOARD_GROUPS)
+                if entries is not None:
+                    page["directory"] = True
+                    children.extend(e for e in entries if posting_key(e["url"]) not in seen
+                                    and not _is_generic_listing_url(e["url"]))
+            targets = shortlist([children], state["user_profile"], 3)
+            if targets:
+                try:
+                    details = tavily.extract(urls=targets)
+                    for child in details.get("results", []):
+                        url = child.get("url")
+                        text = child.get("raw_content") or child.get("content")
+                        if url in targets and text:
+                            extracted_by_url[url] = {"url": url, "source_ats": _detect_ats(url),
+                                                     "source_title": child.get("title") or "",
+                                                     "jd_markdown": text[:12000]}
+                except Exception:
+                    _emit(config, {"step": "extract", "status": "warning",
+                                   "message": "Some directory links could not be read."})
         except Exception as exc:
             if not social_posts:
                 raise ValueError("Tavily could not read the postings. Check your usage and retry.") from exc
@@ -793,7 +829,8 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
         "message": f"Verifying company authenticity, open status & duplicate roles for {len(jobs)} posting(s)...",
     })
 
-    seen_roles = set(state.get("saved_roles", []))
+    seen_roles = set()
+    seen_links = set()
 
     plan_summary = (state.get("search_plan") or {}).get("candidate_summary", "")
     timer = NodeTimer("daily_pipeline", "filter_jobs", user_id, run_id=state.get("run_id", ""))
@@ -807,12 +844,13 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
         f"Today (UTC): {datetime.now(timezone.utc).date().isoformat()}\n"
         f"Candidate Summary: {plan_summary or (profile.get('resume_text') or '')[:600]}\n"
         f"Target roles: {profile.get('target_roles')}\n"
-        f"Preferred locations: {profile.get('preferred_locations') or ['Any / Remote']}\n"
+        f"Preferred locations: {profile.get('preferred_locations') or ['Any location']}\n"
         f"Candidate years of experience: {profile.get('years_experience')}"
     )
 
     for index, job in enumerate(jobs):
-        if _is_generic_listing_url(job["url"]) or len((job.get("jd_markdown") or "").strip()) < 120:
+        if (job.get("directory") or directory_entries(job, TAVILY_BOARD_GROUPS) is not None
+                or _is_generic_listing_url(job["url"]) or len((job.get("jd_markdown") or "").strip()) < 120):
             record(job, "listing", "The page lists multiple roles or has too little detail to verify one opening.")
             _emit(config, {
                 "step": "filter",
@@ -845,9 +883,10 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
             if verdict in ("open", "uncertain"):
                 if not all(role_key) or any(part in ("unknown", "n/a", "not listed") for part in role_key):
                     verdict = "listing"
-                elif role_key in seen_roles:
+                elif posting_key(job["url"]) in seen_links or (verdict == "uncertain" and role_key in seen_roles):
                     verdict = "duplicate"
                 elif verdict == "open":
+                    seen_links.add(posting_key(job["url"]))
                     seen_roles.add(role_key)
                     review.pop(role_key, None)
                     surviving.append({**job, "verified_company": decision.company_name, "verified_title": decision.role_title, "location": decision.location, "posting_year": decision.posting_year,
@@ -863,7 +902,7 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
             if ambiguous:
                 reason = "Could not verify a separate application link for this role. Review the source."
             elif verdict == "duplicate":
-                reason = "This employer and role already appear in your jobs or in this search."
+                reason = "This opening is already represented in this search."
             elif verdict == "listing" and decision.verdict != verdict:
                 reason = "The posting did not identify both the employer and the role."
             if not cached:
@@ -874,7 +913,7 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
                     "message": reason[:300],
                 })
             record(job, verdict, reason, decision)
-        except (LeaseLost, RunCancelledError, RunDeadlineExceededError, ProviderUnavailable):
+        except (CapacityWait, LeaseLost, RunCancelledError, RunDeadlineExceededError, ProviderUnavailable):
             raise
         except Exception as exc:
             record(job, "failed", "Verification failed. You can check the posting directly.")
@@ -892,7 +931,9 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
     timer.finish("ok")
     surviving.sort(key=lambda j: j["priority_rank"], reverse=True)
     leads = sorted(review.values(), key=lambda j: j["priority_rank"], reverse=True)
-    return {"jobs_to_analyze": surviving[:5], "review_jobs": leads[:5], "screened_jobs": screened,
+    return {"scoring_backlog": [{**job, "scoring": "deferred"} for job in surviving[5:]]
+            if state.get("send_digest") is False else [],
+            "jobs_to_analyze": surviving[:5], "review_jobs": leads[:5], "screened_jobs": screened,
             "filter_counts": counts, "verified": verified}
 
 
@@ -1010,26 +1051,30 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
         timer.finish("skipped_no_key")
         if state.get("refresh_application_answers"):
             raise JobAnalysisUnavailable("Add a Groq API key in Settings to draft application answers.")
+        if state.get("send_digest") is False and state.get("screened_jobs"):
+            raise JobAnalysisUnavailable("Add a Groq API key in Settings to score these jobs.")
         _emit(config, {"step": "analyze", "status": "warning", "message": "Groq API key not configured. Add it in Settings."})
         return {"analyzed_jobs": []}
 
     model_name = keys.groq_model or "openai/gpt-oss-120b"
     timer.model = model_name
-    seen_roles = set(state.get("saved_roles", []))
-    if "saved_roles" not in state and not state.get("refresh_application_answers"):
-        rows = supabase.table("job_matches").select("company, title").eq("user_id", user_id).execute().data
-        seen_roles.update(_norm_role_key(row["company"], row["title"]) for row in rows or []
-                          if row.get("company") and row.get("title"))
-
     analyzed = list(state.get("analyzed_jobs", []))
-    completed = {row.get("url") for row in analyzed}
-    seen_roles.update(_norm_role_key(row.get("company", ""), row.get("title", "")) for row in analyzed)
+    completed = {posting_key(row["url"]) for row in analyzed if row.get("url")}
     checkpoint = cfg_extra.get("checkpoint")
+    backlog = list(state.get("scoring_backlog") or [])
     analysis_failures = 0
     save_failures = 0
+    interactive = state.get("send_digest") is False and bool(state.get("screened_jobs"))
+
+    def save_progress(next_index: int) -> None:
+        if checkpoint and next_index < len(jobs):
+            snapshot = {**state, "analyzed_jobs": analyzed}
+            if interactive:
+                snapshot.update(jobs_to_analyze=jobs[next_index:], scoring_backlog=backlog)
+            checkpoint("analyze_and_draft", snapshot)
 
     for idx, job in enumerate(jobs):
-        if job["url"] in completed:
+        if posting_key(job["url"]) in completed:
             continue
         _emit(config, {
             "step": "analyze",
@@ -1099,11 +1144,14 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
             raise
         except JobAnalysisUnavailable as exc:
             analysis_failures += 1
+            backlog.append({**job, "scoring": "failed"})
             logger.warning("Job analysis exhausted its recovery options for %s: %s", job["url"], exc)
             if any(state.get(field) for field in ("manual_application_url", "manual_jd_url", "manual_jd_text")):
                 timer.finish("failed")
                 raise
             _emit(config, {"step": "analyze", "status": "warning", "message": str(exc)})
+            if interactive:
+                save_progress(idx + 1)
             continue
 
         if job.get("verified_company"):
@@ -1160,16 +1208,6 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
                 if state.get("refresh_application_answers"):
                     raise
                 _emit(config, {"step": "analyze", "status": "warning", "message": str(exc)})
-
-        role_key = _norm_role_key(analysis.company, analysis.title)
-        if role_key in seen_roles and not state.get("refresh_application_answers"):
-            _emit(config, {
-                "step": "analyze",
-                "status": "reject",
-                "message": f"Skipped duplicate role: {analysis.company} — {analysis.title} (already saved).",
-            })
-            continue
-        seen_roles.add(role_key)
 
         comp_conf = analysis.compensation_confidence if analysis.compensation_confidence in ("verified", "estimated", "unknown") else "unknown"
         insert_payload = {
@@ -1275,6 +1313,7 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
                         raise
 
             analyzed.append(saved_job)
+            completed.add(posting_key(job["url"]))
             _emit(config, {
                 "step": "analyze",
                 "status": "done",
@@ -1284,10 +1323,11 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
                     f"({analysis.match_score}% match, {len(grounded_pairs)} draft answer(s))."
                 ),
             })
-        except (LeaseLost, RunCancelledError, RunDeadlineExceededError):
+        except (CapacityWait, LeaseLost, RunCancelledError, RunDeadlineExceededError):
             raise
         except Exception as exc:
             save_failures += 1
+            backlog.append({**job, "scoring": "failed"})
             logger.error("DB insert failed for %s (%s)", job["url"], type(exc).__name__)
             _emit(config, {
                 "step": "analyze",
@@ -1295,18 +1335,23 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
                 "message": f"Could not save the job or answers for {analysis.company}.",
             })
 
+            if interactive:
+                save_progress(idx + 1)
         else:
-            if checkpoint and idx + 1 < len(jobs):
-                checkpoint("analyze_and_draft", {**state, "analyzed_jobs": analyzed})
+            save_progress(idx + 1)
 
-    if save_failures and not analyzed:
+    if save_failures and not analyzed and not interactive:
         timer.finish("failed")
         raise ValueError("Could not save the job or its answers. Check your Jobs page before retrying.")
-    if analysis_failures == len(jobs):
+    if analysis_failures == len(jobs) and not interactive:
         timer.finish("failed")
         raise JobAnalysisUnavailable("Groq could not analyze the verified postings. Check model access and usage.")
     analyzed.sort(key=lambda job: job.get("match_score") or 0, reverse=True)
     timer.finish("ok")
+    if interactive:
+        _emit(config, {"step": "analyze", "status": "done",
+                       "message": f"{len(analyzed)} matches saved. {len(backlog)} awaiting scoring."})
+        return {"analyzed_jobs": analyzed, "scoring_backlog": backlog}
     return {"analyzed_jobs": analyzed}
 
 

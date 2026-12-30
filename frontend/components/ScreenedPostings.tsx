@@ -8,12 +8,13 @@ export type ScreenedPosting = {
   url?: string;
   discovery_source_url?: string | null;
   job_id?: string | null;
+  scoring?: "failed" | "deferred";
   verdict: string;
   reason?: string;
 };
 
 const tags: Record<string, string> = {
-  open: "Passed checks", uncertain: "Needs verification", closed: "Closed",
+  deferred: "Awaiting scoring", scoring_failed: "Scoring failed", open: "Passed checks", uncertain: "Needs verification", closed: "Closed",
   unsafe: "Safety concern", listing: "Incomplete listing", role: "Role mismatch",
   experience: "Experience mismatch", location: "Location mismatch",
   duplicate: "Duplicate", failed: "Check failed", excluded: "Excluded",
@@ -41,7 +42,10 @@ export function ScreenedPostings({ postings }: { postings: ScreenedPosting[] }) 
     {postings.some(p => !p.url && !p.discovery_source_url) &&
       <p className="search-empty">Some links weren’t saved in this earlier search.</p>}
     {postings.map((posting, index) => {
-      const { verdict, title, location, reason } = posting;
+      const { title, location } = posting;
+      const verdict = posting.scoring==="failed" ? "scoring_failed" : posting.scoring ?? posting.verdict;
+      const reason = posting.scoring==="failed" ? "Scoring failed. Retry with the saved description." :
+        posting.scoring==="deferred" ? "Passed verification. Waiting for the next scoring batch." : posting.reason;
       const destination = readSourceUrl(posting.discovery_source_url) ?? readSourceUrl(posting.url);
       const company = posting.company || destination?.hostname || `Posting ${index + 1}`;
       const viewOnly = !!posting.discovery_source_url || ["closed", "unsafe", "listing"].includes(verdict);

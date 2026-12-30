@@ -65,7 +65,8 @@ def test_jitter_backoff_retries_only_transient_errors():
         assert clock.sleep.call_count == 2
 
 
-def test_copilot_uses_tool_decision_for_focused_qa():
+@pytest.mark.parametrize("reference,expected", [("BetaCorp", "job-2"), ("this role", "job-1")])
+def test_copilot_uses_tool_decision_for_focused_qa(reference, expected):
     candidates = [
         {"id": "job-1", "company": "Acme", "title": "AI Intern", "status": "new"},
         {"id": "job-2", "company": "BetaCorp", "title": "Backend Intern", "status": "saved"},
@@ -75,7 +76,7 @@ def test_copilot_uses_tool_decision_for_focused_qa():
         "job_hint_id": "job-1",
         "candidate_jobs": candidates,
         "recent_history": [],
-        "message": "What ATS keywords am I missing for this role?",
+        "message": f"What ATS keywords am I missing for {reference}?",
     }
     events = []
     decision = copilot.RouteRequest(intent="answer", job_match_id="job-2", target_confident=True)
@@ -84,10 +85,10 @@ def test_copilot_uses_tool_decision_for_focused_qa():
     ) as router:
         out = copilot.route_request(copilot.CopilotState.model_validate({**state, "conversation_id": "chat"}), events.append)
     router.assert_called_once()
-    assert out["job_match_id"] == "job-2"
+    assert out["job_match_id"] == expected
     assert out["decision"].intent == "answer"
     focus, = [e for e in events if e["type"] == "focus"]
-    assert focus["job_match_id"] == "job-2" and focus["company"] == "BetaCorp"
+    assert focus["job_match_id"] == expected and focus["company"] == next(j["company"] for j in candidates if j["id"] == expected)
 
 
 def test_prompt_injection_boundaries_and_telemetry_safety(caplog):
@@ -124,3 +125,19 @@ def test_prompt_injection_boundaries_and_telemetry_safety(caplog):
     assert "tokens_in=420" in caplog.text and "tokens_out=85" in caplog.text
     for marker in (key, "jd_marker", "kb_marker", "answer_marker", "resume_marker", "prompt_marker"):
         assert marker not in caplog.text
+
+
+def test_throttle_never_admits_another_full_window_at_twenty_seconds(monkeypatch):
+    monkeypatch.setattr(llm_throttle, "_TOKEN_WINDOW", {})
+    with patch.object(llm_throttle, "time") as clock:
+        model = "openai/gpt-oss-120b"
+        clock.monotonic.return_value = 0
+        acquire_groq_tpm_slot("k", model, 6800)
+        clock.monotonic.return_value = 20
+        with pytest.raises(llm_throttle.CapacityWait) as exc:
+            acquire_groq_tpm_slot("k", model, 6800)
+        assert 40 <= exc.value.seconds <= 41
+        assert acquire_groq_tpm_slot("k2", model, 6800) == 0
+        clock.monotonic.return_value = 61
+        assert acquire_groq_tpm_slot("k", model, 6800) == 0
+        clock.sleep.assert_not_called()

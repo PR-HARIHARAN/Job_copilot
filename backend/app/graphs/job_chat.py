@@ -10,6 +10,7 @@ from langgraph.types import StreamWriter
 
 from app.db import get_supabase
 from app.services.embeddings import embed_query
+from app.services.llm_throttle import reserve_prompt
 from app.services.telemetry import NodeTimer, extract_token_usage
 from app.services.user_keys import get_effective_keys
 from app.services.vector_store import is_vector_configured, query_kb_vectors
@@ -140,6 +141,7 @@ async def generate_reply(state: ChatState, writer: StreamWriter) -> dict:
     writer({"type": "tool", "tool": "groq_generate", "status": "running", "detail": "Writing reply"})
     started = datetime.now(timezone.utc).isoformat()
     tokens = []
+    await asyncio.to_thread(reserve_prompt, keys.groq_api_key, model_name, state["messages"])
     async for chunk in llm.astream(state["messages"]):
         in_tok, out_tok = extract_token_usage(chunk)
         if in_tok:

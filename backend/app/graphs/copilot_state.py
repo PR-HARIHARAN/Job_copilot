@@ -21,6 +21,7 @@ class Decision(BaseModel):
     question: str = ""
     answer: str = ""
     import_url: str = ""
+    search_locations: list[str] | None = Field(default=None, max_length=12)
     search_roles: list[str] = Field(default_factory=list, max_length=8)
 
 
@@ -60,11 +61,14 @@ class ChatSearch(BaseModel):
     run_id: str = ""
     attempt: int = 0
     job_ids: list[str] = Field(default_factory=list)
+    scoring_counts: dict[str, int] = Field(default_factory=dict)
     filter_counts: dict[str, int] = Field(default_factory=dict)
     error: str = ""
 
     def summary(self) -> str:
         checks = f" Screening outcomes: {self.filter_counts}." if self.filter_counts else ""
+        if self.scoring_counts:
+            checks += f" Remaining scoring: {self.scoring_counts}."
         return f"Search for {self.roles}: {self.status}. Matched job IDs: {self.job_ids}.{checks} {self.error}"
 
 

@@ -38,7 +38,7 @@ def test_ordered_migration_manifest_and_repeatable_guards():
 
     ordered = verify_migrations.load_ordered_migrations()
     versions = [m["version"] for m in ordered]
-    assert versions == [f"{i:04d}" for i in range(1, 16)]
+    assert versions == [f"{i:04d}" for i in range(1, 17)]
 
     # Match each incremental CREATE to its own earlier DROP on the same table.
     policy = re.compile(

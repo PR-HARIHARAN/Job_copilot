@@ -20,7 +20,7 @@ from app.graphs.copilot_state import ChatSearch, Clarification, CopilotState, De
 
 from app.db import get_supabase
 from app.services.embeddings import embed_query
-from app.services.llm_throttle import is_retryable_llm_error, retry_after_seconds
+from app.services.llm_throttle import CapacityWait, is_retryable_llm_error, retry_after_seconds, reserve_prompt
 from app.services.run_manager import enqueue_or_get_run, list_user_runs, resume_chat_search
 from app.services.telemetry import NodeTimer, extract_token_usage
 from app.services.url_guard import validate_public_web_url
@@ -69,6 +69,7 @@ def classify_request(api_key: str, prompt: list, writer: StreamWriter | None = N
             writer({"type": "tool", "tool": f"route:{model_id}", "status": "running",
                     "detail": f"Calling RouteRequest with {model_id}"})
         try:
+            reserve_prompt(api_key, model_id, prompt, max_wait=0)
             response = model.bind_tools([RouteRequest], tool_choice="RouteRequest").invoke(prompt)
             if len(response.tool_calls) == 1 and response.tool_calls[0]["name"] == "RouteRequest":
                 decision = RouteRequest.model_validate(response.tool_calls[0]["args"])
@@ -77,7 +78,7 @@ def classify_request(api_key: str, prompt: list, writer: StreamWriter | None = N
                             "detail": f"{model_id} returned {decision.intent.replace('_', ' ')}"})
                 return decision, model_id
         except Exception as exc:
-            if not isinstance(exc, (BadRequestError, NotFoundError, ValidationError)) and not is_retryable_llm_error(exc):
+            if not isinstance(exc, (BadRequestError, NotFoundError, ValidationError, CapacityWait)) and not is_retryable_llm_error(exc):
                 raise
             logger.info("Copilot routing unavailable with model %s; trying the next available model", model_id)
         if writer:
@@ -89,6 +90,13 @@ def classify_request(api_key: str, prompt: list, writer: StreamWriter | None = N
 
 def _recent_search(db, state: CopilotState, history: list[dict]) -> ChatSearch | None:
     """Resolve the most recent search card against server state, never model-supplied IDs."""
+    # An approved search remains addressable after unrelated turns leave the prompt window.
+    if len(history) == 6 and not any(r.get("proposal_id") for r in history):
+        earlier = (db.table("copilot_proposals").select("id").eq("user_id", state.user_id)
+                   .eq("conversation_id", state.conversation_id).eq("action", "find_jobs")
+                   .order("created_at", desc=True).limit(1).execute().data or [])
+        if earlier:
+            history = [*history, {"role": "assistant", "proposal_id": earlier[0]["id"]}]
     for index, row in enumerate(history):
         if row["role"] != "assistant":
             continue
@@ -108,7 +116,7 @@ def _recent_search(db, state: CopilotState, history: list[dict]) -> ChatSearch |
                             roles=payload.get("target_roles") or [])
         if search.status == "applied" and payload.get("run_id"):
             runs = (db.table("workflow_runs").select(
-                        "id,status,attempt_count,error,job_ids:result->job_ids,filter_counts:result->filter_counts")
+                        "id,status,attempt_count,error,job_ids:result->job_ids,filter_counts:result->filter_counts,scoring_counts:result->scoring_counts")
                     .eq("id", payload["run_id"]).eq("user_id", state.user_id)
                     .eq("workflow_type", "daily_pipeline").eq("idempotency_key", f"search-plan:{proposal_id}")
                     .limit(1).execute().data)
@@ -118,6 +126,7 @@ def _recent_search(db, state: CopilotState, history: list[dict]) -> ChatSearch |
                 search.attempt = run["attempt_count"]
                 search.status = run["status"]
                 search.job_ids = run.get("job_ids") or []
+                search.scoring_counts = run.get("scoring_counts") or {}
                 search.filter_counts = run.get("filter_counts") or {}
                 if search.status == "failed" and (run.get("error") or "").startswith("Groq"):
                     search.error = run["error"][:180]
@@ -140,6 +149,8 @@ def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
         extra = (db.table("job_matches").select("id,company,title,status,match_score")
                  .eq("user_id", uid).eq("id", hint).limit(1).execute().data or [])
         jobs.extend(extra)
+    if hint:
+        jobs.sort(key=lambda job: job["id"] != hint)
     prior = (db.table("copilot_messages").select("role,content,job_match_id,artifact_refs,proposal_id")
              .eq("user_id", uid).eq("conversation_id", state.conversation_id)
              .order("created_at", desc=True).order("sequence", desc=True).order("id", desc=True)
@@ -213,7 +224,9 @@ def route_request(state: CopilotState, writer: StreamWriter) -> dict:
             "When the immediately preceding assistant turn requests a specific field, "
             "the current user message may supply it. Recover the original request from the conversation, "
             "but never continue that request if the user changes topics. For a requested one-time role "
-            "or a role given in response to a target-role question, populate search_roles."
+            "or a role given in response to a target-role question, populate search_roles. "
+            "Use search_locations only for explicitly requested locations. Empty list means anywhere, "
+            "null means use saved locations. For this role or this one use the selected job hint."
         )),
         HumanMessage(content=(
             f"Deep-link hint: {hint_id or 'none'}\n"
@@ -226,6 +239,13 @@ def route_request(state: CopilotState, writer: StreamWriter) -> dict:
         )),
     ], writer)
     target_id = resolve_target(decision, candidates)
+    if (hint_id and any(j["id"] == hint_id for j in candidates)
+            and decision.intent in {"answer", "explain_match", "tailor_resume", "set_status", "save_answer"}
+            and re.search(r"\b(?:this|that|selected|current) (?:one|role|job|opening|position|application)\b",
+                          state.message, re.I)
+            and not any(j["id"] != hint_id and j.get("company")
+                        and j["company"].casefold() in state.message.casefold() for j in candidates)):
+        target_id = hint_id
     if target_id:
         job = next(job for job in candidates if job["id"] == target_id)
         writer({"type": "focus", "job_match_id": target_id, "company": job.get("company"),
@@ -308,22 +328,31 @@ def load_context(state: CopilotState, writer: StreamWriter) -> dict:
                    .eq("user_id", uid).eq("job_match_id", selected["id"]).limit(5).execute().data or [])
         selected_detail = (
             f"<untrusted_job_description>\n{(detail[0].get('jd_markdown') or '')[:2400] if detail else ''}\n</untrusted_job_description>\n"
-            f"Saved answers: {answers}"
+            f"Saved answers: {str(answers)[:1300]}"
         )
     resume_limit = 10000 if state.decision.intent == "review_resume" else 2000
+    # Reserve the most recent turns and selected material before adding lower-priority excerpts.
+    recent = "\n".join(f"{t['role']}: {t['content']}" for t in state.recent_history)[-1400:]
+    focus = (f"Recent conversation: {recent}\n"
+             f"Active search: {state.recent_search.summary()[:400] if state.recent_search else 'none'}\n"
+             f"Selected job: {str(selected)[:450]}\n{selected_detail}\n")
+    remaining = max(0, resume_limit + 5500 - len(focus))
     context = (
         f"Target roles: {profile.get('target_roles') or []}\n"
         f"Locations: {profile.get('preferred_locations') or []}\n"
         f"Experience: {profile.get('years_experience', 0)} years\n"
-        f"Master resume excerpt: {(resume or '')[:resume_limit]}\n"
-        f"<untrusted_kb_evidence>\n{kb_evidence}\n</untrusted_kb_evidence>\n"
-        f"Recent jobs: {jobs}\nSelected job: {selected or 'none'}\n{selected_detail}"
-    )
-    context += "\nRecent conversation: " + str(state.recent_history)[:1400]
+    )[:350]
+    available = max(0, remaining - len(context) - 100)
+    cv = (resume or "")[:min(resume_limit, int(available * .65))]
+    room = available - len(cv)
+    evidence = str(kb_evidence)[:min(1800, room if selected else room // 2)]
+    context = (f"{focus}{context}\nMaster resume excerpt: {cv}\n"
+               f"<untrusted_kb_evidence>\n{evidence}\n</untrusted_kb_evidence>\n"
+               f"Recent jobs: {str(jobs)[:room-len(evidence)]}")
     writer({"type": "tool", "tool": "workspace", "status": "done", "detail": f"Read {len(jobs)} recent jobs"})
     writer({"type": "node", "node": "context", "status": "done", "detail": "Context ready"})
     timer.finish("ok")
-    return {"context": context[:resume_limit + 5500]}
+    return {"context": context}
 
 
 def next_step(state: CopilotState) -> str:
@@ -370,6 +399,8 @@ def continue_search(state: CopilotState, writer: StreamWriter) -> dict:
         "cancelled": "That search was cancelled. Ask for a new search when you're ready.",
         "changed": "The search changed while I checked it. Check its latest progress before retrying.",
     }
+    if status == "succeeded" and search.scoring_counts:
+        return reply("Some jobs still need scoring. Use the batch controls below to continue without a new search.")
     return reply(messages.get(status, "I can’t recover the saved progress for that search. "
                               "Ask for a new search to start again."))
 
@@ -497,7 +528,9 @@ def propose(state: CopilotState, writer: StreamWriter) -> dict:
             ), writer)
         filters = {
             "target_roles": roles[:8],
-            "preferred_locations": (profile.get("preferred_locations") or [])[:12],
+            "preferred_locations": ([loc.strip()[:120] for loc in choice.search_locations if loc.strip()]
+                                    if choice.search_locations is not None else
+                                    (profile.get("preferred_locations") or [])[:12]),
             "years_experience": profile.get("years_experience") or 0,
             "min_compensation": profile.get("min_compensation") or "",
             "search_preferences": profile.get("search_preferences") or {},
@@ -580,6 +613,7 @@ async def respond(state: CopilotState, writer: StreamWriter) -> dict:
         model = ChatGroq(api_key=keys.groq_api_key, model=model_name,
                          temperature=0.2, streaming=True, timeout=45.0, max_retries=0)
         try:
+            await asyncio.to_thread(reserve_prompt, keys.groq_api_key, model_name, prompt, max_wait=2)
             async for token in model.astream(prompt):
                 in_tok, out_tok = extract_token_usage(token)
                 timer.input_tokens = max(timer.input_tokens, in_tok)
@@ -589,9 +623,9 @@ async def respond(state: CopilotState, writer: StreamWriter) -> dict:
                     writer({"type": "token", "token": token.content})
             break
         except Exception as exc:
-            if parts or not is_retryable_llm_error(exc):
+            if parts or not (isinstance(exc, CapacityWait) or is_retryable_llm_error(exc)):
                 raise
-            wait = retry_after_seconds(exc) or 4
+            wait = exc.seconds if isinstance(exc, CapacityWait) else retry_after_seconds(exc) or 4
             if timer.retries == 0 and wait <= 10:
                 timer.retries += 1
                 writer({"type": "tool", "tool": "reply_retry", "status": "running",

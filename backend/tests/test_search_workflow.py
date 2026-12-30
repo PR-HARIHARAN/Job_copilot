@@ -291,3 +291,41 @@ def test_interactive_search_preserves_all_eleven_screening_decisions():
     assert cards[2]["discovery_source_url"] == jobs[2]["discovery_source_url"]
     assert cards[4]["title"] == "Jobs directory"
     assert cards[-1]["reason"] == "Reason 10"
+
+
+def test_directory_expands_one_level_and_never_scores_the_collection():
+    directory = "https://example.org/internships/ai"
+    markdown = "30 internships in Bangalore\n" + "\n".join(
+        f"[AI Engineer Intern {i}](https://example.org/jobs/{i})" for i in range(7)
+    )
+    state = {"user_profile": PROFILE, "search_urls": [directory], "known_urls": ["https://example.org/jobs/0"]}
+    with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
+          patch.object(pipeline, "TavilyClient") as tavily,
+          patch.object(pipeline, "_structured_with_recovery", return_value=decision()) as llm):
+        def extract(urls):
+            if urls == [directory]:
+                return {"results": [{"url": directory, "raw_content": markdown}]}
+            assert len(urls) == 3 and "https://example.org/jobs/0" not in urls
+            return {"results": [{"url": url, "raw_content": "AI Engineer Intern " * 20} for url in urls]}
+        tavily.return_value.extract.side_effect = extract
+        state.update(pipeline.extract_jds(state, {}))
+        result = pipeline.filter_jobs(state, {})
+        assert tavily.return_value.extract.call_count == 2
+        assert llm.call_count == 3
+        assert result["filter_counts"] == {"open": 3, "listing": 1}
+        assert all(j["url"] != directory for j in result["jobs_to_analyze"])
+
+
+def test_distinct_requisitions_rank_before_the_scoring_cap():
+    assert posting_key("https://boards.greenhouse.io/a/jobs/123?ref=one") == posting_key(
+        "https://job-boards.greenhouse.io/a/jobs/123")
+    jobs = [{"url": f"https://example.org/jobs/{i}", "jd_markdown": "AI Intern " * 20} for i in range(7)]
+    decisions = [decision(priority_rank=rank, location=city) for rank, city in
+                 [(6, "Bangalore"), (10, "Pune"), (8, "Chennai"), (5, "Mumbai"),
+                  (7, "Remote"), (4, "Delhi"), (3, "Hyderabad")]]
+    with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
+          patch.object(pipeline, "_structured_with_recovery", side_effect=decisions)):
+        result = pipeline.filter_jobs({"user_profile": PROFILE, "send_digest": False,
+                                      "extracted_jobs": jobs, "saved_roles": [("example", "ai intern")]}, {})
+    assert [j["priority_rank"] for j in result["jobs_to_analyze"]] == [10, 8, 7, 6, 5]
+    assert [j["priority_rank"] for j in result["scoring_backlog"]] == [4, 3]

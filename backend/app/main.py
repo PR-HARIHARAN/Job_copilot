@@ -53,7 +53,7 @@ from app.services.run_manager import (
     enqueue_or_get_run,
     get_run,
     list_run_events,
-    public_run,
+    public_run, retry_scoring,
     list_user_runs,
     subscribe_run_sse,
 )
@@ -494,6 +494,16 @@ async def stream_existing_workflow_run(
         raise HTTPException(status_code=404, detail="Workflow run not found.")
     cursor = _parse_cursor(last_event_id, after_id)
     return _durable_sse_response(str(run_id), user_id, after_id=cursor)
+
+
+@app.post("/api/runs/{run_id}/score/{group}")
+def score_remaining(run_id: uuid.UUID, group: str, attempt: int, request: Request,
+                    user_id: str = Depends(get_current_user_id)):
+    enforce_user_rate_limit(request, user_id, "retry_scoring", 12, window_seconds=600)
+    if not retry_scoring(user_id, str(run_id), group, attempt):
+        raise HTTPException(status_code=409, detail="This batch changed. Refresh the search results.")
+    _wake_worker()
+    return {"status": "queued"}
 
 
 @app.post("/api/runs/{run_id}/cancel")
@@ -1775,6 +1785,15 @@ def delete_copilot_conversation(conversation_id: uuid.UUID, user_id: str = Depen
     if not rows:
         raise HTTPException(status_code=404, detail="Conversation not found.")
     return {"deleted": True}
+
+
+@app.get("/api/copilot/jobs/{job_id}/history")
+def job_conversation_history(job_id: uuid.UUID, user_id: str = Depends(get_current_user_id), limit: int = 20):
+    db = get_supabase()
+    rows = (db.table("copilot_conversations").select("id,title,job_match_id,updated_at")
+            .eq("user_id", user_id).eq("job_match_id", str(job_id))
+            .order("updated_at", desc=True).limit(1).execute().data)
+    return _conversation_history(db, user_id, rows[0], limit, 0) if rows else None
 
 
 @app.get("/api/copilot/conversations/{conversation_id}/messages")
