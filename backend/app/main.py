@@ -58,6 +58,7 @@ from app.services.run_manager import (
     subscribe_run_sse,
 )
 from app.services.url_guard import validate_public_web_url
+from app.services.apify_search import source_only
 from app.services.user_keys import (
     clear_saved_github_credentials,
     clear_user_key,
@@ -722,7 +723,7 @@ def list_resumes(
         supabase.table("resumes")
         .select(
             "id, user_id, job_match_id, run_id, name, pdf_storage_path, tex_storage_path, "
-            "latex_content, extracted_text, is_active, created_at, updated_at"
+            "latex_content, extracted_text, is_active, created_at, updated_at, review_status"
         )
         .eq("user_id", user_id)
         .order("is_active", desc=True)
@@ -952,6 +953,10 @@ def list_jobs(
             raise
         resp = fetch(cols)
     rows = resp.data or []
+    if include_jd:
+        for job in rows:
+            if source_only(job):
+                job["source_only"] = True
     return {
         "jobs": rows,
         "limit": page_limit,
@@ -973,7 +978,7 @@ def get_job_detail(
     job_resp = (
         supabase.table("job_matches")
         .select(
-            "id, user_id, url, source_ats, company, title, compensation, jd_markdown, "
+            "id, user_id, url, source_ats, company, title, compensation, jd_markdown, discovery_source_url, "
             "match_score, missing_keywords, resume_suggestions, summary, status, applied_at, notes, created_at"
         )
         .eq("id", job_id)
@@ -1006,7 +1011,7 @@ def get_job_detail(
         supabase.table("resumes")
         .select(
             "id, user_id, job_match_id, run_id, name, pdf_storage_path, tex_storage_path, "
-            "latex_content, extracted_text, is_active, created_at, updated_at"
+            "latex_content, extracted_text, is_active, created_at, updated_at, review_status"
         )
         .eq("job_match_id", job_id)
         .eq("user_id", user_id)
@@ -1020,12 +1025,20 @@ def get_job_detail(
             user_id, mapped_resume["pdf_storage_path"], 3600
         )
 
+    packets = (supabase.table("application_packets").select("*")
+               .eq("user_id", user_id).eq("job_match_id", job_id)
+               .order("created_at", desc=True).order("id", desc=True).limit(1).execute().data or [])
+    packet = packets[0] if packets else None
+    if packet and (packet.get("posting_url") != job_resp.data.get("url")
+                   or not packet.get("resume_updated_at") or source_only(job_resp.data)):
+        packet = None
     messages = chat_resp.data or []
     return {
-        "job": job_resp.data,
+        "job": {**job_resp.data, "source_only": source_only(job_resp.data)},
         "answers": answers_resp.data or [],
         "messages": messages,
         "mapped_resume": mapped_resume,
+        "packet": packet,
         "has_more_messages": len(messages) == msg_limit,
     }
 
@@ -1039,13 +1052,13 @@ def queue_application_answer_drafts(
 ):
     enforce_user_rate_limit(request, user_id, "draft_application_answers", 15, window_seconds=600)
     job = (
-        get_supabase().table("job_matches").select("url")
+        get_supabase().table("job_matches").select("url,company,jd_markdown,discovery_source_url")
         .eq("id", str(job_id)).eq("user_id", user_id).limit(1).execute().data or []
     )
     if not job:
         raise HTTPException(status_code=404, detail="Job match not found.")
     url = job[0]["url"]
-    if not url.startswith(("http://", "https://")):
+    if source_only(job[0]) or not url.startswith(("http://", "https://")):
         return {"run": None}
     run, created = enqueue_or_get_run(
         user_id=user_id,
@@ -2039,7 +2052,7 @@ def create_or_refresh_application_packet(
     db = get_supabase()
     job_rows = (
         db.table("job_matches")
-        .select("id,url,company,title,status")
+        .select("id,url,company,title,status,jd_markdown,discovery_source_url")
         .eq("id", job_id)
         .eq("user_id", user_id)
         .limit(1)
@@ -2050,47 +2063,28 @@ def create_or_refresh_application_packet(
     if not job_rows:
         raise HTTPException(status_code=404, detail="Job match not found.")
     job = job_rows[0]
+    if source_only(job):
+        raise HTTPException(status_code=409, detail="Import the individual job link before preparing an application.")
 
-    resume_id = str(payload.resume_id) if (payload and payload.resume_id) else None
-    if not resume_id:
-        mapped = (
-            db.table("resumes")
-            .select("id")
-            .eq("user_id", user_id)
-            .eq("job_match_id", job_id)
-            .order("created_at", desc=True)
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if mapped:
-            resume_id = mapped[0]["id"]
-        else:
-            active_res = (
-                db.table("resumes")
-                .select("id")
-                .eq("user_id", user_id)
-                .eq("is_active", True)
-                .limit(1)
-                .execute()
-                .data
-                or []
-            )
-            resume_id = active_res[0]["id"] if active_res else None
+    columns = "id,name,job_match_id,is_active,review_status,updated_at"
+    def resume_query():
+        return db.table("resumes").select(columns).eq("user_id", user_id)
+
+    if payload and payload.resume_id:
+        candidates = resume_query().eq("id", str(payload.resume_id)).limit(1).execute().data
     else:
-        own_res = (
-            db.table("resumes")
-            .select("id")
-            .eq("id", resume_id)
-            .eq("user_id", user_id)
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if not own_res:
-            raise HTTPException(status_code=404, detail="Selected resume not found.")
+        candidates = (resume_query().eq("job_match_id", job_id).order("created_at", desc=True)
+                      .limit(1).execute().data)
+        if not candidates:
+            candidates = resume_query().eq("is_active", True).limit(1).execute().data
+    if not candidates:
+        raise HTTPException(status_code=409, detail="Select an approved resume first.")
+    resume = candidates[0]
+    if (resume.get("review_status") != "approved" or not resume.get("updated_at")
+            or resume.get("job_match_id") not in (None, job_id)
+            or (not resume.get("job_match_id") and not resume.get("is_active"))):
+        raise HTTPException(status_code=409, detail="Review and approve a resume for this job first.")
+    resume_id = resume["id"]
 
     answers = (
         db.table("application_answers")
@@ -2114,7 +2108,7 @@ def create_or_refresh_application_packet(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     hash_input = json.dumps(
-        {"resume_id": resume_id or "", "answers": snapshot, "destination_url": dest_url},
+        {"resume_id": resume_id, "resume_updated_at": resume["updated_at"], "answers": snapshot, "destination_url": dest_url},
         sort_keys=True,
     )
     packet_hash = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
@@ -2123,6 +2117,9 @@ def create_or_refresh_application_packet(
         "user_id": user_id,
         "job_match_id": job_id,
         "resume_id": resume_id,
+        "resume_updated_at": resume["updated_at"],
+        "resume_name": resume.get("name"),
+        "posting_url": job["url"],
         "answers_snapshot": snapshot,
         "destination_url": dest_url,
         "packet_hash": packet_hash,
@@ -2140,30 +2137,19 @@ def approve_application_packet(
     user_id: str = Depends(get_current_user_id),
 ):
     """Lock reviewed packet as ready for external ATS submission."""
-    db = get_supabase()
-    rows = (
-        db.table("application_packets")
-        .select("*")
-        .eq("id", str(packet_id))
-        .eq("user_id", user_id)
-        .limit(1)
-        .execute()
-        .data
-        or []
-    )
-    if not rows:
-        raise HTTPException(status_code=404, detail="Application packet not found.")
-    packet = rows[0]
-    now_iso = datetime.now(timezone.utc).isoformat()
-    updated = (
-        db.table("application_packets")
-        .update({"status": "ready", "approved_at": now_iso, "updated_at": now_iso})
-        .eq("id", str(packet_id))
-        .eq("user_id", user_id)
-        .execute()
-    )
-    db.table("job_matches").update({"status": "ready_to_apply"}).eq("id", packet["job_match_id"]).eq("user_id", user_id).execute()
-    return {"packet": updated.data[0]}
+    return _review_packet(user_id, packet_id, "ready")
+
+
+def _review_packet(user_id: str, packet_id: uuid.UUID, action: str,
+                   receipt_url: str = "", note: str = "") -> dict:
+    result = get_supabase().rpc("review_application_packet", {
+        "p_user_id": user_id, "p_packet_id": str(packet_id), "p_action": action,
+        "p_receipt_url": receipt_url, "p_note": note,
+    }).execute().data
+    if result.get("error"):
+        code = 404 if result["error"] == "Application packet not found." else 409
+        raise HTTPException(status_code=code, detail=result["error"])
+    return result
 
 
 @app.post("/api/application-packets/{packet_id}/outcome")
@@ -2173,35 +2159,6 @@ def record_application_packet_outcome(
     user_id: str = Depends(get_current_user_id),
 ):
     """Record user-attested outcome after external ATS step; only sets 'applied' on 'submitted'."""
-    db = get_supabase()
-    rows = (
-        db.table("application_packets")
-        .select("*")
-        .eq("id", str(packet_id))
-        .eq("user_id", user_id)
-        .limit(1)
-        .execute()
-        .data
-        or []
-    )
-    if not rows:
-        raise HTTPException(status_code=404, detail="Application packet not found.")
-    packet = rows[0]
-    job_id = packet["job_match_id"]
-    job_rows = (
-        db.table("job_matches")
-        .select("id,status,applied_at")
-        .eq("id", job_id)
-        .eq("user_id", user_id)
-        .limit(1)
-        .execute()
-        .data
-        or []
-    )
-    job = job_rows[0] if job_rows else {}
-    if payload.outcome == "submitted" and job.get("status") == "applied":
-        raise HTTPException(status_code=409, detail="This application was already marked as submitted.")
-
     receipt_url = (payload.receipt_url or "").strip()
     if receipt_url:
         try:
@@ -2209,30 +2166,7 @@ def record_application_packet_outcome(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    now_iso = datetime.now(timezone.utc).isoformat()
-    db.table("application_packets").update({"status": payload.outcome, "updated_at": now_iso}).eq("id", str(packet_id)).eq("user_id", user_id).execute()
-
-    new_job_status = (
-        "applied"
-        if payload.outcome == "submitted"
-        else ("ready_to_apply" if payload.outcome == "not_submitted" else job.get("status") or "applied")
-    )
-    job_upd: dict = {"status": new_job_status}
-    if payload.outcome == "submitted":
-        job_upd["applied_at"] = job.get("applied_at") or now_iso
-    db.table("job_matches").update(job_upd).eq("id", job_id).eq("user_id", user_id).execute()
-
-    ev = db.table("application_events").insert({
-        "user_id": user_id,
-        "job_match_id": job_id,
-        "packet_id": str(packet_id),
-        "status": payload.outcome,
-        "actor": "user",
-        "source": "manual_attestation",
-        "receipt_url": receipt_url,
-        "note": payload.note.strip(),
-    }).execute()
-    return {"outcome": payload.outcome, "job_status": new_job_status, "event": ev.data[0]}
+    return _review_packet(user_id, packet_id, payload.outcome, receipt_url, payload.note.strip())
 
 
 @app.post("/api/copilot/stream")

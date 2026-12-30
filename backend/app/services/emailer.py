@@ -2,7 +2,7 @@ import html
 from datetime import datetime, timezone
 from urllib.parse import quote, urlsplit
 
-import resend
+import httpx
 
 
 FONT = "Inter,'Segoe UI',Arial,sans-serif"
@@ -218,14 +218,20 @@ def send_daily_digest_email(
             )
         return "skipped_no_email_credentials"
 
-    resend.api_key = resend_key
-    resend.Emails.send(
-        {
+    # The SDK's global API key is shared by concurrent worker threads.
+    headers = {"Authorization": f"Bearer {resend_key}"}
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key
+    response = httpx.post(
+        "https://api.resend.com/emails",
+        headers=headers,
+        timeout=20,
+        json={
             "from": from_email,
             "to": [to_email],
             "subject": subject,
             "html": html_body,
         },
-        options={"idempotency_key": idempotency_key} if idempotency_key else None,
     )
+    response.raise_for_status()
     return "sent_resend"

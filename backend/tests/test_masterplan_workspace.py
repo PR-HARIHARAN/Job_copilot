@@ -156,6 +156,8 @@ def test_resume_review_and_application_packet_lifecycle():
 
     job_row = {"id": job_id, "url": "https://jobs.lever.co/acme/1", "company": "Acme", "title": "AI Intern", "status": "saved", "applied_at": None}
     packet_store = {}
+    resume = {"id": resume_id, "is_active": True, "review_status": "rejected",
+              "updated_at": "2026-01-01T00:00:00Z", "name": "My resume"}
 
     class _Table:
         def __init__(self, name):
@@ -189,8 +191,8 @@ def test_resume_review_and_application_packet_lifecycle():
         def execute(self):
             if self.name == "resumes":
                 if self._op == "update":
-                    return MagicMock(data=[{"id": resume_id, **self._payload}])
-                return MagicMock(data=[{"id": resume_id, "is_active": True}])
+                    resume.update(self._payload)
+                return MagicMock(data=[resume.copy()])
             if self.name == "job_matches":
                 if self._op == "update":
                     job_row.update(self._payload)
@@ -219,6 +221,10 @@ def test_resume_review_and_application_packet_lifecycle():
         with patch("app.main.get_supabase", return_value=db), patch(
             "app.main.validate_public_web_url", side_effect=lambda u: u
         ):
+            blocked = client.post(f"/api/jobs/{job_id}/application-packet", json={})
+            assert blocked.status_code == 409
+            assert not packet_store
+
             rev = client.post(f"/api/resumes/{resume_id}/review", json={"decision": "approve"})
             assert rev.status_code == 200
             assert rev.json()["resume"]["review_status"] == "approved"
@@ -227,31 +233,25 @@ def test_resume_review_and_application_packet_lifecycle():
             assert pkt.status_code == 200
             assert len(pkt.json()["packet"]["packet_hash"]) == 64
 
-            appr = client.post(f"/api/application-packets/{packet_id}/approve")
-            assert appr.status_code == 200
-            assert appr.json()["packet"]["status"] == "ready"
-            assert job_row["status"] == "ready_to_apply"
+            packet = pkt.json()["packet"]
+            assert packet["resume_name"] == resume["name"]
+            assert packet["resume_updated_at"] == resume["updated_at"]
+            assert packet["answers_snapshot"][0]["answer"] == "I build RAG pipelines."
 
-            # Recording 'not_submitted' must NOT mark job applied
-            not_sub = client.post(
-                f"/api/application-packets/{packet_id}/outcome",
-                json={"outcome": "not_submitted"},
-            )
-            assert not_sub.status_code == 200
-            assert not_sub.json()["job_status"] == "ready_to_apply"
-
-            # Recording 'submitted' marks job applied and blocks duplicate submission
-            sub = client.post(
-                f"/api/application-packets/{packet_id}/outcome",
-                json={"outcome": "submitted", "note": "Confirmed on Lever"},
-            )
-            assert sub.status_code == 200
-            assert sub.json()["job_status"] == "applied"
-
-            dup = client.post(
-                f"/api/application-packets/{packet_id}/outcome",
-                json={"outcome": "submitted"},
-            )
+            # Actual transaction and tracker state assertions live in packet_review.sql.
+            db.rpc.return_value.execute.return_value.data = {"error": "Answers changed."}
+            stale = client.post(f"/api/application-packets/{packet_id}/approve")
+            assert stale.status_code == 409
+            assert job_row["status"] == "saved"
+            db.rpc.assert_called_once_with("review_application_packet", {
+                "p_user_id": "u-pkt", "p_packet_id": packet_id, "p_action": "ready",
+                "p_receipt_url": "", "p_note": "",
+            })
+            db.rpc.return_value.execute.return_value.data = {"packet": {**packet, "status": "ready"}}
+            assert client.post(f"/api/application-packets/{packet_id}/approve").json()["packet"]["status"] == "ready"
+            db.rpc.return_value.execute.return_value.data = {"error": "Already submitted."}
+            dup = client.post(f"/api/application-packets/{packet_id}/outcome", json={"outcome": "submitted"})
             assert dup.status_code == 409
+            assert db.rpc.call_args.args[1]["p_action"] == "submitted"
     finally:
         app.dependency_overrides.clear()

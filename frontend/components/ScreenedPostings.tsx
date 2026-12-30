@@ -42,9 +42,9 @@ export function ScreenedPostings({ postings }: { postings: ScreenedPosting[] }) 
       <p className="search-empty">Some links weren’t saved in this earlier search.</p>}
     {postings.map((posting, index) => {
       const { verdict, title, location, reason } = posting;
-      const destination = readSourceUrl(posting.url) ?? readSourceUrl(posting.discovery_source_url);
+      const destination = readSourceUrl(posting.discovery_source_url) ?? readSourceUrl(posting.url);
       const company = posting.company || destination?.hostname || `Posting ${index + 1}`;
-      const viewOnly = ["closed", "unsafe", "listing"].includes(verdict);
+      const viewOnly = !!posting.discovery_source_url || ["closed", "unsafe", "listing"].includes(verdict);
       return <article key={`${index}-${posting.url ?? company}`} className="screened-posting">
         <header>
           <strong>{company}</strong>

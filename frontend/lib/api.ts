@@ -118,6 +118,8 @@ export interface ApplicationPacket {
   user_id: string;
   job_match_id: string;
   resume_id: string | null;
+  resume_name?: string;
+  resume_updated_at?: string;
   answers_snapshot: Array<{ id: string; question: string; answer: string }>;
   destination_url: string;
   packet_hash: string;

@@ -18,7 +18,7 @@ from tavily import TavilyClient
 
 from app.config import get_settings
 from app.db import get_supabase
-from app.services.apify_search import search_linkedin_posts, search_x_posts
+from app.services.apify_search import search_linkedin_posts, search_x_posts, social_openings, source_only
 from app.services.emailer import send_daily_digest_email
 from app.services.embeddings import embed_query
 from app.services.llm_throttle import acquire_groq_tpm_slot, invoke_with_jitter_backoff, is_retryable_llm_error
@@ -586,9 +586,9 @@ def discover_jobs(state: PipelineState, config: RunnableConfig) -> dict:
 
     attributed_urls: set[tuple] = set()
     social_apply_urls: list[str] = []
-    for post in li_posts + x_posts:
+    for post in (item for raw in li_posts + x_posts for item in social_openings(raw)):
         apply_urls = [u for u in (post.get("apply_urls") or []) if not _is_generic_listing_url(u)]
-        target_url = apply_urls[0] if apply_urls else post["post_url"]
+        target_url, = apply_urls or [post["post_url"]]
         if _is_generic_listing_url(target_url):
             continue
         key = posting_key(target_url)
@@ -838,6 +838,10 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
                 verified[job["url"]] = decision.model_dump()
             role_key = _norm_role_key(decision.company_name.strip(), decision.role_title.strip())
             verdict = decision.verdict
+            ambiguous = verdict in ("open", "uncertain") and source_only({**job, "company": decision.company_name})
+            if ambiguous:
+                job = {**job, "url": job.get("discovery_source_url") or job["url"]}
+                verdict = "listing"
             if verdict in ("open", "uncertain"):
                 if not all(role_key) or any(part in ("unknown", "n/a", "not listed") for part in role_key):
                     verdict = "listing"
@@ -846,7 +850,7 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
                 elif verdict == "open":
                     seen_roles.add(role_key)
                     review.pop(role_key, None)
-                    surviving.append({**job, "location": decision.location, "posting_year": decision.posting_year,
+                    surviving.append({**job, "verified_company": decision.company_name, "verified_title": decision.role_title, "location": decision.location, "posting_year": decision.posting_year,
                                       "priority_rank": decision.priority_rank})
                 elif role_key not in review:
                     review[role_key] = {
@@ -856,7 +860,9 @@ def _verify_postings(state: PipelineState, config: RunnableConfig) -> dict:
                 else:
                     verdict = "duplicate"
             reason = decision.reason
-            if verdict == "duplicate":
+            if ambiguous:
+                reason = "Could not verify a separate application link for this role. Review the source."
+            elif verdict == "duplicate":
                 reason = "This employer and role already appear in your jobs or in this search."
             elif verdict == "listing" and decision.verdict != verdict:
                 reason = "The posting did not identify both the employer and the role."
@@ -1100,6 +1106,19 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
             _emit(config, {"step": "analyze", "status": "warning", "message": str(exc)})
             continue
 
+        if job.get("verified_company"):
+            if (job.get("discovery_source_url")
+                    and analysis.company.strip().casefold() != job["verified_company"].strip().casefold()):
+                _emit(config, {"step": "analyze", "status": "warning",
+                               "message": "Employer differs from the screened posting. Check the source."})
+                continue
+            analysis.company = job["verified_company"]
+            analysis.title = job["verified_title"]
+        if source_only({**job, "company": analysis.company}):
+            _emit(config, {"step": "analyze", "status": "warning",
+                           "message": "Could not verify the application link for this post."})
+            continue
+
         grounded_pairs = _filter_grounded_questions(
             analysis.extracted_questions, analysis.draft_answers, job["jd_markdown"],
         )
@@ -1206,6 +1225,10 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
                     else:
                         raise
 
+            if source_only(saved_job):
+                _emit(config, {"step": "analyze", "status": "warning",
+                               "message": "The saved posting needs a verified application link."})
+                continue
             saved_job["location"] = job.get("location", "Not listed")
             saved_job["posting_year"] = job.get("posting_year", "Not listed")
             job_match_id = saved_job["id"]

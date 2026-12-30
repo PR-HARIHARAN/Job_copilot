@@ -34,6 +34,51 @@ def extract_apply_urls(text: str) -> list[str]:
     return urls
 
 
+def social_openings(post: dict) -> list[dict]:
+    """Bind only explicit, local application links. Never infer order from metadata."""
+    text = re.split(r"(?m)^(?:Links:|Comments:)", post["text"])[0].strip()
+    body = re.split(r"(?m)^Post URL:[^\n]*\n", text, maxsplit=1)[-1].strip()
+    source = post["post_url"]
+    fallback = [{**post, "text": text, "apply_urls": []}]
+    links = extract_apply_urls(body)
+    if not links:
+        return fallback
+    # A role and its Apply line must be in the same paragraph.
+    openings = []
+    for block in re.split(r"\n\s*\n", body):
+        urls = extract_apply_urls(block)
+        if not urls:
+            continue
+        if len(urls) != 1 or not re.search(
+            r"(?i)\b(?:apply(?:\s+(?:here|now|at|link))?|application(?: link)?)\s*[:\-]?\s*"
+            + re.escape(urls[0]), block
+        ):
+            return fallback
+        if len(block.split(urls[0])[0].split()) < 4 or block.count(urls[0]) != 1:
+            return fallback
+        openings.append({**post, "text": f"Post URL: {source}\n\n{block.strip()}",
+                         "apply_urls": urls})
+    return openings if len(openings) == len(links) else fallback
+
+
+def source_only(job: dict) -> bool:
+    """Recheck saved social records too, including pre-split imports."""
+    text = (job.get("jd_markdown") or "").split("--- SOCIAL POST ---")[-1].strip()
+    url = job.get("url") or ""
+    if not re.search(r"(?m)^Post URL:", text):
+        return bool(job.get("discovery_source_url"))
+    parts = social_openings({"post_url": job.get("discovery_source_url") or "", "text": text})
+    if len(parts) != 1 or parts[0]["apply_urls"] != [url]:
+        return True
+    employer = (job.get("company") or "").strip().casefold()
+    body = parts[0]["text"].partition("\n\n")[2].split(url)[0].casefold()
+    if not employer or not re.search(r"(?<!\w)" + re.escape(employer) + r"(?!\w)", body):
+        return True
+    # A fetched page that doesn't corroborate the employer may be a stale redirect.
+    page, marker, _ = job["jd_markdown"].partition("--- SOCIAL POST ---")
+    return bool(marker and employer not in page.casefold())
+
+
 def _get_apify_wrapper(token: str) -> ApifyWrapper | None:
     clean = (token or "").strip()
     if not clean:
