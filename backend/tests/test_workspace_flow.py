@@ -189,3 +189,28 @@ def test_pasted_job_reaches_shared_analysis_without_discovery_filter(invalid_res
     assert "private provider payload" not in str(events)
     assert result["analyzed_jobs"][0]["id"] == "new-job"
     assert any(e.get("job_id") == "new-job" for e in events)
+
+
+def test_unsupported_resume_claims_do_not_pass_on_keyword_overlap():
+    from app.graphs.resume_tailor import StructuredResumeData, _unsupported_claims
+
+    cv = StructuredResumeData.model_validate({
+        "skills": [{"label": "Languages", "details": "Java, Python, C++"}],
+        "projects": [{"name": "Index", "tech_stack": "Redis, Rust", "highlights": ["Cut latency by 45%."]}],
+    })
+    source = "JavaScript, Python, C++. Used Redis. Cut latency by 15%."
+    assert _unsupported_claims(cv, source) == ["Java", "Rust", "45%"]
+    assert not _unsupported_claims(cv, source + " Java and Rust. Cut latency by 45%.")
+
+
+def test_form_questions_require_actual_prompt_and_skip_private_fields():
+    from app.graphs.daily_pipeline import _ApplicationFormParser, _filter_grounded_questions
+
+    form = _ApplicationFormParser()
+    form.feed('<label for="a">Why this team?</label><input id="a" type="text">'
+              '<textarea aria-label="Enter your email address"></textarea>'
+              '<input type="hidden" aria-label="Not for users">')
+    assert form.questions() == ["Why this team?"]
+    pairs = _filter_grounded_questions(["Why this team?", "Why this project?", "Describe your Python skills?"],
+                                       ["Yes", "No", "No"], "Why this team? Python skills required.")
+    assert pairs == [("Why this team?", "Yes")]

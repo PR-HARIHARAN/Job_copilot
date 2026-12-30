@@ -41,6 +41,8 @@ type SearchRun = {
     screened_jobs?: ScreenedPosting[];
   };
 };
+type MatchCache = Map<string, {jobs: JobMatch[]; at: number}>;
+type RunCache = Map<string, {run: SearchRun; settled: boolean; at: number}>;
 type Stored = Omit<Message, "id"> & {
   id: string;
   artifact_refs?: Array<{type: string; request?: CopilotClarification; run_id?: string; workflow_type?: string}>;
@@ -182,10 +184,13 @@ function SearchCard({proposal,resolving,onDecision,onOpenSearch}:{
   onDecision:(approve:boolean)=>void;onOpenSearch:()=>void;
 }){
   const status=proposal.status||"pending";
+  if (status==="applied") return <button type="button" className="subtle-button" onClick={onOpenSearch}>
+    <SlidersHorizontal size={14}/> Search preferences <ArrowUpRight size={13}/>
+  </button>;
   return <div className="search-flow-card">
-    {status!=="applied" && <div className="search-flow-step" role="status"><span className="search-flow-dot"/>
+    <div className="search-flow-step" role="status"><span className="search-flow-dot"/>
       {status==="pending"?"Waiting for your approval":"Search declined"}
-    </div>}
+    </div>
     <button type="button" className="search-filter-card" onClick={onOpenSearch}>
       <span>SEARCH PREFERENCES <ArrowUpRight size={13}/></span>
       <strong>{proposal.payload.target_roles?.join(" · ")||"Your target roles"}</strong>
@@ -234,25 +239,40 @@ function otherPostings(run: SearchRun, matches: JobMatch[]): ScreenedPosting[] {
   return [...review, ...rejected];
 }
 
-function SearchResults({run,onBatch,onOpenJob}:{run?:SearchRun;onBatch:(group:"failed"|"deferred")=>Promise<void>;onOpenJob:(job:JobMatch)=>void}){
+function SearchResults({run,onBatch,onOpenJob,matchCache}:{run?:SearchRun;matchCache:MatchCache;onBatch:(group:"failed"|"deferred")=>Promise<void>;onOpenJob:(job:JobMatch)=>void}){
   const ids = run?.result?.job_ids ?? [...new Set(
     run?.events.flatMap(event => event.event_type === "analyze" && event.payload.job_id && event.payload.status === "done"
       ? [event.payload.job_id] : []) ?? [],
   )];
   const resultKey = ids.join(",");
-  const [loaded, setLoaded] = useState<{ key: string; jobs: JobMatch[]; failed?: boolean }>();
+  const [loaded, setLoaded] = useState<{ key: string; jobs: JobMatch[]; failed?: boolean } | undefined>(() => {
+    const saved = matchCache.get(resultKey);
+    return saved ? {key:resultKey, jobs:saved.jobs} : undefined;
+  });
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (!resultKey) return;
+    const saved = matchCache.get(resultKey);
+    if (saved && Date.now() - saved.at < HISTORY_REUSE_MS) {
+      setLoaded({key:resultKey, jobs:saved.jobs});
+      return;
+    }
     const controller = new AbortController();
     const query = new URLSearchParams({ job_ids: resultKey, limit: "100", include_jd: "true" });
     apiFetch<{ jobs: JobMatch[] }>(`/api/jobs?${query}`, { signal: controller.signal })
-      .then(data => { if (!controller.signal.aborted) setLoaded({ key: resultKey, jobs: data.jobs }); })
+      .then(data => {
+        if (controller.signal.aborted) return;
+        if (data.jobs.length === resultKey.split(",").length) {
+          matchCache.set(resultKey, {jobs:data.jobs, at:Date.now()});
+          if (matchCache.size > 12) matchCache.delete(matchCache.keys().next().value!);
+        } else matchCache.delete(resultKey);
+        setLoaded({ key: resultKey, jobs: data.jobs });
+      })
       .catch(() => {
         if (!controller.signal.aborted) setLoaded(previous => ({ key: resultKey, jobs: previous?.jobs ?? [], failed: true }));
       });
     return () => controller.abort();
-  }, [resultKey, attempt]);
+  }, [resultKey, attempt, matchCache]);
   const picks = ids.map(id => loaded?.jobs.find(job => job.id === id)).filter((job): job is JobMatch => Boolean(job));
   const done=run?.status==="succeeded";
   const counts=done ? run?.result?.scoring_counts : undefined;
@@ -266,7 +286,7 @@ function SearchResults({run,onBatch,onOpenJob}:{run?:SearchRun;onBatch:(group:"f
   const working = run?.status === "running" || run?.status === "queued";
   return <div className="search-flow-card">
       {!steps.length && <p role="status">Checking search progress…</p>}
-      {steps.length > 0 && <AgentTrace steps={steps} working={working} countLabel="stage" />}
+      {working && steps.length > 0 && <AgentTrace steps={steps} working countLabel="stage" />}
       {run?.status==="failed" && <p className="search-flow-error">{run.error}
         {run.can_resume && <> Your progress is saved. Reply <strong>continue</strong> to retry this search.</>}
       </p>}
@@ -285,7 +305,7 @@ function SearchResults({run,onBatch,onOpenJob}:{run?:SearchRun;onBatch:(group:"f
               <small>{job.compensation || "Compensation not mentioned"}</small>
               <small>{job.why_match || job.summary || "Open to review the match"}</small>
             </span>
-            <span className="score-pill">{job.match_score}%</span>
+            <span className="score-pill">{job.match_score}% estimated fit</span>
           </button>
           <div className="match-actions">
             <JobSourceCard job={job} />
@@ -296,10 +316,11 @@ function SearchResults({run,onBatch,onOpenJob}:{run?:SearchRun;onBatch:(group:"f
         {ids.length > picks.length && (loaded?.key !== resultKey
           ? <p className="search-empty" role="status">Loading saved matches…</p>
           : <p className="search-empty" role="status">{loaded.failed ? "Couldn’t load the saved matches." : "Some matches are no longer available."}{" "}
-              <button type="button" className="subtle-button" onClick={() => { setLoaded(undefined); setAttempt(value => value + 1); }}>Retry</button>
+              <button type="button" className="subtle-button" onClick={() => { matchCache.delete(resultKey); setLoaded(undefined); setAttempt(value => value + 1); }}>Retry</button>
             </p>)}
       </div>}
       <ScreenedPostings postings={other} />
+      {!working && steps.length > 0 && <AgentTrace steps={steps} working={false} countLabel="stage" />}
   </div>;
 }
 
@@ -370,7 +391,9 @@ function SearchPreferencesPanel({ proposal, busy, save }: {
   </>;
 }
 
-function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
+function ChatWorkspace({ cached, rememberHistory, forgetHistory, runCache, matchCache }: {
+  matchCache: MatchCache;
+  runCache: RunCache;
   cached?: CachedHistory;
   rememberHistory: (key: string, page: HistoryPage) => void;
   forgetHistory: (id: string) => void;
@@ -380,7 +403,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
   const requestedJob = params.get("job");
   const requestedConversation = params.get("conversation");
   const newRequested = params.get("new");
-  const historyKey = requestedConversation ?? "default";
+  const historyKey = requestedJob ? "job:"+requestedJob : requestedConversation ?? "default";
   const [conversationId, setConversationId] = useState<string | null>(cached?.conversation.id ?? null);
   const [jobId, setJobId] = useState<string | null>(requestedJob ?? cached?.conversation.job_match_id ?? null);
   const [jobs, setJobs] = useState<JobMatch[]>([]);
@@ -393,7 +416,10 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
   const [attachUrl, setAttachUrl] = useState("");
   const [copied, setCopied] = useState<string | null>(null);
   const [resolving, setResolving] = useState<string | null>(null);
-  const [searchRuns, setSearchRuns] = useState<Record<string, SearchRun>>({});
+  const [searchRuns, setSearchRuns] = useState<Record<string, SearchRun>>(() =>
+    Object.fromEntries(Array.from(runCache, ([id, entry]) => [id, entry.run])));
+  const [disconnected,setDisconnected] = useState<string[]>([]);
+  const following = useRef(true);
   const [panelJob, setPanelJob] = useState<string | null>(null);
   const [panelSearchId, setPanelSearch] = useState<string | null>(null);
   const panelSearch = messages.find(message => message.proposal?.id === panelSearchId)?.proposal;
@@ -453,7 +479,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
         setJobId(conversation.job_match_id);
         setMessages(history.map(restoreMessage));
         setNextOffset(page.next_offset);
-        rememberHistory(requestedJob ? conversation.id : historyKey, page);
+        rememberHistory(historyKey, page);
       })
       .catch((cause: Error) => { if (!request.signal.aborted) setHistoryError(cause.message); })
       .finally(() => {
@@ -511,8 +537,9 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     if (!container) return;
     const anchor = preserveScroll.current;
     preserveScroll.current = null;
+    if (!anchor && !following.current) return;
     container.scrollTop = anchor ? anchor.top + container.scrollHeight - anchor.height : container.scrollHeight;
-  }, [messages]);
+  }, [messages, searchRuns]);
   useEffect(() => { if (editor.current) { editor.current.style.height = "auto"; editor.current.style.height = `${Math.min(editor.current.scrollHeight,140)}px`; } }, [input]);
 
   // A new link to a previously settled run restarts polling, even when the ID is unchanged.
@@ -522,6 +549,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     if (!run?.attempt_count) return;
     try {
       await apiFetch("/api/runs/"+id+"/score/"+group+"?attempt="+run.attempt_count,{method:"POST"});
+      runCache.set(id, {run, settled:false, at:Date.now()});
       setSearchRuns(prev=>({...prev,[id]:{...run,status:"queued"}}));
     } catch(cause){setError((cause as Error).message)}
     setPollVersion(v=>v+1);
@@ -532,38 +560,59 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
   ]).filter(Boolean).join(",");
 
   useEffect(() => {
+    setDisconnected([]);
     if (!searchRunIds) return;
-    const runIds = [...new Set(searchRunIds.split(","))];
-    let live = true;
-    let timer: number | undefined;
-    const snapshots = new Map<string, SearchRun>();
-    const settled = new Set<string>();
-    const refresh = async () => {
-      await Promise.all(runIds.filter(id => !settled.has(id)).map(async id => {
-        const previous = snapshots.get(id);
-        try {
-          const cursor = previous?.events.at(-1)?.id ?? 0;
-          const data = await apiFetch<{run: Omit<SearchRun, "events">; events: RunEvent[]}>(`/api/runs/${id}/events?after_id=${cursor}`);
-          const run: SearchRun = { ...data.run, events: [...(previous?.events || []), ...data.events] };
-          if (!run.result?.job_ids && ["queued","running"].includes(run.status)) {
-            run.result = previous?.result ?? searchRuns[id]?.result;
-          }
-          snapshots.set(id, run);
-          // Drain any remaining event pages before retiring this run.
-          if (["succeeded", "failed", "cancelled"].includes(run.status) && data.events.length < 100 &&
-              (previous?.status === run.status || data.events.some(event => ["complete", "error", "cancelled"].includes(event.event_type)))) {
-            settled.add(id);
-          }
-        }
-        catch { return null; }
-      }));
-      if (!live) return;
-      setSearchRuns(prev => ({ ...prev, ...Object.fromEntries(snapshots) }));
-      if (settled.size < runIds.length) timer = window.setTimeout(() => void refresh(), 3500);
+    const ids = [...new Set(searchRunIds.split(","))];
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timers = new Set<number>();
+    const schedule = (id:string, delay:number, failures:number) => {
+      const timer = window.setTimeout(() => {
+        timers.delete(timer);
+        void refresh(id, failures);
+      }, delay);
+      timers.add(timer);
     };
-    void refresh();
-    return () => { live = false; window.clearTimeout(timer); };
-  }, [searchRunIds,pollVersion]);
+    async function refresh(id:string, failures = 0) {
+      const previous = runCache.get(id);
+      if (previous?.settled && Date.now() - previous.at < 300_000) {
+        setSearchRuns(prev => prev[id] === previous.run ? prev : {...prev, [id]:previous.run});
+        return;
+      }
+      if (document.hidden) return;
+      const cursor = previous?.run.events.at(-1)?.id ?? 0;
+      try {
+        const data = await apiFetch<{run: Omit<SearchRun, "events">; events: RunEvent[]}>(`/api/runs/${id}/events?after_id=${cursor}`, {signal});
+        if (signal.aborted) return;
+        const run: SearchRun = { ...data.run, events: [...(previous?.run.events ?? []), ...data.events] };
+        if (!run.result?.job_ids && ["queued","running"].includes(run.status)) {
+          run.result = previous?.run.result;
+        }
+        const more = data.events.length >= 100;
+        const terminal = ["succeeded","failed","cancelled"].includes(run.status);
+        const settled = !more && terminal && (previous?.run.status === run.status ||
+          data.events.some(event => ["complete","error","cancelled"].includes(event.event_type)));
+        runCache.delete(id);
+        runCache.set(id, {run, settled, at:Date.now()});
+        if (runCache.size > 64) runCache.delete(runCache.keys().next().value!);
+        setSearchRuns(prev => ({ ...prev, [id]:run }));
+        setDisconnected(prev => prev.filter(key => key !== id));
+        if (!settled) schedule(id, more ? 0 : 3500, 0);
+      } catch {
+        if (signal.aborted) return;
+        setDisconnected(prev => prev.includes(id) ? prev : [...prev,id]);
+        if (failures < 4) schedule(id, 3500 * 2 ** failures, failures + 1);
+      }
+    }
+    ids.forEach(id => void refresh(id));
+    const resume = () => { if (!document.hidden) setPollVersion(v=>v+1); };
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      controller.abort();
+      timers.forEach(timer => window.clearTimeout(timer));
+      document.removeEventListener("visibilitychange", resume);
+    };
+  }, [searchRunIds,pollVersion,runCache]);
 
   function startNew() {
     historyRequest.current?.abort();
@@ -572,6 +621,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     active.current = null;
     setConversationId(null);
     setJobId(null);
+    following.current = true;
     setMessages([]);
     setInput("");
     setError("");
@@ -603,6 +653,9 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
         if (request.signal.aborted || active.current !== id) return;
         if (event.type === "run.linked" && event.workflow_type === "daily_pipeline" && event.run_id && event.status === "queued") {
           const runId = event.run_id;
+          const existing = runCache.get(runId);
+          if (existing) existing.settled = false;
+          setPollVersion(v=>v+1);
           setSearchRuns(prev => ({ ...prev, [runId]: { status: "queued", events: prev[runId]?.events ?? [] } }));
         }
         if (event.type === "focus" && event.job_match_id) setJobId(event.job_match_id);
@@ -672,7 +725,10 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
     <header className="chat-header">
       <div className="chat-header-actions"><button type="button" className="subtle-button" onClick={startNew}><Plus size={14}/><span>New chat</span></button><Link href="/applications" className="dark-button">Tracker <ArrowUp size={13} className="rotate-45"/></Link></div>
     </header>
-    <div className="chat-history" ref={scroll} aria-live="polite"><div className="chat-column">
+    <div className="chat-history" ref={scroll} onScroll={event=>{
+      const el = event.currentTarget;
+      following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
+    }} aria-live="polite"><div className="chat-column">
       {nextOffset != null && !loadingConversation && (
         <button type="button" className="subtle-button load-older-messages" disabled={loadingOlder || busy} onClick={() => void loadOlder()}>
           {loadingOlder ? "Loading older messages…" : "Load older messages"}
@@ -683,7 +739,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
           <span className="search-pixel-loader" aria-hidden="true">{Array.from({ length: 9 }, (_, index) => <i key={index} />)}</span>
           <span>Opening conversation…</span>
         </div>
-      ) : historyError ? (
+      ) : historyError && !messages.length ? (
         <div className="chat-welcome">
           <p role="alert">{historyError}</p>
           <button className="subtle-button" type="button" onClick={() => {
@@ -695,11 +751,11 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
       ) : messages.length === 0 ? <div className="chat-welcome"><div className="welcome-mark"><Sparkles size={17}/></div><h1>What can I help you with?</h1><p>Find jobs that fit, get your application ready, or work through what comes next.</p><div className="welcome-actions">{actions.map(({label,prompt,icon:Icon})=><button type="button" key={label} onClick={()=>void send(prompt)}><Icon size={15}/>{label}</button>)}</div></div> : messages.map((m)=><article key={m.id} className={`chat-message ${m.role}`}>
         {m.role==="user" ? <div className="user-bubble">{m.content}</div> : <div className="assistant-message">
           {m.job_match_id && jobs.find(j=>j.id===m.job_match_id) && <Link href={`/jobs/${m.job_match_id}`} className="inline-job-card"><div className="job-card-avatar">{jobs.find(j=>j.id===m.job_match_id)?.company.slice(0,1)}</div><div><strong>{jobs.find(j=>j.id===m.job_match_id)?.company}</strong><span>{jobs.find(j=>j.id===m.job_match_id)?.title}</span></div><span className="job-card-score">{jobs.find(j=>j.id===m.job_match_id)?.match_score}%</span></Link>}
-          {!m.importRunId && <AgentTrace steps={visibleActivity(m.trace)} working={busy && m===messages[messages.length-1]} />}
+          {!m.importRunId && !m.searchRunId && m.proposal?.action!=="find_jobs" && <AgentTrace steps={visibleActivity(m.trace)} working={busy && m===messages[messages.length-1]} />}
           {busy && m === messages.at(-1) && m.startedAt !== undefined && !m.content
             && !m.proposal && !m.clarification && !m.importRunId && visibleActivity(m.trace).length === 0
             && <ReplyLoading startedAt={m.startedAt} />}
-          {m.content && !m.clarification && !m.importRunId ? <div className="assistant-prose"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.proposal?.action==="find_jobs"&&m.proposal.status==="applied" ? "Search approved." : m.content}</ReactMarkdown></div> : null}
+          {m.content && !m.clarification && !m.importRunId && !(m.proposal?.action==="find_jobs" && m.proposal.status!=="pending") ? <div className="assistant-prose"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown></div> : null}
           {m.importRunId && <JobImportCard run={searchRuns[m.importRunId]} />}
           {m.clarification && <section className="approval-card copilot-clarification">
             <strong>{m.clarification.prompt}</strong>
@@ -710,13 +766,22 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
             </div>}
           </section>}
           {m.proposal?.action==="find_jobs"&&<SearchCard proposal={m.proposal} resolving={resolving===m.proposal.id} onDecision={approve=>void decide(m.proposal!,approve)} onOpenSearch={()=>{setPanelJob(null);setPanelSearch(m.proposal!.id)}}/>}
-          {resultsByMessage.has(m.id) && <SearchResults onBatch={group=>scoreBatch(resultsByMessage.get(m.id)!,group)} run={searchRuns[resultsByMessage.get(m.id)!]} onOpenJob={job=>{setJobs(items=>[job,...items.filter(item=>item.id!==job.id)]);setPanelSearch(null);setPanelJob(job.id);setJobId(job.id)}}/>}
+          {resultsByMessage.has(m.id) && <SearchResults matchCache={matchCache} onBatch={group=>scoreBatch(resultsByMessage.get(m.id)!,group)} run={searchRuns[resultsByMessage.get(m.id)!]} onOpenJob={job=>{setJobs(items=>[job,...items.filter(item=>item.id!==job.id)]);setPanelSearch(null);setPanelJob(job.id);setJobId(job.id)}}/>}
           {m.proposal&&m.proposal.action!=="find_jobs"&&<div className="approval-card"><div><span>Review this action</span><strong>{m.proposal.detail || (m.proposal.action==="set_status" ? `Move to ${m.proposal.payload.status}` : "Save application answer")}</strong></div>{m.proposal.action==="save_answer" && <p>{m.proposal.payload.answer}</p>}<div className="approval-footer">{m.outcome ? <span><Check size={14}/>{m.outcome}</span> : <><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,true)} className="dark-button">{resolving===m.proposal.id?"Saving…":"Approve"}</button><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,false)} className="subtle-button">Decline</button></>}</div></div>}
-          {m.content && !m.importRunId && <button type="button" className="copy-answer" onClick={async()=>{await navigator.clipboard.writeText(m.content);setCopied(m.id);setTimeout(()=>setCopied(null),1200)}}>{copied===m.id?<Check size={13}/>:<Copy size={13}/>} {copied===m.id?"Copied":"Copy"}</button>}
+          {m.content && !m.importRunId && !(m.proposal?.action==="find_jobs" && m.proposal.status!=="pending") && <button type="button" className="copy-answer" onClick={async()=>{await navigator.clipboard.writeText(m.content);setCopied(m.id);setTimeout(()=>setCopied(null),1200)}}>{copied===m.id?<Check size={13}/>:<Copy size={13}/>} {copied===m.id?"Copied":"Copy"}</button>}
         </div>}
       </article>)}
     </div></div>
     <div className="composer-zone"><div className="composer-column">
+      {disconnected.length > 0 && <p role="alert" className="search-flow-error">
+        Couldn’t refresh job progress. Showing the last available update.{" "}
+        <button type="button" className="subtle-button" onClick={()=>setPollVersion(v=>v+1)}>Retry</button>
+      </p>}
+
+      {historyError && messages.length>0 && <div role="alert" className="chat-error">
+        Showing cached messages. Refresh to send a reply.
+        <button type="button" onClick={()=>{setHistoryError("");setLoadingConversation(true);setHistoryAttempt(n=>n+1)}}>Retry</button>
+      </div>}
       {error && <div className="chat-error" role="alert">{error}<button type="button" aria-label="Dismiss" onClick={()=>setError("")}><X size={14}/></button></div>}
       {attachOpen && <form className="attach-popover" onSubmit={(e)=>{e.preventDefault();if(attachUrl.trim()){void send(`Import and analyze this job link for me: ${attachUrl.trim()}`);setAttachOpen(false);setAttachUrl("")}}}><input type="url" value={attachUrl} onChange={(e)=>setAttachUrl(e.target.value)} placeholder="Paste a job URL" required/><button type="submit">Import</button></form>}
       {jobId && <button className="chip" type="button" onClick={()=>setJobId(null)} title="Clear selected job">
@@ -735,6 +800,8 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory }: {
 
 function ConversationRoute() {
   const params = useSearchParams();
+  const [matchCache] = useState<MatchCache>(()=>new Map());
+  const [runCache] = useState<RunCache>(()=>new Map());
   const [history, setHistory] = useState<Record<string, CachedHistory>>({});
   const rememberHistory = useCallback((key: string, page: HistoryPage) => {
     const entry = { ...page, loadedAt: Date.now() };
@@ -748,8 +815,8 @@ function ConversationRoute() {
       Object.entries(previous).filter(([, page]) => page.conversation.id !== id),
     ));
   }, []);
-  const cached = params.has("new") || params.has("job") ? undefined : history[params.get("conversation") ?? "default"];
-  return <ChatWorkspace key={params.toString()} cached={cached} rememberHistory={rememberHistory} forgetHistory={forgetHistory} />;
+  const cached = params.has("new") ? undefined : history[params.has("job") ? "job:"+params.get("job") : params.get("conversation") ?? "default"];
+  return <ChatWorkspace key={params.toString()} runCache={runCache} matchCache={matchCache} cached={cached} rememberHistory={rememberHistory} forgetHistory={forgetHistory} />;
 }
 
 export default function CopilotPage(){return <Suspense fallback={<div className="workspace-loading">Opening conversation…</div>}><ConversationRoute/></Suspense>}

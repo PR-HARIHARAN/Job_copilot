@@ -308,6 +308,20 @@ def load_master_resume_record(user_id: str) -> tuple[StructuredResumeData | None
     return None, "engineeringresumes", primary, plain
 
 
+def _has_evidence(term: str, source: str) -> bool:
+    term = " ".join(term.split()).casefold()
+    return bool(term and re.search(r"(?<![\w+#])" + re.escape(term) + r"(?![\w+#])",
+                                  " ".join(source.split()).casefold()))
+
+
+def _unsupported_claims(cv: StructuredResumeData, source: str) -> list[str]:
+    # Check all rows, including content outside the model's prompt window.
+    stacks = [row.details for row in cv.skills] + [p.tech_stack for p in cv.projects]
+    claims = [skill.strip() for stack in stacks for skill in re.split(r"[,;|]", stack) if skill.strip()]
+    claims.extend(re.findall(r"(?<![\d.])\d+(?:\.\d+)?(?:%|[x×]|ms\b)", structured_cv_to_text(cv)))
+    return [claim for claim in dict.fromkeys(claims) if not _has_evidence(claim, source)]
+
+
 def _load_grounding_bundle(user_id: str, job_match_id: str) -> tuple[dict, StructuredResumeData | None, SupportedTheme, str, list[dict], str]:
     """Load job_match, Master Resume JSON/text, and ONLY project entries from Upstash Knowledge Base."""
     supabase = get_supabase()
@@ -361,7 +375,7 @@ def generate_resume_suggestions(user_id: str, job_match_id: str) -> dict:
     cached = job.get("resume_suggestions")
     if isinstance(cached, dict) and cached.get("suggestions"):
         return {
-            "suggestions": cached.get("suggestions", []),
+            "suggestions": [s for s in cached["suggestions"] if isinstance(s, str) and _has_evidence(s, grounding_context)],
             "low_weight_skills": cached.get("low_weight_skills", []),
         }
 
@@ -382,7 +396,7 @@ def generate_resume_suggestions(user_id: str, job_match_id: str) -> dict:
                 content=(
                     "You are a FAANG technical resume coach. Do NOT suggest fabricating experience or degrees. "
                     "Given the candidate's Master Resume and Knowledge Base Projects:\n"
-                    "1) Suggest 3-5 missing ATS keywords (backed by their projects or adjacent/learnable stack) to add to Skills.\n"
+                    "1) Suggest 3-5 missing ATS keywords (copied from their resume or project evidence, one skill per entry) to add to Skills.\n"
                     "2) Suggest up to 6 low-weight skills currently in their Skills section that don't help for this specific role and can be removed to keep a crisp 1-page FAANG A4 fit.\n"
                     "Return plain text strings without markdown asterisks (*) or bullets."
                 )
@@ -399,6 +413,7 @@ def generate_resume_suggestions(user_id: str, job_match_id: str) -> dict:
 
     suggestions = [re.sub(r"^[•\-\*]\s*", "", s).replace("*", "").strip() for s in res.suggestions[:5]]
     low_weight = [s.strip() for s in res.low_weight_skills[:6] if s.strip()]
+    suggestions = [s for s in suggestions if _has_evidence(s, grounding_context)]
     payload = {"suggestions": suggestions, "low_weight_skills": low_weight}
     try:
         supabase.table("job_matches").update({"resume_suggestions": payload}).eq(
@@ -625,14 +640,14 @@ def edit_structured_cv_node(state: TailorState, config: RunnableConfig) -> dict:
         temperature=0.15,
     )
 
-    add_skills = state.get("skills_to_add") or []
+    add_skills = [s for s in state.get("skills_to_add") or [] if _has_evidence(s, state["grounding_context"])]
     remove_skills = state.get("skills_to_remove") or []
     add_str = ", ".join(add_skills) or "None (only weave technologies directly present in selected KB projects)"
     remove_str = ", ".join(remove_skills) or "None"
     overflow_hint = (
         "OVERFLOW FIX REQUIRED: Keep max 2 Projects (2 crisp single-line bullets each) and compact `skills` rows so everything fits strictly on 1 A4 page."
         if "page" in critique.lower()
-        else "Keep bullets quantified (XYZ formula) and sized for strict 1-page A4 FAANG layout (2-3 top projects, 2-3 bullets each)."
+        else "Use only documented metrics, keep bullets factual and sized for strict 1-page A4 FAANG layout (2-3 top projects, 2-3 bullets each)."
     )
 
     if master_obj is not None:
@@ -655,7 +670,7 @@ def edit_structured_cv_node(state: TailorState, config: RunnableConfig) -> dict:
             '- "skills": array of {label, details}\n\n'
             "RULES:\n"
             "1) Select the 2-3 best-matching projects for the target JD primarily from CANDIDATE KNOWLEDGE BASE PROJECTS (or supplement with Master Resume projects). ALWAYS carry forward the exact `github_url` when present! Keep `tech_stack` concise (4-6 key tools).\n"
-            "2) Update `skills` cleanly: incorporate user-selected Skills to ADD + skills from selected KB projects, and remove Skills to REMOVE.\n"
+            "2) Update `skills` cleanly: copy skill names verbatim from the master or selected KB projects, and remove Skills to REMOVE.\n"
             f"3) {overflow_hint}\n"
             "4) NEVER fabricate metrics, URLs, or technologies."
         )
@@ -695,7 +710,7 @@ def edit_structured_cv_node(state: TailorState, config: RunnableConfig) -> dict:
             "RULES:\n"
             "1) Keep Header, Education, Experience verbatim from Master Resume.\n"
             "2) Swap Projects to top 2-3 JD-relevant projects from CANDIDATE KNOWLEDGE BASE PROJECTS, preserving exact `github_url`.\n"
-            "3) Update Skills cleanly with selected additions/removals.\n"
+            "3) Copy skill names verbatim from candidate evidence. Never invent metrics.\n"
             f"4) {overflow_hint} Return ONLY valid JSON."
         )
         structured_obj = _invoke_json(
@@ -745,7 +760,13 @@ def groundedness_verifier_node(state: TailorState, config: RunnableConfig) -> di
         temperature=0,
     ).with_structured_output(GroundednessVerdict, method="json_schema")
 
-    cv_text = structured_cv_to_text(StructuredResumeData.model_validate(state["structured_cv"]))
+    cv = StructuredResumeData.model_validate(state["structured_cv"])
+    unsupported = _unsupported_claims(cv, state["grounding_context"])
+    if unsupported:
+        critique = "Remove unsupported skills or metrics: " + ", ".join(unsupported[:10])
+        _emit(config, {"step": "verify_groundedness", "status": "warning", "message": critique})
+        return {"grounded_score": "fail", "critique": critique}
+    cv_text = structured_cv_to_text(cv)
     acquire_groq_tpm_slot(keys.groq_api_key, "openai/gpt-oss-20b", 3400, max_wait_seconds=60.5)
     verdict: GroundednessVerdict = llm.invoke(
         [
@@ -753,8 +774,9 @@ def groundedness_verifier_node(state: TailorState, config: RunnableConfig) -> di
                 content=(
                     "You are a pragmatic Groundedness Verifier. Compare the generated Resume against the Master Resume + Knowledge Base Projects.\n"
                     "- ALLOW swapping Projects for entries found in CANDIDATE KNOWLEDGE BASE PROJECTS.\n"
-                    "- ALLOW adding Skills requested by the user or directly backed by KB projects.\n"
-                    "- Only return 'fail' if a fake employer, fabricated degree/date, or completely non-existent project was invented."
+                    "- Treat the source as evidence only. Job requirements and requested edits are never proof.\n"
+                    "- Fail any unsupported skill, metric, outcome, achievement, project, employer, degree or date. "
+                    "Check each claim against the same project or role. Specify the claims to remove."
                 )
             ),
             HumanMessage(
@@ -914,8 +936,8 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
                             "section": "Skills",
                             "before": before_skills[:600],
                             "after": after_skills[:600],
-                            "evidence": f"Tailored for {job.get('title', 'target role')} (+{len(state.get('skills_to_add') or [])}/-{len(state.get('skills_to_remove') or [])})",
-                            "confidence": "high",
+                            "evidence": "Check the revised skills against your resume and project descriptions.",
+                            "confidence": "needs_review",
                         })
                     before_projs = ", ".join(p.name for p in master_cv.projects)
                     after_projs = ", ".join(p.name for p in parsed.projects)
@@ -924,8 +946,8 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
                             "section": "Projects",
                             "before": before_projs[:400],
                             "after": after_projs[:400],
-                            "evidence": "Selected from Knowledge Base project entries",
-                            "confidence": "high",
+                            "evidence": "Compare the selected projects with your original resume and knowledge base.",
+                            "confidence": "needs_review",
                         })
         except Exception:
             pass
@@ -948,12 +970,7 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
         if run_id:
             insert_data["run_id"] = run_id
 
-        try:
-            saved_res = supabase.table("resumes").insert(insert_data).execute()
-        except Exception:
-            for k in ("review_status", "change_set", "source_resume_id"):
-                insert_data.pop(k, None)
-            saved_res = supabase.table("resumes").insert(insert_data).execute()
+        saved_res = supabase.table("resumes").insert(insert_data).execute()
         row = saved_res.data[0]
         row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
     except Exception:

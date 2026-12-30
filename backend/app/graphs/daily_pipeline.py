@@ -3,6 +3,8 @@ import logging
 import math
 import re
 import uuid
+
+import httpx
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -944,16 +946,12 @@ _TRIVIAL_FIELD_RE = re.compile(
     r"visa\s*sponsorship|require\s*sponsorship)\b",
     re.I,
 )
-_Q_STOPWORDS = {
-    "what", "when", "where", "which", "whom", "whose", "why", "how", "with", "that",
-    "this", "from", "have", "your", "about", "there", "their", "would", "could",
-    "should", "please", "share", "tell", "describe", "explain", "give", "role",
-    "company", "position", "work", "worked", "working", "experience", "project",
-}
+def _question_key(text: str) -> str:
+    return " ".join(text.casefold().split()).strip(" *?:")
 
 
 class _ApplicationFormParser(HTMLParser):
-    """Read public textarea labels without executing scripts or submitting a form."""
+    """Read public text field labels without executing scripts or submitting a form."""
 
     def __init__(self):
         super().__init__()
@@ -967,7 +965,7 @@ class _ApplicationFormParser(HTMLParser):
         if tag == "label":
             self.label = (values.get("for") or "", [])
             self.wrapped_label = False
-        elif tag == "textarea" and "hidden" not in values and "disabled" not in values:
+        elif (tag == "textarea" or (tag == "input" and values.get("type", "text").lower() == "text")) and "hidden" not in values and "disabled" not in values:
             self.fields.append((values.get("id") or "", values.get("aria-label") or ""))
             self.wrapped_label = self.label is not None
 
@@ -988,7 +986,7 @@ class _ApplicationFormParser(HTMLParser):
 
     def questions(self) -> list[str]:
         labels = (label or self.labels.get(target, "") for target, label in self.fields)
-        return list(dict.fromkeys(label for label in labels if label and not _TRIVIAL_FIELD_RE.fullmatch(label)))[:12]
+        return list(dict.fromkeys(label for label in labels if label and not _TRIVIAL_FIELD_RE.search(label)))[:12]
 
 
 def _filter_grounded_questions(
@@ -997,7 +995,7 @@ def _filter_grounded_questions(
     jd_markdown: str,
 ) -> list[tuple[str, str]]:
     """Drop fabricated questions and trivial personal/contact form fields."""
-    jd_lower = (jd_markdown or "").lower()
+    jd_lower = _question_key(jd_markdown or "")
     if not jd_lower:
         return []
 
@@ -1007,22 +1005,15 @@ def _filter_grounded_questions(
         q = (raw_q or "").strip()
         if len(q) < 8:
             continue
-        q_norm = re.sub(r"\s+", " ", q.lower())
+        q_norm = _question_key(q)
         if q_norm in seen_q:
             continue
-        if _TRIVIAL_FIELD_RE.fullmatch(q.rstrip(" *?:")):
+        if _TRIVIAL_FIELD_RE.search(q.rstrip(" *?:")):
             continue
 
-        # Grounding check: meaningful words from the question must appear in the extracted JD/form text
-        tokens = [
-            w for w in re.findall(r"[a-z0-9]{4,}", q_norm)
-            if w not in _Q_STOPWORDS
-        ]
-        if tokens:
-            hits = sum(1 for t in tokens if t in jd_lower)
-            if hits / len(tokens) < 0.5:
-                logger.info("Dropped ungrounded/fabricated question: %s", q)
-                continue
+        # Require a contiguous source label. Shared keywords alone can invent a question.
+        if not q_norm or not re.search(r"(?<!\w)" + re.escape(q_norm) + r"(?!\w)", jd_lower):
+            continue
 
         seen_q.add(q_norm)
         draft = (drafts[idx] if idx < len(drafts) else "") or ""
@@ -1273,26 +1264,15 @@ def analyze_and_draft(state: PipelineState, config: RunnableConfig) -> dict:
 
             existing_questions: set[str] = set()
             if grounded_pairs:
-                try:
-                    ans_rows = (
-                        supabase.table("application_answers")
-                        .select("question")
-                        .eq("job_match_id", job_match_id)
-                        .eq("user_id", user_id)
-                        .execute()
-                        .data
-                        or []
-                    )
-                    existing_questions = {
-                        re.sub(r"\s+", " ", (r.get("question") or "").strip().lower())
-                        for r in ans_rows
-                        if isinstance(r, dict)
-                    }
-                except Exception:
-                    existing_questions = set()
+                ans_rows = (
+                    supabase.table("application_answers").select("question")
+                    .eq("job_match_id", job_match_id).eq("user_id", user_id)
+                    .execute().data or []
+                )
+                existing_questions = {_question_key(r.get("question") or "") for r in ans_rows}
 
             for question, draft in grounded_pairs:
-                q_norm = re.sub(r"\s+", " ", question.strip().lower())
+                q_norm = _question_key(question)
                 if q_norm in existing_questions:
                     continue
                 answer_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"answer:{user_id}:{job_match_id}:{q_norm}"))
@@ -1368,6 +1348,7 @@ def send_digest_email_node(state: PipelineState, config: RunnableConfig) -> dict
     run_id = state.get("run_id") or cfg_extra.get("run_id")
     idempotency_key = (state.get("idempotency_key") or cfg_extra.get("idempotency_key") or "").strip()
 
+    retry_delivery = False
     status = "skipped_no_jobs"
     if analyzed:
         already_sent = False
@@ -1385,8 +1366,8 @@ def send_digest_email_node(state: PipelineState, config: RunnableConfig) -> dict
                     or []
                 )
                 already_sent = bool(prev_sent)
-            except Exception:
-                already_sent = False
+            except Exception as exc:
+                raise RuntimeError("Could not verify prior digest delivery.") from exc
 
         if already_sent:
             status = "already_sent"
@@ -1405,8 +1386,15 @@ def send_digest_email_node(state: PipelineState, config: RunnableConfig) -> dict
                     idempotency_key=f"digest/{run_id}" if run_id else "",
                 )
             except Exception as exc:
-                logger.error("Failed to send digest email: %s", exc)
-                status = f"error: {exc}"
+                # Only Resend has an idempotency key. A lost SMTP acknowledgement
+                # is ambiguous, so never automatically resend it.
+                retry_delivery = bool(run_id) and (
+                    isinstance(exc, httpx.TransportError) or
+                    (isinstance(exc, httpx.HTTPStatusError) and
+                     (exc.response.status_code in (408, 429) or exc.response.status_code >= 500))
+                )
+                logger.error("Digest delivery failed (%s)", type(exc).__name__)
+                status = "error"
 
     if status != "already_sent":
         log_row = {
@@ -1422,6 +1410,13 @@ def send_digest_email_node(state: PipelineState, config: RunnableConfig) -> dict
             supabase.table("digest_logs").insert(log_row).execute()
         except Exception as exc:
             logger.error("Failed to log digest run: %s", exc)
+
+    if status.startswith("error"):
+        message = "Jobs saved, but email delivery failed."
+        _emit(config, {"step": "email", "status": "error", "message": message})
+        if retry_delivery:
+            raise RuntimeError(message)
+        raise ValueError(message)
 
     _emit(config, {
         "step": "email",

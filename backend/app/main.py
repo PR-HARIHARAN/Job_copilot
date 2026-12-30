@@ -1070,6 +1070,16 @@ def queue_application_answer_drafts(
     url = job[0]["url"]
     if source_only(job[0]) or not url.startswith(("http://", "https://")):
         return {"run": None}
+    # An explicit retry has its own idempotency key. Reopen the latest attempt
+    # rather than returning an obsolete first failure after a successful retry.
+    if not retry:
+        latest = (get_supabase().table("workflow_runs").select("id,status,error")
+                  .eq("user_id", user_id).eq("workflow_type", "manual_job")
+                  .eq("active_dedup_key", f"application-answers:{job_id}")
+                  .neq("status", "cancelled").order("created_at", desc=True)
+                  .limit(1).execute().data or [])
+        if latest:
+            return {"run": latest[0], "cached": latest[0]["status"] == "succeeded"}
     run, created = enqueue_or_get_run(
         user_id=user_id,
         workflow_type="manual_job",
@@ -1980,7 +1990,7 @@ def get_resume_changes(resume_id: str, user_id: str = Depends(get_current_user_i
     db = get_supabase()
     rows = (
         db.table("resumes")
-        .select("id,user_id,job_match_id,name,extracted_text,pdf_storage_path,latex_content,created_at")
+        .select("id,user_id,job_match_id,name,extracted_text,pdf_storage_path,latex_content,created_at,source_resume_id,review_status,change_set,approved_at")
         .eq("id", resume_id)
         .eq("user_id", user_id)
         .limit(1)
@@ -1991,22 +2001,6 @@ def get_resume_changes(resume_id: str, user_id: str = Depends(get_current_user_i
     if not rows:
         raise HTTPException(status_code=404, detail="Resume version not found.")
     tailored = rows[0]
-    try:
-        meta = (
-            db.table("resumes")
-            .select("source_resume_id,review_status,change_set,approved_at")
-            .eq("id", resume_id)
-            .eq("user_id", user_id)
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
-        if meta:
-            tailored.update(meta[0])
-    except Exception:
-        pass
-
     original = None
     src_id = tailored.get("source_resume_id")
     if src_id:
@@ -2030,7 +2024,7 @@ def get_resume_changes(resume_id: str, user_id: str = Depends(get_current_user_i
         "resume": tailored,
         "original": original,
         "change_set": tailored.get("change_set") or [],
-        "review_status": tailored.get("review_status") or "approved",
+        "review_status": tailored.get("review_status") or "needs_review",
     }
 
 
@@ -2120,11 +2114,12 @@ def create_or_refresh_application_packet(
         for a in answers
     ]
     dest_url = ((payload.destination_url if payload else None) or job.get("url") or "").strip()
-    if dest_url:
-        try:
-            dest_url = validate_public_web_url(dest_url)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not dest_url or dest_url.startswith("manual://"):
+        raise HTTPException(status_code=400, detail="Enter a public application link for this pasted job.")
+    try:
+        dest_url = validate_public_web_url(dest_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     hash_input = json.dumps(
         {"resume_id": resume_id, "resume_updated_at": resume["updated_at"], "answers": snapshot, "destination_url": dest_url},

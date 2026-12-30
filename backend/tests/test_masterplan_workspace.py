@@ -229,7 +229,13 @@ def test_resume_review_and_application_packet_lifecycle():
             assert rev.status_code == 200
             assert rev.json()["resume"]["review_status"] == "approved"
 
-            pkt = client.post(f"/api/jobs/{job_id}/application-packet", json={})
+            destination = job_row["url"]
+            job_row["url"] = "manual://u-pkt/pasted"
+            missing = client.post(f"/api/jobs/{job_id}/application-packet", json={})
+            assert missing.status_code == 400 and not packet_store
+            pkt = client.post(f"/api/jobs/{job_id}/application-packet", json={"destination_url": destination})
+            assert pkt.json()["packet"]["destination_url"] == destination
+            assert pkt.json()["packet"]["posting_url"] == job_row["url"]
             assert pkt.status_code == 200
             assert len(pkt.json()["packet"]["packet_hash"]) == 64
 

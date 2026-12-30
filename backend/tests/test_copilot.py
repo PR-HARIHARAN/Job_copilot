@@ -272,7 +272,7 @@ def test_stream_copilot_persists_non_null_activity_for_both_turns(message, inten
         tables["resumes"].select.assert_not_called()
 
 
-@pytest.mark.parametrize(("message", "intent"), [("Hi!", "greeting"), ("I could use some help", "help")])
+@pytest.mark.parametrize(("message", "intent"), [("Greetings, JobCopilot!", "greeting"), ("I could use some help", "help")])
 def test_model_tool_routes_openers_to_text_only(message, intent):
     from app.graphs import copilot
 
@@ -424,3 +424,17 @@ def test_search_location_override_is_run_local(locations, expected):
     assert table.insert.call_args.args[0]["payload"]["preferred_locations"] == expected
     assert profile["preferred_locations"] == ["Bangalore"]
     table.update.assert_not_called()
+
+
+@pytest.mark.parametrize("message", ["Hi!", "  Hello 👋", "Good morning."])
+def test_standalone_greeting_is_local(message):
+    from app.graphs import copilot
+
+    with patch.object(copilot, "get_supabase") as db, patch.object(copilot, "get_effective_keys") as keys:
+        result = copilot.copilot_graph.invoke({"message": message, "user_id": "u", "conversation_id": "chat"})
+    assert result["result"] == "Hi! How can I help?"
+    db.assert_not_called()
+    keys.assert_not_called()
+    assert copilot._entry_step(copilot.CopilotState(
+        message=message + " find jobs", user_id="u", conversation_id="chat"
+    )) == "candidates"

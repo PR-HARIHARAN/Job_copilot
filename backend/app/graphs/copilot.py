@@ -655,6 +655,12 @@ def after_context(state: CopilotState) -> str:
     return "asked" if state.clarification else "ready"
 
 
+def _entry_step(state: CopilotState) -> str:
+    if re.fullmatch(r"(?:hi|hey|hello|good (?:morning|afternoon|evening))[.!?,\s👋]*", state.message.strip(), re.I):
+        return "salutation"
+    return "candidates"
+
+
 def build_copilot_graph():
     graph = StateGraph(CopilotState)
     graph.add_node("candidates", load_candidates)
@@ -666,7 +672,9 @@ def build_copilot_graph():
     graph.add_node("greet", greet)
     graph.add_node("review_tasks", review_tasks)
     graph.add_node("continue_search", continue_search)
-    graph.add_edge(START, "candidates")
+    graph.add_node("salutation", lambda state: {"decision": Decision(intent="greeting")})
+    graph.add_conditional_edges(START, _entry_step, ["salutation", "candidates"])
+    graph.add_edge("salutation", "greet")
     graph.add_edge("candidates", "route")
     graph.add_conditional_edges(
         "route",

@@ -498,7 +498,8 @@ def test_idempotent_digest_email_is_scoped_to_user_and_day(rest_db):
           patch.object(daily_pipeline, "get_effective_keys"),
           patch.object(daily_pipeline, "send_daily_digest_email",
                        side_effect=["error", "sent_resend", "sent_resend", "sent_resend"]) as send):
-        assert deliver("anna", "2026-12-18") == "error"
+        with pytest.raises(ValueError, match="delivery failed"):
+            deliver("anna", "2026-12-18")
         assert deliver("anna", "2026-12-18") == "sent_resend"
         assert deliver("anna", "2026-12-18") == "already_sent"
         assert deliver("ben", "2026-12-18") == "sent_resend"
@@ -531,11 +532,14 @@ def test_job_answer_retry_preserves_reviewed_text(rest_db):
         assert saved["user_id"] == "owner" and saved["job_match_id"] == "job"
         assert saved["question"] == question and saved["draft_answer"] == "Draft"
         saved["final_answer"] = "Human revision"
-        analysis.extracted_questions = ["DESCRIBE  your search project?"]
+        state["jobs_to_analyze"][0]["jd_markdown"] += "\nWhy this team?"
+        analysis.extracted_questions = ["DESCRIBE  your search project:*", "Why this team?"]
+        analysis.draft_answers = ["Overwrite", "Second draft"]
         daily_pipeline.analyze_and_draft(state, {})
-    assert len(rest_db.rows["application_answers"]) == 1
+    assert len(rest_db.rows["application_answers"]) == 2
     assert saved["final_answer"] == "Human revision"
-    assert len([req for req in rest_db.requests if req.method == "POST"]) == 1
+    assert rest_db.rows["application_answers"][1]["draft_answer"] == "Second draft"
+    assert len([req for req in rest_db.requests if req.method == "POST"]) == 2
 
 
 def test_github_vector_ids_are_stable_per_owner_and_repository():
@@ -849,3 +853,34 @@ def test_partial_search_recovers_only_selected_batch_without_another_search():
         assert sorted(row["result"]["job_ids"]) == list("0123456")
         assert "_scoring_checkpoint" not in row["result"]
         tavily.assert_not_called()
+
+
+def test_transient_digest_failure_retries_only_delivery():
+    import httpx
+    from app.graphs import daily_pipeline as pipeline
+    from app.services.search_checkpoint import encode_checkpoint
+
+    db = _InMemoryDurableDB()
+    profile = {"user_id": "owner", "email": "owner@example.org"}
+    db.profiles = [profile]
+    with (patch.object(run_manager, "get_supabase", return_value=db),
+          patch.object(pipeline, "get_supabase") as storage,
+          patch("app.services.user_keys.get_effective_keys"),
+          patch.object(pipeline, "TavilyClient") as tavily,
+          patch.object(pipeline, "_analyze_with_recovery") as score,
+          patch.object(pipeline, "send_daily_digest_email",
+                       side_effect=[httpx.ReadTimeout("timeout"), "sent_resend"]) as send):
+        lookup = storage.return_value.table.return_value.select.return_value.eq.return_value.eq.return_value
+        lookup.like.return_value.limit.return_value.execute.return_value.data = []
+        run, _ = enqueue_or_get_run(user_id="owner", workflow_type="daily_pipeline", max_attempts=2)
+        row = db.runs[run["id"]]
+        row["result"] = encode_checkpoint(row, "send_digest_email", {
+            "user_profile": profile, "analyzed_jobs": [{"id": "one", "title": "Engineer"}],
+        })
+        execute_claimed_run(run_manager.claim_next_run("first"), "first")
+        assert row["status"] == "queued" and "_search_checkpoint" in row["result"]
+        execute_claimed_run(run_manager.claim_next_run("second"), "second")
+        assert row["status"] == "succeeded" and row["result"]["email_status"] == "sent_resend"
+        assert [call.kwargs["idempotency_key"] for call in send.call_args_list] == ["digest/" + row["id"]] * 2
+        tavily.assert_not_called()
+        score.assert_not_called()
