@@ -32,6 +32,27 @@ def test_health():
     assert res.json() == {"status": "ok"}
 
 
+def test_graph_readiness_is_offline_and_reports_deployed_revision(monkeypatch):
+    from app.graphs import copilot, daily_pipeline, health
+
+    monkeypatch.setenv("RENDER_GIT_COMMIT", "1234567890abcdef")
+    health.check_graphs.cache_clear()
+    with (patch.object(copilot, "get_supabase") as conversations,
+          patch.object(copilot, "get_effective_keys") as router,
+          patch.object(daily_pipeline, "get_supabase") as storage,
+          patch.object(daily_pipeline, "send_daily_digest_email") as email,
+          patch.object(daily_pipeline, "TavilyClient") as search):
+        res = client.get("/health/graphs")
+        assert res.status_code == 200
+        assert res.json() == {"status": "ok", "revision": "1234567890ab"}
+        assert res.headers["cache-control"] == "no-store"
+        for service in (conversations, router, storage, email, search):
+            service.assert_not_called()
+    with patch.object(health, "check_graphs", side_effect=RuntimeError("internal details")):
+        failed = client.get("/health/graphs")
+        assert failed.status_code == 503 and "internal details" not in failed.text
+
+
 def test_cron_requires_secret():
     res = client.post("/api/cron/daily-digest")
     assert res.status_code == 401

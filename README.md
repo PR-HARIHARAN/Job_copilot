@@ -33,34 +33,46 @@
 ## System Architecture & LangGraph Workflows
 
 ```mermaid
-flowchart LR
-    User["Job seeker"] --> Chat["Copilot chat"]
-    Chat --> Route["LangGraph + Groq routing"]
-    Route --> Reply["Reply or ask for missing information"]
-    Route --> Review["Review search preferences"]
-    Review -->|Approved| Run["Durable discovery run"]
-    Cron["GitHub Actions schedule"] --> Run
-    Run --> Sources["Tavily and optional Apify channels"]
-    Sources --> Checks["Extract, verify, deduplicate, and score"]
-    Checks --> Jobs[("Supabase job matches")]
-    Checks --> Digest["Resend or Gmail SMTP digest"]
-    Jobs --> Cards["Copilot result cards and Jobs list"]
-    Cards --> Workspace["Job workspace and resume tailoring"]
-    GitHub["Selected GitHub repositories"] --> KB["Knowledge library"]
-    KB --> Route
-    KB --> Checks
-    KB --> Workspace
+flowchart TD
+    Chat["Copilot chat"] -->|Greeting| Reply["Local reply"]
+    Chat --> History["Restore conversation and latest search"]
+    History -->|Direct follow-up| Previous["Show or resume the approved run"]
+    History -->|Other requests| Route["Route by intent"]
+    Route -->|Search follow-up| Previous
+    Route -->|New search| Review["Review preferences"]
+    Route -->|Other tasks| Workspace["Answer or prepare a workspace action"]
+    Review -->|Approved| Plan["Plan the search"]
+    Cron["Daily schedule"] --> Plan
+    Plan --> Discover["Discover and classify sources"]
+    Discover --> Extract["Extract individual openings"]
+    Extract --> Check["Validate links, deduplicate and check eligibility"]
+    Check -->|No eligible jobs and reserve available| Reserve["Extract reserve links once"]
+    Reserve --> Check
+    Check -->|Excluded or uncertain| Cards["Review cards with reasons"]
+    Check -->|Eligible| Rank["Rank and select up to five"]
+    Rank --> Score["Score one opening and draft answers"]
+    Rank -->|Over budget| Backlog["Deferred batch"]
+    Backlog -->|On request| Score
+    Score -->|Capacity limit| Wait["Save progress and release the worker"]
+    Wait -->|Retry when due| Score
+    Score -->|Prepared| Save["Save match and answers"]
+    Save -->|More openings| Score
+    Save -->|Batch finished| Publish["Publish saved matches"]
+    Publish -->|Interactive| Cards
+    Publish -->|Scheduled| Digest["Deliver the digest"]
 ```
 
 ### 1. Interactive Copilot
 
-The [Copilot graph](backend/app/graphs/copilot.py) uses a [Pydantic shared state](backend/app/graphs/copilot_state.py) and Groq tool routing for conversation, job search, resume help, and workspace actions. It can ask for information or pause for approval. Messages are persisted, and the chat loads recent history first with older pages available on demand.
+The [Copilot graph](backend/app/graphs/copilot.py) answers standalone greetings locally. It resolves a direct reply like “continue” against the latest search card in the same conversation, even when Groq is unavailable. For other messages, the router uses recent conversation history, the latest search status and owned applications to distinguish a follow-up from a new request. A new interactive search requires approval. A failed search can resume only from a saved checkpoint for that user and proposal.
 
 ### 2. Scheduled Discovery and Manual Imports
 
-The [daily pipeline](backend/app/graphs/daily_pipeline.py) plans queries from the user's profile, searches Tavily and optionally Apify's LinkedIn and X channels, extracts job descriptions, and filters or scores the results. The pipeline uses the Tavily key saved for that user. Copilot reports whether Tavily was skipped, failed, or returned potential postings.
+The [daily graph](backend/app/graphs/daily_pipeline.py) searches the web with Tavily and can also search LinkedIn and X through Apify. It links social posts to application pages and extracts individual openings. A screening subgraph rejects duplicate and incomplete listings before model calls. If the first batch has no eligible postings, it can check up to four reserve links from the same search. Interactive results include explanations for excluded postings.
 
-The same module implements manual opportunity analysis. **Add job** accepts a link or pasted description. Search runs retain their saved results and activity, and new matches can preserve a social post link alongside its destination application URL.
+The worker scores up to five ranked openings per batch. It saves an [encrypted checkpoint](backend/app/services/search_checkpoint.py) between scoring and writing each match, so a database retry can reuse the score and draft answers. **Add job** uses the same scoring and saving nodes for a link or pasted description. Scheduled runs publish saved job IDs before email delivery. Scoring a deferred batch leaves the original digest delivery status intact.
+
+`GET /health/graphs` exercises greeting, screening and publication with synthetic inputs once per backend process. It returns the revision on Render and HTTP 503 if a check fails. It does not call providers or check their credentials.
 
 ### 3. Job-Specific Resume Tailoring
 

@@ -75,7 +75,8 @@ def test_graph_separates_employers_before_screening(monkeypatch):
         {"post_url": source, "text": text, "apply_urls": ["https://lnkd.in/test", "https://lnkd.in/karya"]}
     ])
     state = {"user_profile": {"user_id": "test"}, "channels": ["linkedin"], "social_queries": ["intern"]}
-    state.update(pipeline.discover_jobs(state, {}))
+    state.update(pipeline.discover_sources(state, {}))
+    state.update(pipeline.classify_sources(state, {}))
     jobs = pipeline.extract_jds(state, {})["extracted_jobs"]
     assert len(jobs) == 2
     karya = next(job for job in jobs if "Karya" in job["jd_markdown"])

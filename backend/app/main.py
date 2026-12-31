@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import secrets
 import threading
@@ -321,6 +322,19 @@ def _durable_sse_response(run_id: str, user_id: str, after_id: int = 0) -> Strea
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
     return {"status": "ok"}
+
+
+@app.get("/health/graphs")
+def graph_health(response: Response):
+    from app.graphs.health import check_graphs
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        check_graphs()
+    except Exception:
+        logger.exception("Graph readiness check failed")
+        raise HTTPException(status_code=503, detail="Graph check failed") from None
+    return {"status": "ok", "revision": os.getenv("RENDER_GIT_COMMIT", "local")[:12]}
 
 
 # --- Durable Workflow Runs & Cron ---

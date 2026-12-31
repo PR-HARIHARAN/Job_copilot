@@ -7,7 +7,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.graphs.copilot import CopilotState, Decision, next_step, propose, resolve_target
-from app.graphs.daily_pipeline import discover_jobs
+from app.graphs.daily_pipeline import discover_sources
 
 
 @pytest.mark.parametrize("partial", [True, False])
@@ -80,7 +80,7 @@ def test_discovery_reports_whether_tavily_was_used(key):
         db.return_value.table.return_value.select.return_value.eq.return_value.execute.return_value.data = []
         tavily.return_value.search.return_value = {"results": []}
         events = []
-        discover_jobs(
+        discover_sources(
             {"user_profile": {"user_id": "owner", "target_roles": ["AI Engineer"]}, "channels": ["tavily"], "search_queries": ["software jobs"]},
             {"configurable": {"emit": events.append}},
         )
@@ -437,4 +437,4 @@ def test_standalone_greeting_is_local(message):
     keys.assert_not_called()
     assert copilot._entry_step(copilot.CopilotState(
         message=message + " find jobs", user_id="u", conversation_id="chat"
-    )) == "candidates"
+    )) == "restore_conversation"

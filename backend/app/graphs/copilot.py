@@ -136,21 +136,10 @@ def _recent_search(db, state: CopilotState, history: list[dict]) -> ChatSearch |
     return None
 
 
-def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
-    timer = NodeTimer("copilot", "candidates", state.user_id)
-    writer({"type": "node", "node": "candidates", "status": "running", "detail": "Finding relevant applications"})
+def restore_conversation(state: CopilotState) -> dict:
+    """Resolve a follow-up against this conversation before looking up applications."""
     db = get_supabase()
     uid = state.user_id
-    writer({"type": "tool", "tool": "jobs", "status": "running", "detail": "Reading your recent applications"})
-    jobs = (db.table("job_matches").select("id,company,title,status,match_score")
-            .eq("user_id", uid).order("created_at", desc=True).limit(30).execute().data or [])
-    hint = state.job_hint_id
-    if hint and not any(job["id"] == hint for job in jobs):
-        extra = (db.table("job_matches").select("id,company,title,status,match_score")
-                 .eq("user_id", uid).eq("id", hint).limit(1).execute().data or [])
-        jobs.extend(extra)
-    if hint:
-        jobs.sort(key=lambda job: job["id"] != hint)
     prior = (db.table("copilot_messages").select("role,content,job_match_id,artifact_refs,proposal_id")
              .eq("user_id", uid).eq("conversation_id", state.conversation_id)
              .order("created_at", desc=True).order("sequence", desc=True).order("id", desc=True)
@@ -166,10 +155,39 @@ def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
         }
         for row in prior
     ]
+    restored = {"recent_history": list(reversed(prior)), "recent_search": search}
+    # A direct reply to a search card must still work while the router itself is rate limited.
+    if search and search.immediate and re.fullmatch(
+        r"(?:please\s+)?(?:continue|resume|retry|try again|carry on|keep going)"
+        r"(?:\s+(?:(?:the|that|my) )?(?:previous )?search)?(?:\s+please)?[.!?]*", state.message.strip(), re.I,
+    ):
+        restored.update(decision=Decision(intent="continue_search"), job_match_id=None)
+    return restored
+
+
+def after_conversation(state: CopilotState) -> str:
+    return "continue_search" if state.decision and state.decision.intent == "continue_search" else "candidates"
+
+
+def load_candidates(state: CopilotState, writer: StreamWriter) -> dict:
+    timer = NodeTimer("copilot", "candidates", state.user_id)
+    writer({"type": "node", "node": "candidates", "status": "running", "detail": "Finding relevant applications"})
+    db = get_supabase()
+    uid = state.user_id
+    writer({"type": "tool", "tool": "jobs", "status": "running", "detail": "Reading your recent applications"})
+    jobs = (db.table("job_matches").select("id,company,title,status,match_score")
+            .eq("user_id", uid).order("created_at", desc=True).limit(30).execute().data or [])
+    hint = state.job_hint_id
+    if hint and not any(job["id"] == hint for job in jobs):
+        extra = (db.table("job_matches").select("id,company,title,status,match_score")
+                 .eq("user_id", uid).eq("id", hint).limit(1).execute().data or [])
+        jobs.extend(extra)
+    if hint:
+        jobs.sort(key=lambda job: job["id"] != hint)
     writer({"type": "tool", "tool": "jobs", "status": "done", "detail": f"Found {len(jobs)} applications"})
     writer({"type": "node", "node": "candidates", "status": "done", "detail": "Application context ready"})
     timer.finish("ok")
-    return {"candidate_jobs": jobs, "recent_history": list(reversed(prior)), "recent_search": search}
+    return {"candidate_jobs": jobs}
 
 
 def resolve_target(decision: Decision, candidates: list[dict]) -> str | None:
@@ -184,14 +202,6 @@ def route_request(state: CopilotState, writer: StreamWriter) -> dict:
     writer({"type": "node", "node": "route", "status": "running", "detail": "Understanding request"})
     hint_id = state.job_hint_id
     candidates = state.candidate_jobs
-    # A direct reply to a search card must still work while the router itself is rate limited.
-    if state.recent_search and state.recent_search.immediate and re.fullmatch(
-        r"(?:please\s+)?(?:continue|resume|retry|try again|carry on|keep going)"
-        r"(?:\s+(?:(?:the|that|my) )?(?:previous )?search)?(?:\s+please)?[.!?]*", state.message.strip(), re.I,
-    ):
-        writer({"type": "node", "node": "route", "status": "done", "detail": "Using the previous search"})
-        timer.finish("ok")
-        return {"decision": Decision(intent="continue_search"), "job_match_id": None}
     keys = get_effective_keys(state.user_id)
     if not keys.groq_api_key:
         timer.finish("error")
@@ -658,11 +668,12 @@ def after_context(state: CopilotState) -> str:
 def _entry_step(state: CopilotState) -> str:
     if re.fullmatch(r"(?:hi|hey|hello|good (?:morning|afternoon|evening))[.!?,\s👋]*", state.message.strip(), re.I):
         return "salutation"
-    return "candidates"
+    return "restore_conversation"
 
 
 def build_copilot_graph():
     graph = StateGraph(CopilotState)
+    graph.add_node("restore_conversation", restore_conversation)
     graph.add_node("candidates", load_candidates)
     graph.add_node("route", route_request)
     graph.add_node("context", load_context)
@@ -673,7 +684,8 @@ def build_copilot_graph():
     graph.add_node("review_tasks", review_tasks)
     graph.add_node("continue_search", continue_search)
     graph.add_node("salutation", lambda state: {"decision": Decision(intent="greeting")})
-    graph.add_conditional_edges(START, _entry_step, ["salutation", "candidates"])
+    graph.add_conditional_edges(START, _entry_step, ["salutation", "restore_conversation"])
+    graph.add_conditional_edges("restore_conversation", after_conversation, ["continue_search", "candidates"])
     graph.add_edge("salutation", "greet")
     graph.add_edge("candidates", "route")
     graph.add_conditional_edges(

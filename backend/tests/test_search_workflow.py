@@ -90,6 +90,21 @@ def test_provider_waits_then_switches_models_without_leaking_response(stage):
     assert "sensitive response" not in str(events)
 
 
+def test_transient_failure_without_reset_time_yields_the_durable_worker():
+    with (patch.object(pipeline, "ChatGroq"),
+          patch.object(pipeline, "acquire_groq_tpm_slot"),
+          patch.object(pipeline, "_invoke_json_model", side_effect=TimeoutError()) as attempts,
+          patch.object(pipeline, "fetch_available_groq_models", return_value={"models": []}),
+          patch("app.services.llm_throttle.time.sleep"),
+          pytest.raises(pipeline.CapacityWait) as cooldown):
+        pipeline._structured_with_recovery("test", "primary", [
+            pipeline.SystemMessage(content="Return JSON"), pipeline.HumanMessage(content="job"),
+        ], {"configurable": {"checkpoint": lambda *_: None}},
+            pipeline.NodeTimer("daily_pipeline", "filter", "owner"), pipeline.JobFilterResult, "filter")
+    assert attempts.call_count == 3
+    assert cooldown.value.seconds == 15
+
+
 def test_long_cooldown_does_not_hammer_each_remaining_posting():
     limited = Limited("Please try again in 1m12.5s.")
     limited.response = None
@@ -100,7 +115,7 @@ def test_long_cooldown_does_not_hammer_each_remaining_posting():
           patch.object(pipeline, "fetch_available_groq_models", return_value={"models": [{"id": "alt"}]}),
           patch("app.services.llm_throttle.time.sleep") as sleep,
           pytest.raises(pipeline.ProviderUnavailable, match="rate-limited")):
-        pipeline.filter_jobs({"user_profile": PROFILE, "extracted_jobs": jobs}, {})
+        pipeline.screening_graph.invoke({"user_profile": PROFILE, "extracted_jobs": jobs}, {})
     sleep.assert_not_called()
     assert call.call_count == 2
 
@@ -114,7 +129,7 @@ def test_legacy_checkpoint_with_contradictory_keep_is_rejected(field):
              "verified": {URL: old}}
     with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
           patch.object(pipeline, "_invoke_json_model") as model):
-        assert pipeline.filter_jobs(state, {})["jobs_to_analyze"] == []
+        assert pipeline.screening_graph.invoke(state, {})["jobs_to_analyze"] == []
         model.assert_not_called()
 
 
@@ -156,7 +171,7 @@ def test_provider_outage_is_not_an_empty_success():
         db.return_value.table.return_value.select.return_value.eq.return_value.execute.return_value.data = []
         tavily.return_value.search.side_effect = TimeoutError()
         with pytest.raises(ValueError, match="Search incomplete"):
-            pipeline.discover_jobs({"user_profile": PROFILE, "search_queries": ["AI intern"]}, {})
+            pipeline.discover_sources({"user_profile": PROFILE, "search_queries": ["AI intern"]}, {})
 
 
 def test_missing_role_does_not_launch_an_unrelated_search():
@@ -191,6 +206,7 @@ def test_27_candidates_refill_without_new_search_and_separate_uncertain_roles():
           patch.object(pipeline, "get_supabase") as db,
           patch.object(pipeline, "TavilyClient") as tavily,
           patch.object(pipeline, "ChatGroq"),
+          patch.object(pipeline, "acquire_groq_tpm_slot"),
           patch.object(pipeline, "_invoke_json_model", side_effect=[plan, *decisions]) as model,
           patch.object(pipeline, "_analyze_with_recovery", return_value=analysis) as score,
           patch.object(pipeline, "send_daily_digest_email") as email):
@@ -231,7 +247,7 @@ def test_uncertain_listing_is_not_scored_and_confirmed_duplicate_takes_precedenc
           patch.object(pipeline, "extract_jds") as extract,
           patch.object(pipeline, "_structured_with_recovery", side_effect=[
               decision(verdict="uncertain"), decision(verdict="open"), decision(verdict="uncertain")])):
-        result = pipeline.filter_jobs(state, {})
+        result = pipeline.screening_graph.invoke(state, {})
     extract.assert_not_called()
     assert [j["url"] for j in result["jobs_to_analyze"]] == [jobs[1]["url"]]
     assert not result["review_jobs"]
@@ -243,7 +259,7 @@ def test_unconfirmed_matches_still_visible_when_reserve_is_unreadable():
     with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
           patch.object(pipeline, "extract_jds", side_effect=ValueError("Unreadable")),
           patch.object(pipeline, "_structured_with_recovery", return_value=decision(verdict="uncertain"))):
-        result = pipeline.filter_jobs(state, {})
+        result = pipeline.screening_graph.invoke(state, {})
     assert result["jobs_to_analyze"] == []
     assert result["review_jobs"][0]["url"] == URL
     assert result["filter_counts"] == {"uncertain": 1}
@@ -280,7 +296,7 @@ def test_interactive_search_preserves_all_eleven_screening_decisions():
     events = []
     with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
           patch.object(pipeline, "_structured_with_recovery", side_effect=decisions[1:4] + decisions[5:]) as model):
-        result = pipeline.filter_jobs(state, {"configurable": {"emit": events.append}})
+        result = pipeline.screening_graph.invoke(state, {"configurable": {"emit": events.append}})
     assert model.call_count == 9
     assert [j["url"] for j in result["jobs_to_analyze"]] == [j["url"] for j in jobs[:2]]
     cards = result["screened_jobs"]
@@ -309,7 +325,7 @@ def test_directory_expands_one_level_and_never_scores_the_collection():
             return {"results": [{"url": url, "raw_content": "AI Engineer Intern " * 20} for url in urls]}
         tavily.return_value.extract.side_effect = extract
         state.update(pipeline.extract_jds(state, {}))
-        result = pipeline.filter_jobs(state, {})
+        result = pipeline.screening_graph.invoke(state, {})
         assert tavily.return_value.extract.call_count == 2
         assert llm.call_count == 3
         assert result["filter_counts"] == {"open": 3, "listing": 1}
@@ -325,7 +341,7 @@ def test_distinct_requisitions_rank_before_the_scoring_cap():
                   (7, "Remote"), (4, "Delhi"), (3, "Hyderabad")]]
     with (patch.object(pipeline, "get_effective_keys", return_value=KEYS),
           patch.object(pipeline, "_structured_with_recovery", side_effect=decisions)):
-        result = pipeline.filter_jobs({"user_profile": PROFILE, "send_digest": False,
+        result = pipeline.screening_graph.invoke({"user_profile": PROFILE, "send_digest": False,
                                       "extracted_jobs": jobs, "saved_roles": [("example", "ai intern")]}, {})
     assert [j["priority_rank"] for j in result["jobs_to_analyze"]] == [10, 8, 7, 6, 5]
     assert [j["priority_rank"] for j in result["scoring_backlog"]] == [4, 3]

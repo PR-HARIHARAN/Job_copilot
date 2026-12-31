@@ -527,7 +527,7 @@ def test_job_answer_retry_preserves_reviewed_text(rest_db):
     with (patch.object(daily_pipeline, "get_supabase", return_value=rest_db.client),
           patch.object(daily_pipeline, "get_effective_keys", return_value=keys),
           patch.object(daily_pipeline, "_analyze_with_recovery", return_value=analysis)):
-        daily_pipeline.analyze_and_draft(state, {})
+        daily_pipeline.daily_pipeline_graph.invoke({**state, "send_digest": False, "resume_step": "analyze_and_draft"})
         saved, = rest_db.rows["application_answers"]
         assert saved["user_id"] == "owner" and saved["job_match_id"] == "job"
         assert saved["question"] == question and saved["draft_answer"] == "Draft"
@@ -535,7 +535,7 @@ def test_job_answer_retry_preserves_reviewed_text(rest_db):
         state["jobs_to_analyze"][0]["jd_markdown"] += "\nWhy this team?"
         analysis.extracted_questions = ["DESCRIBE  your search project:*", "Why this team?"]
         analysis.draft_answers = ["Overwrite", "Second draft"]
-        daily_pipeline.analyze_and_draft(state, {})
+        daily_pipeline.daily_pipeline_graph.invoke({**state, "send_digest": False, "resume_step": "analyze_and_draft"})
     assert len(rest_db.rows["application_answers"]) == 2
     assert saved["final_answer"] == "Human revision"
     assert rest_db.rows["application_answers"][1]["draft_answer"] == "Second draft"
@@ -612,7 +612,9 @@ def test_resume_upload_cleanup_after_database_failure():
     cleanup_mock.assert_called_once_with("u-res", ["u-res/f.pdf", "u-res/f.typ"])
 
 
-@pytest.mark.parametrize("boundary", ["filter_jobs", "analyze_and_draft", "send_digest_email", "complete"])
+@pytest.mark.parametrize("boundary", [
+    "classify_sources", "filter_jobs", "analyze_and_draft", "save_match", "publish_results", "send_digest_email", "complete",
+])
 def test_search_reclaims_after_crash_without_repeating_completed_calls(boundary):
     from app.graphs import daily_pipeline as pipeline
     from app.services.search_checkpoint import restore_checkpoint
@@ -680,8 +682,12 @@ def test_search_reclaims_after_crash_without_repeating_completed_calls(boundary)
             execute_claimed_run(first, "first")
         row = db.runs[run["id"]]
         assert "_search_checkpoint" in row["result"]
-        assert run_manager.get_run(run["id"], "owner")["result"] == {}
-        assert run_manager.list_user_runs("owner")[0]["result"] == {}
+        expected = {}
+        if boundary in ("send_digest_email", "complete"):
+            expected = {"jobs_found": 2, "job_ids": ["B", "A"],
+                        "email_status": "pending" if boundary == "send_digest_email" else "sent_resend"}
+        assert run_manager.get_run(run["id"], "owner")["result"] == expected
+        assert run_manager.list_user_runs("owner")[0]["result"] == expected
         with pytest.raises(ValueError, match="restore"):
             restore_checkpoint({**row, "user_id": "other"}, {})
         row["leased_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
@@ -745,17 +751,21 @@ def test_continue_after_limit_reuses_approved_search_and_only_scores_unfinished_
         for method in ("select", "eq", "limit"):
             getattr(plans, method).return_value = plans
         plans.execute.return_value.data = [{"status": "applied", "payload": {"run_id": run["id"]}}]
-        chat.table.side_effect = {"copilot_proposals": plans, "workflow_runs": db.table("workflow_runs")}.__getitem__
-        turn = copilot.CopilotState(user_id="owner", conversation_id="thread", message="continue")
-        history = [{"role": "assistant", "proposal_id": "plan", "content": "No listings have been searched yet."}]
-        turn.recent_search = copilot._recent_search(chat, turn, history)
+        messages = MagicMock()
+        for method in ("select", "eq", "order", "limit"):
+            getattr(messages, method).return_value = messages
+        messages.execute.return_value.data = [
+            {"role": "assistant", "proposal_id": "plan", "content": "No listings have been searched yet."}
+        ]
+        chat.table.side_effect = {"copilot_proposals": plans, "workflow_runs": db.table("workflow_runs"),
+                                  "copilot_messages": messages}.__getitem__
+        with (patch.object(copilot, "get_supabase", return_value=chat),
+              patch.object(copilot, "classify_request", side_effect=AssertionError("unexpected routing call"))):
+            events = list(copilot.copilot_graph.stream(
+                {"user_id": "owner", "conversation_id": "thread", "message": "continue"}, stream_mode="custom"
+            ))
         plans.eq.assert_any_call("conversation_id", "thread")
-        assert "failed" in history[0]["content"]
-        events = []
-        with patch.object(copilot, "classify_request", side_effect=AssertionError("router should not be needed")):
-            turn.decision = copilot.route_request(turn, events.append)["decision"]
-        assert copilot.next_step(turn) == "continue_search"
-        copilot.continue_search(turn, events.append)
+        assert "failed" in messages.execute.return_value.data[0]["content"]
         assert any(e.get("run_id") == run["id"] and e["type"] == "run.linked" for e in events)
         assert any(e["type"] == "token" for e in events)
         assert row["status"] == "queued"
@@ -795,6 +805,77 @@ def test_deferred_worker_releases_slot_and_keeps_checkpoint():
         assert run_manager.claim_next_run("worker")["id"] == other["id"]
         row["leased_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
         assert run_manager.claim_next_run("worker")["id"] == row["id"]
+
+
+def test_retry_save_reuses_prepared_score_after_write_failure():
+    from app.graphs import daily_pipeline as pipeline
+    from app.services.search_checkpoint import encode_checkpoint
+
+    db = _InMemoryDurableDB()
+    db.profiles = [{"user_id": "owner"}]
+    job = {"url": "https://example.org/job/1", "jd_markdown": "private job description", "source_ats": "other"}
+    state = {"user_profile": db.profiles[0], "jobs_to_analyze": [job],
+             "screened_jobs": [{"url": job["url"], "verdict": "open"}]}
+    analysis = pipeline.JobAnalysisResult(company="Example", title="Engineer", match_score=90,
+                                          compensation="Unknown", missing_keywords=[], summary="Fit")
+    keys = SimpleNamespace(groq_api_key="fixture", groq_model="fixture", voyage_api_key="")
+    with (patch.object(run_manager, "get_supabase", return_value=db),
+          patch("app.services.user_keys.get_effective_keys", return_value=keys),
+          patch.object(pipeline, "_analyze_with_recovery", return_value=analysis) as score,
+          patch.object(pipeline, "get_supabase") as storage):
+        table = storage.return_value.table.return_value
+        table.select.return_value.eq.return_value.eq.return_value.limit.return_value.execute.return_value.data = []
+        table.insert.return_value.execute.side_effect = [
+            ConnectionError("database offline"),
+            SimpleNamespace(data=[{**job, "id": "saved", "company": "Example", "title": "Engineer", "match_score": 90}]),
+        ]
+        task, _ = enqueue_or_get_run(user_id="owner", workflow_type="daily_pipeline",
+                                     payload={"send_digest": False}, idempotency_key="search-plan:plan")
+        row = db.runs[task["id"]]
+        row["result"] = encode_checkpoint(row, "analyze_and_draft", state)
+        execute_claimed_run(run_manager.claim_next_run("one"), "one")
+        public = run_manager.public_run(row)["result"]
+        assert public["screened_jobs"][0]["scoring"] == "failed"
+        assert "private job description" not in str(public)
+        assert run_manager.retry_scoring("owner", task["id"], "failed", 1)
+        execute_claimed_run(run_manager.claim_next_run("two"), "two")
+        assert row["result"]["job_ids"] == ["saved"]
+        assert table.insert.call_count == 2
+        first, retry = table.insert.call_args_list
+        assert first == retry
+        score.assert_called_once()
+
+
+@pytest.mark.parametrize("delivery", ["error", "sent_resend"])
+def test_scheduled_matches_survive_delivery_failure_and_followup_never_resends(delivery):
+    from app.graphs import daily_pipeline as pipeline
+    from app.services.search_checkpoint import encode_checkpoint
+
+    db = _InMemoryDurableDB()
+    db.profiles = [{"user_id": "owner"}]
+    state = {"user_profile": db.profiles[0], "analyzed_jobs": [{"id": "first", "match_score": 90}],
+             "scoring_backlog": [{"url": "https://example.org/job/2", "scoring": "deferred"}]}
+    with (patch.object(run_manager, "get_supabase", return_value=db),
+          patch.object(pipeline, "get_supabase") as storage,
+          patch("app.services.user_keys.get_effective_keys"),
+          patch.object(pipeline, "send_daily_digest_email", return_value=delivery) as email,
+          patch.object(pipeline, "_prepare_match", return_value={"posting": {}, "answers": []}),
+          patch.object(pipeline, "_persist_match", return_value={"id": "second", "match_score": 70})):
+        query = storage.return_value.table.return_value.select.return_value.eq.return_value
+        query.eq.return_value.like.return_value.limit.return_value.execute.return_value.data = []
+        task, _ = enqueue_or_get_run(user_id="owner", workflow_type="daily_pipeline")
+        row = db.runs[task["id"]]
+        row["result"] = encode_checkpoint(row, "publish_results", state)
+        execute_claimed_run(run_manager.claim_next_run("one"), "one")
+        assert row["result"]["job_ids"] == ["first"]
+        if delivery == "error":
+            assert row["status"] == "failed"
+            assert row["result"] == {"jobs_found": 1, "job_ids": ["first"], "email_status": "error"}
+        else:
+            assert run_manager.retry_scoring("owner", row["id"], "deferred", 1)
+            execute_claimed_run(run_manager.claim_next_run("two"), "two")
+            assert row["result"] == {"jobs_found": 2, "job_ids": ["first", "second"], "email_status": delivery}
+        email.assert_called_once()
 
 
 def test_partial_search_recovers_only_selected_batch_without_another_search():

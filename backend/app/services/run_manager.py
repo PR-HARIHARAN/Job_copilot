@@ -28,11 +28,16 @@ class LeaseLost(RuntimeError):
     """Another worker has reclaimed this attempt."""
 
 
+def _published_result(row: dict) -> dict:
+    result = row.get("result") or {}
+    return {key: result[key] for key in ("jobs_found", "job_ids", "email_status") if key in result}
+
+
 def public_run(row: dict) -> dict:
     if "_scoring_checkpoint" in (row.get("result") or {}):
         return {**row, "result": {k: v for k, v in row["result"].items() if k != "_scoring_checkpoint"}}
     if "_search_checkpoint" in (row.get("result") or {}):
-        return {**row, "result": {}, "can_resume": (
+        return {**row, "result": _published_result(row), "can_resume": (
             row.get("status") == "failed" and not row.get("cancel_requested")
             and str(row.get("idempotency_key", "")).startswith("search-plan:")
         )}
@@ -450,7 +455,7 @@ def _mark_run_cancelled(run: dict, message: str = "Cancelled by user.") -> None:
 
 
 def retry_scoring(user_id: str, run_id: str, group: str, attempt: int) -> bool:
-    """Atomically resume only the requested batch from a completed interactive run."""
+    """Atomically resume only the requested batch without re-sending a completed digest."""
     from app.services.search_checkpoint import encode_checkpoint, restore_checkpoint
 
     db = get_supabase()
@@ -463,7 +468,7 @@ def retry_scoring(user_id: str, run_id: str, group: str, attempt: int) -> bool:
         return False
     run = rows[0]
     token = (run.get("result") or {}).get("_scoring_checkpoint")
-    if not token or (run.get("payload") or {}).get("send_digest") is not False:
+    if not token:
         return False
     profile = {}
     state = restore_checkpoint({**run, "result": {"_search_checkpoint": token}}, profile)
@@ -547,13 +552,16 @@ def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
     safe_msg = _sanitize_error_message(exc)
 
     if non_retryable:
+        published = _published_result(run)
+        if published.get("email_status") == "pending":
+            published["email_status"] = "error"
         _update_attempt(
             run,
             {
                 "status": "failed",
                 # Leave the latest encrypted checkpoint in place, not this worker's initial snapshot.
                 **({} if run.get("workflow_type") == "daily_pipeline"
-                    and str(run.get("idempotency_key", "")).startswith("search-plan:") else {"result": {}}),
+                    and str(run.get("idempotency_key", "")).startswith("search-plan:") else {"result": published}),
                 "error": safe_msg,
                 "leased_until": None,
                 "finished_at": now.isoformat(),
@@ -638,11 +646,15 @@ def _run_workflow_dispatch(
         restored = restore_checkpoint(run, profile)
         if restored:
             action = {
+                "draft_search_plan": "planning the search",
                 "discover_jobs": "searching for postings",
+                "classify_sources": "classifying the collected links",
                 "extract_jds": "reading job descriptions",
                 "filter_jobs": "verifying remaining postings",
                 "analyze_and_draft": "analyzing remaining matches",
-                "send_digest_email": "finalizing results",
+                "save_match": "saving a scored posting",
+                "publish_results": "publishing matches",
+                "send_digest_email": "delivering the digest",
                 "complete": "saving results",
             }[restored["resume_step"]]
             emit({"step": "recovery", "status": "thinking", "message": f"Resumed search from saved progress. Now {action}."})
@@ -651,7 +663,9 @@ def _run_workflow_dispatch(
             deadline = _parse_iso(run.get("deadline_at"))
             if deadline and _now_utc() >= deadline:
                 raise RunDeadlineExceededError("Run exceeded execution deadline.")
-            _update_attempt(run, {"result": encode_checkpoint(run, step, state), "updated_at": _now_iso()})
+            snapshot = encode_checkpoint(run, step, state)
+            _update_attempt(run, {"result": snapshot, "updated_at": _now_iso()})
+            run["result"] = snapshot
 
         if run.get("lease_owner"):
             config["configurable"]["checkpoint"] = checkpoint
@@ -670,20 +684,20 @@ def _run_workflow_dispatch(
         email_status = res.get("email_status", "unknown")
         result = {"jobs_found": jobs_found, "email_status": email_status,
                   "job_ids": [job["id"] for job in (res.get("analyzed_jobs") or []) if job.get("id")]}
+        backlog = res.get("scoring_backlog") or []
+        pending = {job["url"]: job["scoring"] for job in backlog}
+        if backlog:
+            result["scoring_counts"] = {key: list(pending.values()).count(key)
+                                         for key in ("failed", "deferred")}
+            result["_scoring_checkpoint"] = encode_checkpoint(
+                run, "analyze_and_draft", {**res, "user_profile": profile, "jobs_to_analyze": []}
+            )["_search_checkpoint"]
         if payload.get("send_digest") is False:
             result["filter_counts"] = res.get("filter_counts") or {}
             result["review_jobs"] = res.get("review_jobs") or []
             if "screened_jobs" in res:
                 saved = {job["url"]: job["id"] for job in res.get("analyzed_jobs") or []
                          if job.get("url") and job.get("id")}
-                backlog = res.get("scoring_backlog") or []
-                pending = {job["url"]: job["scoring"] for job in backlog}
-                if backlog:
-                    result["scoring_counts"] = {key: list(pending.values()).count(key)
-                                                 for key in ("failed", "deferred")}
-                    result["_scoring_checkpoint"] = encode_checkpoint(
-                        run, "analyze_and_draft", {**res, "user_profile": profile, "jobs_to_analyze": []}
-                    )["_search_checkpoint"]
                 result["screened_jobs"] = [
                     {**posting, "job_id": saved.get(posting["url"]) if posting["verdict"] == "open" else None,
                      **({"scoring": pending[posting["url"]]} if posting["url"] in pending else {})}
