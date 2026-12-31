@@ -14,7 +14,6 @@ from pydantic import BaseModel, Field, ValidationError
 from app.db import get_supabase
 from app.services.embeddings import embed_query
 from app.services.object_storage import (
-    create_resume_signed_url,
     delete_resume_objects,
     upload_resume_object,
 )
@@ -268,27 +267,18 @@ def render_rendercv_pdf_tool(
 def load_master_resume_record(user_id: str) -> tuple[StructuredResumeData | None, SupportedTheme, dict | None, str]:
     """Load the user's saved Master Resume JSON + theme (or extracted plain text fallback)."""
     supabase = get_supabase()
-    resumes_resp = (
-        supabase.table("resumes")
-        .select("*")
-        .eq("user_id", user_id)
-        .order("is_active", desc=True)
-        .order("created_at", desc=True)
-        .limit(10)
-        .execute()
-    )
-    rows = resumes_resp.data or []
-    non_tailored = [r for r in rows if not r.get("job_match_id")]
-    candidates = non_tailored or rows
+    rows = (supabase.table("resumes")
+            .select("id,name,latex_content,extracted_text,pdf_storage_path,is_active")
+            .eq("user_id", user_id).is_("job_match_id", "null")
+            .order("is_active", desc=True).order("created_at", desc=True).order("id", desc=True)
+            .limit(1).execute().data or [])
+    primary = rows[0] if rows else None
+    if primary:
+        parsed = parse_master_cv(primary.get("latex_content"))
+        if parsed:
+            data, theme = parsed
+            return data, theme, primary, structured_cv_to_text(data)
 
-    # Prefer a master row carrying structured RenderCV JSON
-    for row in candidates:
-        parsed_tuple = parse_master_cv(row.get("latex_content"))
-        if parsed_tuple is not None:
-            data, theme = parsed_tuple
-            return data, theme, row, structured_cv_to_text(data)
-
-    primary = next((r for r in candidates if r.get("is_active")), candidates[0] if candidates else None)
     plain = ""
     if primary:
         plain = (primary.get("extracted_text") or "").strip()
@@ -871,8 +861,7 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
             )
             if existing_rows:
                 row = existing_rows[0]
-                if row.get("pdf_storage_path"):
-                    row["pdf_url"] = create_resume_signed_url(user_id, row["pdf_storage_path"], 3600)
+                row["has_pdf"] = bool(row.get("pdf_storage_path"))
                 return {"saved_resume": row}
         except Exception:
             pass
@@ -919,7 +908,7 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
                 .select("id, latex_content")
                 .eq("user_id", user_id)
                 .is_("job_match_id", "null")
-                .order("is_active", desc=True)
+                .order("is_active", desc=True).order("created_at", desc=True).order("id", desc=True)
                 .limit(1)
                 .execute()
                 .data
@@ -927,7 +916,7 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
             )
             if master_rows:
                 source_resume_id = master_rows[0].get("id")
-                master_cv, _t = parse_master_cv(master_rows[0].get("latex_content") or "")
+                master_cv, _t = parse_master_cv(master_rows[0].get("latex_content") or "") or (None, None)
                 if master_cv:
                     before_skills = "; ".join(f"{s.label}: {s.details}" for s in master_cv.skills)
                     after_skills = "; ".join(f"{s.label}: {s.details}" for s in parsed.skills)
@@ -972,7 +961,7 @@ def store_and_map_resume_node(state: TailorState, config: RunnableConfig) -> dic
 
         saved_res = supabase.table("resumes").insert(insert_data).execute()
         row = saved_res.data[0]
-        row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
+        row["has_pdf"] = bool(pdf_path)
     except Exception:
         delete_resume_objects(user_id, uploaded_paths)
         raise

@@ -25,16 +25,18 @@ type Message = {
   outcome?: string;
   clarification?: CopilotClarification;
   importRunId?: string;
+  tailorRunId?: string;
   searchRunId?: string;
 };
 type RunEvent = { id: number; event_type: string; payload: {
-  status?: string; message?: string; job_id?: string; provider?: string;
+  attempt?: number; status?: string; message?: string; job_id?: string; provider?: string;
   company?: string; verdict?: string; screened_jobs?: ScreenedPosting[];
 } };
 type ReviewJob = Pick<JobMatch, "company" | "title" | "url"> & { location: string };
 type SearchRun = {
   leased_until?:string|null; attempt_count?: number; status: string; can_resume?: boolean; error?: string; events: RunEvent[];
   result?: {
+    saved_resume?: { id: string; name: string; job_match_id: string };
     job_ids?: string[]; jobs_found?: number; job_id?: string | null; job?: JobMatch | null;
     review_jobs?: ReviewJob[]; filter_counts?: Record<string, number>;
     scoring_counts?: {failed:number;deferred:number};
@@ -58,6 +60,7 @@ function restoreMessage(message: Stored): Message {
     ...message,
     outcome: message.proposal?.status && message.proposal.status !== "pending" ? message.proposal.status : undefined,
     clarification: message.artifact_refs?.find(ref => ref.type === "clarification")?.request,
+    tailorRunId: message.artifact_refs?.find(ref => ref.type === "run.linked" && ref.workflow_type === "tailor_resume")?.run_id,
     importRunId: message.artifact_refs?.find(ref => ref.type === "run.linked" && ref.workflow_type === "manual_job")?.run_id,
     searchRunId: message.artifact_refs?.find(ref => ref.type === "run.linked" && ref.workflow_type === "daily_pipeline")?.run_id,
     trace: (message.activity || []).reduce(recordActivity, []),
@@ -148,6 +151,33 @@ function searchTrace(run?: SearchRun): TraceStep[] {
     stages.set("stopped", { key: "stopped", label: run.status === "failed" ? "Search failed" : "Search stopped", status: "error" });
   }
   return [...stages.values()];
+}
+
+function TailorCard({run}: {run?: SearchRun}) {
+  const active = run?.status === "queued" || run?.status === "running";
+  const saved = run?.status === "succeeded" ? run.result?.saved_resume : undefined;
+  const ready = saved?.id && saved.job_match_id;
+  const progress = run?.events.findLast(event =>
+    event.payload.message && (!event.payload.attempt || event.payload.attempt === run.attempt_count)
+    && !["error","complete","cancelled"].includes(event.event_type)
+  )?.payload.message;
+  const label = {
+    queued: "Resume tailoring queued",
+    running: "Tailoring resume",
+    failed: "Resume tailoring failed",
+    cancelled: "Resume tailoring cancelled",
+    succeeded: ready ? "Tailored resume saved" : "No resume was saved",
+  }[run?.status ?? ""] ?? "Checking resume status…";
+  return <section className="search-flow-card">
+    <div className="search-flow-step" role="status">
+      <span className={`search-flow-dot ${active ? "active" : ready ? "complete" : ""}`}/>{label}
+    </div>
+    {active && progress && <p className="search-empty">{progress}</p>}
+    {run?.status === "failed" && <p className="search-flow-error">{run.error || "Try tailoring again from the job page."}</p>}
+    {ready && saved && <Link className="inline-job-card" href={`/jobs/${saved.job_match_id}?resume=${saved.id}`}>
+      <div><strong>{saved.name}</strong><span>Review resume</span></div>
+    </Link>}
+  </section>;
 }
 
 function JobImportCard({run}: {run?: SearchRun}) {
@@ -555,7 +585,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory, runCache, match
     setPollVersion(v=>v+1);
   }
   const searchRunIds = messages.flatMap(message => [
-    message.importRunId, message.searchRunId,
+    message.importRunId, message.tailorRunId, message.searchRunId,
     message.proposal?.action === "find_jobs" ? message.proposal.payload.run_id : undefined,
   ]).filter(Boolean).join(",");
 
@@ -591,7 +621,8 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory, runCache, match
         const more = data.events.length >= 100;
         const terminal = ["succeeded","failed","cancelled"].includes(run.status);
         const settled = !more && terminal && (previous?.run.status === run.status ||
-          data.events.some(event => ["complete","error","cancelled"].includes(event.event_type)));
+          data.events.some(event => (!event.payload.attempt || event.payload.attempt === run.attempt_count)
+            && ["complete","error","cancelled"].includes(event.event_type)));
         runCache.delete(id);
         runCache.set(id, {run, settled, at:Date.now()});
         if (runCache.size > 64) runCache.delete(runCache.keys().next().value!);
@@ -665,6 +696,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory, runCache, match
           job_match_id: event.type === "focus" ? event.job_match_id : m.job_match_id,
           proposal: event.type === "proposal" ? event.proposal : m.proposal,
           clarification: event.type === "clarification" ? event.request : m.clarification,
+          tailorRunId: event.type === "run.linked" && event.workflow_type === "tailor_resume" ? event.run_id : m.tailorRunId,
           importRunId: event.type === "run.linked" && event.workflow_type === "manual_job" ? event.run_id : m.importRunId,
           searchRunId: event.type === "run.linked" && event.workflow_type === "daily_pipeline" ? event.run_id : m.searchRunId,
           trace: recordActivity(m.trace || [], event),
@@ -676,7 +708,7 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory, runCache, match
       setError((cause as Error).message);
       setMessages((list)=>list.map((m)=>m.id===replyId ? {
         ...m,
-        content:m.content || "I couldn’t finish that request. Please try again.",
+        content:m.content ? m.content+"\n\n[Reply interrupted]" : "I couldn’t finish that request. Please try again.",
       } : m));
     } finally {
       if (turn.current === request) {
@@ -751,11 +783,12 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory, runCache, match
       ) : messages.length === 0 ? <div className="chat-welcome"><div className="welcome-mark"><Sparkles size={17}/></div><h1>What can I help you with?</h1><p>Find jobs that fit, get your application ready, or work through what comes next.</p><div className="welcome-actions">{actions.map(({label,prompt,icon:Icon})=><button type="button" key={label} onClick={()=>void send(prompt)}><Icon size={15}/>{label}</button>)}</div></div> : messages.map((m)=><article key={m.id} className={`chat-message ${m.role}`}>
         {m.role==="user" ? <div className="user-bubble">{m.content}</div> : <div className="assistant-message">
           {m.job_match_id && jobs.find(j=>j.id===m.job_match_id) && <Link href={`/jobs/${m.job_match_id}`} className="inline-job-card"><div className="job-card-avatar">{jobs.find(j=>j.id===m.job_match_id)?.company.slice(0,1)}</div><div><strong>{jobs.find(j=>j.id===m.job_match_id)?.company}</strong><span>{jobs.find(j=>j.id===m.job_match_id)?.title}</span></div><span className="job-card-score">{jobs.find(j=>j.id===m.job_match_id)?.match_score}%</span></Link>}
-          {!m.importRunId && !m.searchRunId && m.proposal?.action!=="find_jobs" && <AgentTrace steps={visibleActivity(m.trace)} working={busy && m===messages[messages.length-1]} />}
+          {!m.importRunId && !m.tailorRunId && !m.searchRunId && m.proposal?.action!=="find_jobs" && <AgentTrace steps={visibleActivity(m.trace)} working={busy && m===messages[messages.length-1]} />}
           {busy && m === messages.at(-1) && m.startedAt !== undefined && !m.content
-            && !m.proposal && !m.clarification && !m.importRunId && visibleActivity(m.trace).length === 0
+            && !m.proposal && !m.clarification && !m.importRunId && !m.tailorRunId && visibleActivity(m.trace).length === 0
             && <ReplyLoading startedAt={m.startedAt} />}
-          {m.content && !m.clarification && !m.importRunId && !(m.proposal?.action==="find_jobs" && m.proposal.status!=="pending") ? <div className="assistant-prose"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown></div> : null}
+          {m.content && !m.clarification && !m.importRunId && !m.tailorRunId && !(m.proposal?.action==="find_jobs" && m.proposal.status!=="pending") ? <div className="assistant-prose"><ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown></div> : null}
+          {m.tailorRunId && <TailorCard run={searchRuns[m.tailorRunId]} />}
           {m.importRunId && <JobImportCard run={searchRuns[m.importRunId]} />}
           {m.clarification && <section className="approval-card copilot-clarification">
             <strong>{m.clarification.prompt}</strong>
@@ -768,13 +801,13 @@ function ChatWorkspace({ cached, rememberHistory, forgetHistory, runCache, match
           {m.proposal?.action==="find_jobs"&&<SearchCard proposal={m.proposal} resolving={resolving===m.proposal.id} onDecision={approve=>void decide(m.proposal!,approve)} onOpenSearch={()=>{setPanelJob(null);setPanelSearch(m.proposal!.id)}}/>}
           {resultsByMessage.has(m.id) && <SearchResults matchCache={matchCache} onBatch={group=>scoreBatch(resultsByMessage.get(m.id)!,group)} run={searchRuns[resultsByMessage.get(m.id)!]} onOpenJob={job=>{setJobs(items=>[job,...items.filter(item=>item.id!==job.id)]);setPanelSearch(null);setPanelJob(job.id);setJobId(job.id)}}/>}
           {m.proposal&&m.proposal.action!=="find_jobs"&&<div className="approval-card"><div><span>Review this action</span><strong>{m.proposal.detail || (m.proposal.action==="set_status" ? `Move to ${m.proposal.payload.status}` : "Save application answer")}</strong></div>{m.proposal.action==="save_answer" && <p>{m.proposal.payload.answer}</p>}<div className="approval-footer">{m.outcome ? <span><Check size={14}/>{m.outcome}</span> : <><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,true)} className="dark-button">{resolving===m.proposal.id?"Saving…":"Approve"}</button><button type="button" disabled={Boolean(resolving)} onClick={()=>void decide(m.proposal!,false)} className="subtle-button">Decline</button></>}</div></div>}
-          {m.content && !m.importRunId && !(m.proposal?.action==="find_jobs" && m.proposal.status!=="pending") && <button type="button" className="copy-answer" onClick={async()=>{await navigator.clipboard.writeText(m.content);setCopied(m.id);setTimeout(()=>setCopied(null),1200)}}>{copied===m.id?<Check size={13}/>:<Copy size={13}/>} {copied===m.id?"Copied":"Copy"}</button>}
+          {m.content && !m.importRunId && !m.tailorRunId && !(m.proposal?.action==="find_jobs" && m.proposal.status!=="pending") && <button type="button" className="copy-answer" onClick={async()=>{await navigator.clipboard.writeText(m.content);setCopied(m.id);setTimeout(()=>setCopied(null),1200)}}>{copied===m.id?<Check size={13}/>:<Copy size={13}/>} {copied===m.id?"Copied":"Copy"}</button>}
         </div>}
       </article>)}
     </div></div>
     <div className="composer-zone"><div className="composer-column">
       {disconnected.length > 0 && <p role="alert" className="search-flow-error">
-        Couldn’t refresh job progress. Showing the last available update.{" "}
+        Couldn’t refresh progress. Showing the last available update.{" "}
         <button type="button" className="subtle-button" onClick={()=>setPollVersion(v=>v+1)}>Retry</button>
       </p>}
 

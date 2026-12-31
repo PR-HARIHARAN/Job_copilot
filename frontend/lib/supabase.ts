@@ -92,6 +92,7 @@ export interface UserProfile {
 }
 
 export interface ResumeVersion {
+  has_pdf?: boolean;
   id: string;
   user_id: string;
   job_match_id?: string | null;

@@ -140,10 +140,11 @@ def restore_conversation(state: CopilotState) -> dict:
     """Resolve a follow-up against this conversation before looking up applications."""
     db = get_supabase()
     uid = state.user_id
-    prior = (db.table("copilot_messages").select("role,content,job_match_id,artifact_refs,proposal_id")
+    prior = (db.table("copilot_messages").select("role,content,job_match_id,artifact_refs,proposal_id,turn_id")
              .eq("user_id", uid).eq("conversation_id", state.conversation_id)
              .order("created_at", desc=True).order("sequence", desc=True).order("id", desc=True)
-             .limit(6).execute().data or [])
+             .limit(7).execute().data or [])
+    prior = [row for row in prior if row.get("turn_id") != state.turn_id][:6]
     search = _recent_search(db, state, prior)
     prior = [
         {
@@ -291,7 +292,8 @@ def load_context(state: CopilotState, writer: StreamWriter) -> dict:
     selected = next((job for job in state.candidate_jobs if job["id"] == job_id), None) if job_id else None
     resume_rows = (db.table("resumes").select("name,extracted_text")
                    .eq("user_id", uid).is_("job_match_id", "null")
-                   .order("is_active", desc=True).limit(1).execute().data or [])
+                   .order("is_active", desc=True).order("created_at", desc=True).order("id", desc=True)
+                   .limit(1).execute().data or [])
     resume = (resume_rows[0].get("extracted_text") if resume_rows else None) or profile.get("resume_text") or ""
     if state.decision.intent == "review_resume" and not (resume or "").strip():
         writer({"type": "node", "node": "context", "status": "done", "detail": "Needs a resume"})
@@ -462,16 +464,21 @@ def execute_action(state: CopilotState, writer: StreamWriter) -> dict:
 
     if choice.intent == "import_job":
         raw_url = (choice.import_url or "").strip()
+        if raw_url not in state.message:
+            raw_url = ""
         if not raw_url:
             m = re.search(r"https?://\S+", state.message)
             raw_url = m.group(0).rstrip(".,);") if m else ""
-        if not raw_url:
-            msg = "Share the job posting or application URL you want me to analyze and import."
+        details = state.message.replace(raw_url, "", 1).strip() if raw_url else state.message.strip()
+        if raw_url and re.fullmatch(r"(?i)(?:please )?(?:import|add|analyze)(?: and analyze)?(?: this)?(?: job)?(?: link)?(?: for me)?[ .:!]*", details):
+            details = ""
+        if not raw_url and len(details) < 120:
+            msg = "Share a job link or paste the full job description."
             writer({"type": "node", "node": "execute_action", "status": "done", "detail": "Needs a URL"})
             timer.finish("needs_url")
             return ask_for_input(Clarification(field="job_url", prompt=msg), writer)
         try:
-            safe_url = validate_public_web_url(raw_url)
+            safe_url = validate_public_web_url(raw_url) if raw_url else ""
         except ValueError as exc:
             msg = f"Cannot import that link: {exc}"
             writer({"type": "token", "token": msg})
@@ -479,16 +486,17 @@ def execute_action(state: CopilotState, writer: StreamWriter) -> dict:
             timer.finish("invalid_url")
             return {"result": msg}
 
-        dedup_hash = hashlib.sha256(safe_url.encode("utf-8")).hexdigest()[:24]
+        basis = safe_url or hashlib.sha256(details.encode()).hexdigest()[:32]
+        dedup_hash = hashlib.sha256(basis.encode()).hexdigest()[:24]
         run, _created = enqueue_or_get_run(
             user_id=uid,
             workflow_type="manual_job",
-            payload={"application_url": safe_url, "jd_url": "", "jd_text": ""},
+            payload={"application_url": safe_url, "jd_url": "", "jd_text": details},
             active_dedup_key=f"manual:{dedup_hash}",
             trigger_source="user",
         )
         writer({"type": "run.linked", "run_id": run["id"], "workflow_type": "manual_job", "status": run["status"]})
-        msg = f"Queued analysis for {safe_url} (`{run['id']}`). I will score it against your resume and Knowledge Base."
+        msg = f"Queued analysis for {safe_url or 'the pasted job description'} (`{run['id']}`). I will score it against your resume and Knowledge Base."
         writer({"type": "token", "token": msg})
         writer({"type": "node", "node": "execute_action", "status": "done", "detail": "Job import queued"})
         timer.finish("ok")
@@ -656,6 +664,9 @@ async def respond(state: CopilotState, writer: StreamWriter) -> dict:
                     continue
             timer.finish("failed")
             raise ValueError("Groq is still busy or rate-limited. Please try again later.") from exc
+    if not "".join(parts).strip():
+        timer.finish("failed")
+        raise ValueError("The copilot returned an empty reply. Try again.")
     writer({"type": "node", "node": "respond", "status": "done", "detail": "Response complete"})
     timer.finish("ok")
     return {"result": "".join(parts)}
@@ -760,30 +771,52 @@ def ensure_default_conversation(user_id: str) -> dict:
 
 
 async def stream_copilot(user_id: str, message: str, job_match_id: str | None,
-                         conversation_id: str) -> AsyncIterator[dict]:
+                         conversation_id: str, turn_id: str | None = None) -> AsyncIterator[dict]:
     if not message.strip() or len(message) > 8000:
         raise ValueError("Enter a request of up to 8,000 characters.")
-    db = get_supabase()
-    owned = (db.table("copilot_conversations").select("id,title,job_match_id")
-             .eq("user_id", user_id).eq("id", conversation_id).limit(1).execute().data or [])
-    if not owned:
-        raise ValueError("Conversation not found.")
-    if job_match_id:
-        jobs = (db.table("job_matches").select("id").eq("user_id", user_id)
-                .eq("id", job_match_id).limit(1).execute().data or [])
-        if not jobs:
-            job_match_id = None
+    turn_id = turn_id or str(uuid.uuid4())
+
+    def begin_turn():
+        db = get_supabase()
+        owned = (db.table("copilot_conversations").select("id,title,job_match_id")
+                 .eq("user_id", user_id).eq("id", conversation_id).limit(1).execute().data or [])
+        if not owned:
+            raise ValueError("Conversation not found.")
+        hint = job_match_id
+        if hint and not (db.table("job_matches").select("id").eq("user_id", user_id)
+                         .eq("id", hint).limit(1).execute().data):
+            hint = None
+        db.table("copilot_messages").insert({
+            "id": turn_id, "turn_id": turn_id, "user_id": user_id, "conversation_id": conversation_id,
+            "job_match_id": hint, "role": "user", "content": message.strip(), "sequence": 1,
+            "message_type": "text", "activity": [], "artifact_refs": [], "proposal_id": None,
+        }).execute()
+        return owned[0], hint
+
+    conversation, job_match_id = await asyncio.to_thread(begin_turn)
     state = CopilotState(user_id=user_id, message=message.strip(), job_hint_id=job_match_id,
-                         job_match_id=job_match_id,
-                         conversation_id=conversation_id)
-    turn_id = str(uuid.uuid4())
+                         job_match_id=job_match_id, turn_id=turn_id, conversation_id=conversation_id)
     seq = 0
     result = ""
     proposal_id = None
     activity = []
     artifact_refs = []
-    active_node = None
-    final_job_id = None
+    final_job_id = job_match_id
+    parts = []
+
+    def save_reply(interrupted=False):
+        db = get_supabase()
+        content = result or "".join(parts)
+        if interrupted:
+            content = (content + "\n\n[Reply interrupted]").strip()
+        db.table("copilot_messages").insert({
+            "user_id": user_id, "job_match_id": final_job_id, "conversation_id": conversation_id,
+            "role": "assistant", "content": content or "Review the proposed change.",
+            "proposal_id": proposal_id, "activity": activity, "turn_id": turn_id,
+            "message_type": "card" if artifact_refs else "text",
+            "artifact_refs": artifact_refs, "sequence": 2,
+        }).execute()
+
     try:
         async for mode, event in copilot_graph.astream(state.model_dump(exclude_unset=True), stream_mode=["custom", "values"]):
             if mode == "custom":
@@ -794,6 +827,8 @@ async def stream_copilot(user_id: str, message: str, job_match_id: str | None,
                     "turn_id": turn_id,
                     "sequence": seq,
                 }
+                if event.get("type") == "token":
+                    parts.append(event.get("token") or "")
                 if event.get("type") == "proposal":
                     proposal_id = event["proposal"]["id"]
                     artifact_refs.append({"type": "proposal.created", "proposal": event["proposal"]})
@@ -801,52 +836,22 @@ async def stream_copilot(user_id: str, message: str, job_match_id: str | None,
                     artifact_refs.append(event)
                 if event.get("type") in {"node", "tool"}:
                     activity.append(event)
-                if event.get("type") == "node":
-                    active_node = event.get("node") if event.get("status") == "running" else None
                 yield enriched
             else:
                 result = event.get("result") or result
                 if "job_match_id" in event:
                     final_job_id = event["job_match_id"]
-    except Exception:
-        if active_node:
-            seq += 1
-            yield {
-                "type": "node",
-                "node": active_node,
-                "status": "error",
-                "detail": "Step failed",
-                "conversation_id": conversation_id,
-                "turn_id": turn_id,
-                "sequence": seq,
-            }
+    except (Exception, asyncio.CancelledError, GeneratorExit):
+        try:
+            await asyncio.shield(asyncio.to_thread(save_reply, True))
+        except Exception as exc:
+            logger.warning("Interrupted reply save failed (%s)", type(exc).__name__)
         raise
 
-    rows_v10 = [
-        {"user_id": user_id, "job_match_id": final_job_id, "conversation_id": conversation_id,
-         "role": "user", "content": message.strip(), "proposal_id": None, "activity": [],
-         "turn_id": turn_id, "message_type": "text", "artifact_refs": [], "sequence": 1},
-        {"user_id": user_id, "job_match_id": final_job_id, "conversation_id": conversation_id,
-         "role": "assistant", "content": result or "Review the proposed change.",
-         "proposal_id": proposal_id, "activity": activity,
-         "turn_id": turn_id, "message_type": "card" if artifact_refs else "text",
-         "artifact_refs": artifact_refs, "sequence": 2},
-    ]
-
-    def _persist_messages():
-        try:
-            db.table("copilot_messages").insert(rows_v10).execute()
-        except Exception:
-            legacy_rows = [
-                {k: r[k] for k in ("user_id", "job_match_id", "conversation_id", "role", "content", "proposal_id", "activity")}
-                for r in rows_v10
-            ]
-            db.table("copilot_messages").insert(legacy_rows).execute()
-
-    await asyncio.to_thread(_persist_messages)
+    await asyncio.to_thread(save_reply)
     update = {"updated_at": datetime.now(timezone.utc).isoformat(),
               "job_match_id": final_job_id}
-    if owned[0]["title"] == "New chat":
+    if conversation["title"] == "New chat":
         update["title"] = message.strip().splitlines()[0][:72]
-    await asyncio.to_thread(lambda: db.table("copilot_conversations").update(update)
+    await asyncio.to_thread(lambda: get_supabase().table("copilot_conversations").update(update)
                             .eq("id", conversation_id).eq("user_id", user_id).execute())

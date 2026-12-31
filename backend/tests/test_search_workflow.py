@@ -345,3 +345,17 @@ def test_distinct_requisitions_rank_before_the_scoring_cap():
                                       "extracted_jobs": jobs, "saved_roles": [("example", "ai intern")]}, {})
     assert [j["priority_rank"] for j in result["jobs_to_analyze"]] == [10, 8, 7, 6, 5]
     assert [j["priority_rank"] for j in result["scoring_backlog"]] == [4, 3]
+
+
+def test_manual_paste_survives_existing_url_and_long_provider_content():
+    paste = "Specific requirements " + "a" * 15000 + " final question"
+    with patch.object(pipeline, "get_supabase") as db, patch.object(pipeline, "_run_keys", return_value=KEYS), \
+            patch.object(pipeline, "TavilyClient") as client, patch.object(pipeline, "_http_extract_text", return_value=""):
+        query = db.return_value.table.return_value.select.return_value.eq.return_value.eq.return_value
+        query.limit.return_value.execute.return_value.data = [{"id": "existing", "jd_markdown": "old"}]
+        client.return_value.extract.return_value = {"results": [{"url": URL, "raw_content": "x" * 16000}]}
+        result = pipeline.extract_manual_job({"user_profile": PROFILE, "manual_application_url": URL,
+                                              "manual_jd_text": paste}, {})
+    text = result["jobs_to_analyze"][0]["jd_markdown"]
+    assert paste in text and "x" * 100 in text
+    assert "Specific requirements" in pipeline._posting_excerpt(text, 5000)

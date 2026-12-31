@@ -91,7 +91,19 @@ export default function KnowledgePage(){
   }, []);
   async function add(e:React.FormEvent){e.preventDefault();if(!title.trim()||!content.trim())return;setBusy(true);try{await apiFetch("/api/kb",{method:"POST",body:JSON.stringify({title,category,content})});setTitle("");setContent("");setAdding(false);await load();setNotice("Knowledge added")}catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
   async function remove(id:string){if(!window.confirm("Remove this knowledge item?"))return;try{await apiFetch(`/api/kb/${id}`,{method:"DELETE"});setItems(v=>v.filter(i=>i.id!==id))}catch(cause){setError((cause as Error).message)}}
-  async function sync(){setBusy(true);try{await apiFetch("/api/kb/sync-embeddings",{method:"POST"});await load();setNotice("Embeddings synchronized")}catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
+  async function sync(){
+    setBusy(true);setError("");setNotice("");
+    try{
+      const result=await apiFetch<{synced:number;skipped:number;failed:number;items:{title:string;status:string;stage?:string}[]}>(
+        "/api/kb/sync-embeddings",{method:"POST"});
+      await load();
+      const counts = `${result.synced} synced · ${result.skipped} already in your library`;
+      if(result.failed){
+        const failed = result.items.filter(item=>item.status==="failed").map(item=>`${item.title} (${item.stage})`);
+        setError(`${counts} · ${result.failed} failed — ${failed.join(", ")}. Sync again to retry missing items.`);
+      }else setNotice(counts);
+    }catch(cause){setError((cause as Error).message)}finally{setBusy(false)}
+  }
   async function connect() {
     setError("");
     const origin = window.location.origin;
@@ -112,7 +124,7 @@ export default function KnowledgePage(){
     }
   }
   async function disconnect(){try{await disconnectGitHub();setGithubName("");setGithubNeedsReconnect(false);setRepos([]);setSelected([])}catch(cause){setError((cause as Error).message)}}
-  async function importRepos(){const chosen=repos.filter(r=>selected.includes(r.full_name));if(!chosen.length)return;setBusy(true);try{await streamGitHubImport({repos:chosen.map(r=>({full_name:r.full_name,name:r.name,html_url:r.html_url,description:r.description,language:r.language,topics:r.topics,user_notes:""}))},evt=>setNotice(evt.message));await load();setSelected([])}catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
+  async function importRepos(){const chosen=repos.filter(r=>selected.includes(r.full_name));if(!chosen.length)return;setBusy(true);setNotice("");setError("");try{await streamGitHubImport({repos:chosen.map(r=>({full_name:r.full_name,name:r.name,html_url:r.html_url,description:r.description,language:r.language,topics:r.topics,user_notes:""}))},evt=>setNotice(evt.message));await load();setSelected([])}catch(cause){setNotice("");setError((cause as Error).message)}finally{setBusy(false)}}
   return (
     <div className="panel-page knowledge-page">
       <header className="panel-header">

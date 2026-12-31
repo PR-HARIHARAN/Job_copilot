@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import uuid
 from datetime import datetime, timezone
 from typing import AsyncIterator, TypedDict
 
@@ -84,6 +85,14 @@ def retrieve_context(state: ChatState, writer: StreamWriter) -> dict:
         .eq("user_id", uid).eq("id", job_id).single().execute().data
     )
 
+    prompt_id = str(uuid.uuid4())
+    user_text = state["user_message"]
+    if state.get("custom_question"):
+        user_text = f"[Custom Question] {state['custom_question']}\n{user_text}"
+    db.table("chat_messages").insert({
+        "id": prompt_id, "role": "user", "content": user_text, "user_id": uid, "job_match_id": job_id,
+    }).execute()
+
     def resume_query():
         return db.table("resumes").select("name,extracted_text").eq("user_id", uid).neq("extracted_text", "")
 
@@ -106,7 +115,7 @@ def retrieve_context(state: ChatState, writer: StreamWriter) -> dict:
         .eq("user_id", uid).eq("job_match_id", job_id).execute().data or []
     )
     history = (
-        db.table("chat_messages").select("role,content").eq("user_id", uid).eq("job_match_id", job_id)
+        db.table("chat_messages").select("role,content").neq("id", prompt_id).eq("user_id", uid).eq("job_match_id", job_id)
         .order("created_at", desc=True).order("id", desc=True).limit(8).execute().data or []
     )
     writer({"type": "tool", "tool": "load_job_context", "status": "done",
@@ -139,31 +148,33 @@ async def generate_reply(state: ChatState, writer: StreamWriter) -> dict:
     llm = ChatGroq(api_key=keys.groq_api_key, model=model_name,
                    temperature=0.3, streaming=True, timeout=45.0, max_retries=2)
     writer({"type": "tool", "tool": "groq_generate", "status": "running", "detail": "Writing reply"})
-    started = datetime.now(timezone.utc).isoformat()
     tokens = []
     await asyncio.to_thread(reserve_prompt, keys.groq_api_key, model_name, state["messages"])
-    async for chunk in llm.astream(state["messages"]):
-        in_tok, out_tok = extract_token_usage(chunk)
-        if in_tok:
-            timer.input_tokens = max(timer.input_tokens, in_tok)
-        if out_tok:
-            timer.output_tokens = max(timer.output_tokens, out_tok)
-        if isinstance(chunk.content, str) and chunk.content:
-            tokens.append(chunk.content)
-            writer({"type": "token", "token": chunk.content})
+    try:
+        async for chunk in llm.astream(state["messages"]):
+            in_tok, out_tok = extract_token_usage(chunk)
+            if in_tok:
+                timer.input_tokens = max(timer.input_tokens, in_tok)
+            if out_tok:
+                timer.output_tokens = max(timer.output_tokens, out_tok)
+            if isinstance(chunk.content, str) and chunk.content:
+                tokens.append(chunk.content)
+                writer({"type": "token", "token": chunk.content})
+    except (Exception, asyncio.CancelledError):
+        if tokens:
+            await asyncio.shield(asyncio.to_thread(lambda: get_supabase().table("chat_messages").insert({
+                "user_id": state["user_id"], "job_match_id": state["job_match_id"],
+                "role": "assistant", "content": "".join(tokens) + "\n\n[Reply interrupted]",
+            }).execute()))
+        raise
     reply = "".join(tokens)
     if not reply.strip():
         timer.finish("error")
         raise ValueError("The copilot returned an empty reply. Try again.")
-    user_text = state["user_message"]
-    if state.get("custom_question"):
-        user_text = f"[Custom Question] {state['custom_question']}\n{user_text}"
-    scope = {"user_id": state["user_id"], "job_match_id": state["job_match_id"]}
-    turns = [
-        {**scope, "role": "user", "content": user_text, "created_at": started},
-        {**scope, "role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc).isoformat()},
-    ]
-    await asyncio.to_thread(lambda: get_supabase().table("chat_messages").insert(turns).execute())
+    await asyncio.to_thread(lambda: get_supabase().table("chat_messages").insert({
+        "user_id": state["user_id"], "job_match_id": state["job_match_id"],
+        "role": "assistant", "content": reply, "created_at": datetime.now(timezone.utc).isoformat(),
+    }).execute())
     writer({"type": "tool", "tool": "groq_generate", "status": "done", "detail": "Reply saved"})
     timer.finish("ok")
     return {"reply": reply}

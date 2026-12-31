@@ -367,6 +367,19 @@ def fetch_available_groq_models(api_key: str) -> dict:
             headers={"Authorization": f"Bearer {clean_key}"},
         )
 
+    return _parse_groq_catalog(resp)
+
+
+async def fetch_groq_catalog(client: httpx.AsyncClient, api_key: str) -> dict:
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError("Enter your Groq API key first so we can check your available models.")
+    response = await client.get("https://api.groq.com/openai/v1/models",
+                                headers={"Authorization": f"Bearer {key}"})
+    return _parse_groq_catalog(response)
+
+
+def _parse_groq_catalog(resp: httpx.Response) -> dict:
     if resp.status_code in (401, 403):
         raise ValueError("Groq rejected this API key. Double-check that you copied the full gsk_... key.")
     if resp.status_code >= 400:
@@ -764,36 +777,33 @@ def save_saved_github_credentials(user_id: str, username: str, token: str | None
     """Persist GitHub username to user_profiles and encrypt GitHub token in user_api_keys."""
     supabase = get_supabase()
     now_iso = datetime.now(timezone.utc).isoformat()
-    supabase.table("user_profiles").update(
+    profile = supabase.table("user_profiles").update(
         {
             "github_username": (username or "").strip()[:120],
             "updated_at": now_iso,
         }
     ).eq("user_id", user_id).execute()
 
+    if not profile.data:
+        raise RuntimeError("GitHub profile was not saved.")
     if token is not None and token.strip():
-        supabase.table("user_api_keys").upsert(
+        saved = supabase.table("user_api_keys").upsert(
             {
                 "user_id": user_id,
                 "github_token_enc": encrypt_secret(token),
                 "updated_at": now_iso,
             }
         ).execute()
+        if not saved.data:
+            raise RuntimeError("GitHub token was not saved.")
 
 
 def clear_saved_github_credentials(user_id: str) -> None:
-    """Clear GitHub username and encrypted GitHub token."""
-    supabase = get_supabase()
-    now_iso = datetime.now(timezone.utc).isoformat()
-    try:
-        supabase.table("user_profiles").update(
-            {"github_username": "", "updated_at": now_iso}
-        ).eq("user_id", user_id).execute()
-    except Exception:
-        pass
-    try:
-        supabase.table("user_api_keys").update(
-            {"github_token_enc": "", "updated_at": now_iso}
-        ).eq("user_id", user_id).execute()
-    except Exception:
-        pass
+    """Remove access first. Both writes are safe to retry after a partial failure."""
+    db = get_supabase()
+    now = datetime.now(timezone.utc).isoformat()
+    for table, column in (("user_api_keys", "github_token_enc"), ("user_profiles", "github_username")):
+        db.table(table).update({column: "", "updated_at": now}).eq("user_id", user_id).execute()
+        rows = db.table(table).select(column).eq("user_id", user_id).limit(1).execute().data
+        if rows is None or any(column not in row or row[column] for row in rows):
+            raise RuntimeError("Could not verify removal of GitHub access.")

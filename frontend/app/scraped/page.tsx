@@ -4,8 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { JobSourceCard } from "@/components/JobSourceCard";
 import { ArrowUpRight, Inbox, Plus, Search, X, LoaderCircle, Trash2, Bookmark } from "lucide-react";
-import { supabase, type JobMatch } from "@/lib/supabase";
-import { apiFetch, streamManualJobSubmission, type PipelineEvent } from "@/lib/api";
+import { apiFetch, listJobSummaries, type JobSummary as JobMatch, streamManualJobSubmission, type PipelineEvent } from "@/lib/api";
 
 export default function JobsPage() {
   const [jobs,setJobs]=useState<JobMatch[]>([]);
@@ -24,8 +23,15 @@ export default function JobsPage() {
   const [notice, setNotice] = useState("");
   const confirmDialog = useRef<HTMLDialogElement>(null);
   const selectAll = useRef<HTMLInputElement>(null);
-  const load=async()=>{const {data,error}=await supabase.from("job_matches").select("*").order("created_at",{ascending:false});if(error)setError(error.message);else setJobs((data as JobMatch[])||[])};
-  useEffect(()=>{void load()},[]);
+  const loading = useRef<AbortController | null>(null);
+  async function load(){
+    loading.current?.abort();
+    const controller = new AbortController();
+    loading.current = controller;
+    try { setJobs(await listJobSummaries(controller.signal)); }
+    catch(cause) { if(!controller.signal.aborted)setError((cause as Error).message); }
+  }
+  useEffect(()=>{void load();return ()=>loading.current?.abort()},[]);
   const visible=useMemo(()=>jobs.filter(j=>(filter==="all"||j.status===filter)&&`${j.company} ${j.title}`.toLowerCase().includes(search.toLowerCase())),[jobs,filter,search]);
   async function add(e:React.FormEvent){e.preventDefault();if(!url.trim()&&!description.trim())return;setWorking(true);setError("");setProgress("Reading the opportunity…");try{await streamManualJobSubmission({application_url:url||undefined,jd_text:description||undefined},(evt:PipelineEvent)=>{setProgress(evt.message);if(evt.job)setJobs(v=>[evt.job!,...v.filter(j=>j.id!==evt.job!.id)])});await load();setAdding(false);setUrl("");setDescription("")}catch(cause){setError((cause as Error).message)}finally{setWorking(false)}}
   async function save(job:JobMatch){const status=job.status==="saved"?"new":"saved";try{await apiFetch(`/api/jobs/${job.id}`,{method:"PATCH",body:JSON.stringify({status})});setJobs(list=>list.map(j=>j.id===job.id?{...j,status}:j))}catch(cause){setError((cause as Error).message)}}

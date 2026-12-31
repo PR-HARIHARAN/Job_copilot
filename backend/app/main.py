@@ -8,10 +8,13 @@ import os
 import re
 import secrets
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 from urllib.parse import urlencode, urlparse
+
+import httpx
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -49,11 +52,10 @@ from app.services.object_storage import (
 )
 from app.services.rate_limit import check_rate_limit, enforce_user_rate_limit, get_client_ip
 from app.services.run_manager import (
-    DurableWorker,
+    DurableWorker, RunInputConflict,
     cancel_run,
     enqueue_or_get_run,
     get_run,
-    list_run_events,
     public_run, retry_scoring,
     list_user_runs,
     subscribe_run_sse,
@@ -63,7 +65,7 @@ from app.services.apify_search import source_only
 from app.services.user_keys import (
     clear_saved_github_credentials,
     clear_user_key,
-    fetch_available_groq_models,
+    fetch_groq_catalog,
     get_effective_keys,
     get_saved_github_credentials,
     get_user_keys_status,
@@ -98,7 +100,15 @@ async def lifespan(_app: FastAPI):
         _embedded_worker = DurableWorker()
         _embedded_worker.start()
     try:
-        yield
+        async with (
+            httpx.AsyncClient(timeout=httpx.Timeout(12, connect=4),
+                              limits=httpx.Limits(max_connections=12, max_keepalive_connections=6)) as progress,
+            httpx.AsyncClient(timeout=httpx.Timeout(10, connect=4),
+                              limits=httpx.Limits(max_connections=4, max_keepalive_connections=2)) as groq,
+        ):
+            _app.state.progress_http = progress
+            _app.state.groq_http = groq
+            yield
     finally:
         if _embedded_worker is not None:
             _embedded_worker.stop(wait_seconds=5.0)
@@ -110,6 +120,11 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(RunInputConflict)
+async def conflicting_workflow_request(request: Request, exc: RunInputConflict):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 
 @app.exception_handler(RequestValidationError)
@@ -282,6 +297,7 @@ class ChatRequest(BaseModel):
 
 
 class CopilotRequest(BaseModel):
+    turn_id: uuid.UUID | None = None
     message: str = Field(min_length=1, max_length=8000)
     job_match_id: str | None = Field(default=None, max_length=100)
     conversation_id: uuid.UUID
@@ -357,42 +373,35 @@ def run_daily_digest_cron(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid CRON_SECRET")
 
     supabase = get_supabase()
-    profiles_resp = (
-        supabase.table("user_profiles")
-        .select("user_id")
-        .eq("onboarding_completed", True)
-        .execute()
-    )
-    profiles = profiles_resp.data or []
-    utc_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    queued_count = 0
-    reused_count = 0
+    utc_day = datetime.now(timezone.utc).date().isoformat()
+    queued_count = reused_count = 0
     run_ids: list[str] = []
     errors: list[dict[str, str]] = []
-
-    for prof in profiles:
-        uid = str(prof["user_id"])
+    cursor = None
+    while True:
         try:
-            run, created = enqueue_or_get_run(
-                user_id=uid,
-                workflow_type="daily_pipeline",
-                payload={"channels": ["tavily", "linkedin", "x"], "cron_date": utc_day},
-                idempotency_key=f"cron:{utc_day}",
-                active_dedup_key="discovery",
-                trigger_source="cron",
-            )
-            run_ids.append(str(run["id"]))
-            if created:
-                queued_count += 1
-            else:
-                reused_count += 1
+            rows = supabase.rpc("enqueue_digest_page", {
+                "p_day": utc_day, "p_after": cursor, "p_limit": 100,
+            }).execute().data
         except Exception as exc:
-            logger.error("Failed to enqueue daily cron run for user %s: %s", uid, exc)
-            errors.append({"user_id": uid, "error": str(exc)[:200]})
-
-    if queued_count:
-        _wake_worker()
+            raise HTTPException(503, "Digest queue temporarily unavailable. Retry today's trigger.") from exc
+        queued_page = False
+        for row in rows:
+            if row["outcome"] == "queued":
+                queued_count += 1
+                queued_page = True
+            elif row["outcome"] == "reused":
+                reused_count += 1
+            else:
+                reason = "Discovery already running" if row["outcome"] == "busy" else "Could not queue digest"
+                errors.append({"user_id": row["owner_id"], "error": reason})
+                continue
+            run_ids.append(row["run_id"])
+        if queued_page:
+            _wake_worker()
+        if len(rows) < 100:
+            break
+        cursor = rows[-1]["owner_id"]
 
     return {
         "status": "accepted",
@@ -483,20 +492,36 @@ def get_user_workflow_run(
 
 
 @app.get("/api/runs/{run_id}/events")
-def get_workflow_run_events(
+async def get_workflow_run_events(
     run_id: uuid.UUID,
+    request: Request,
     after_id: int = 0,
     limit: int = 100,
     user_id: str = Depends(get_current_user_id),
 ):
-    run = get_run(str(run_id), user_id)
-    if not run:
-        raise HTTPException(status_code=404, detail="Workflow run not found.")
-    return {"run": run, "events": list_run_events(str(run_id), user_id, after_id=after_id, limit=limit)}
+    cfg = get_settings()
+    key = cfg.SUPABASE_SERVICE_ROLE_KEY
+    headers = {"apikey": key}
+    if not key.startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        response = await request.app.state.progress_http.post(
+            f"{cfg.SUPABASE_URL.rstrip('/')}/rest/v1/rpc/workflow_progress",
+            headers=headers,
+            json={"p_owner": user_id, "p_run": str(run_id), "p_after": max(0, after_id),
+                  "p_limit": max(1, min(limit, 200))},
+        )
+        response.raise_for_status()
+        page = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(503, "Could not read workflow progress. Retry shortly.") from exc
+    if not page:
+        raise HTTPException(404, "Workflow run not found.")
+    return {"run": public_run(page["run"]), "events": page["events"]}
 
 
 @app.get("/api/runs/{run_id}/stream")
-async def stream_existing_workflow_run(
+def stream_existing_workflow_run(
     run_id: uuid.UUID,
     after_id: int | None = None,
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
@@ -565,7 +590,7 @@ def trigger_user_pipeline(
 
 
 @app.post("/api/jobs/run-pipeline/stream")
-async def stream_user_pipeline(
+def stream_user_pipeline(
     request: Request,
     payload: RunPipelineRequest | None = None,
     after_id: int | None = None,
@@ -603,7 +628,7 @@ async def stream_user_pipeline(
 
 
 @app.post("/api/jobs/submit-manual/stream")
-async def stream_manual_job_submission(
+def stream_manual_job_submission(
     request: Request,
     payload: ManualJobRequest,
     after_id: int | None = None,
@@ -739,31 +764,43 @@ def list_resumes(
     offset: int = 0,
     user_id: str = Depends(get_current_user_id),
 ):
-    """List paginated saved resume versions for the current user with signed Storage URLs."""
+    """List resume metadata. Sign a single PDF only when the owner opens it."""
     page_limit = max(1, min(limit, 100))
     page_offset = max(0, offset)
     supabase = get_supabase()
     resp = (
         supabase.table("resumes")
         .select(
-            "id, user_id, job_match_id, run_id, name, pdf_storage_path, tex_storage_path, "
-            "latex_content, extracted_text, is_active, created_at, updated_at, review_status"
+            "id, job_match_id, name, pdf_storage_path, is_active, created_at, updated_at, review_status"
         )
         .eq("user_id", user_id)
         .order("is_active", desc=True)
         .order("created_at", desc=True)
+        .order("id", desc=True)
         .range(page_offset, page_offset + page_limit - 1)
         .execute()
     )
     rows = resp.data or []
     for row in rows:
-        row["pdf_url"] = create_resume_signed_url(user_id, row.get("pdf_storage_path"), 3600)
+        row["has_pdf"] = bool(row.pop("pdf_storage_path", None))
     return {
         "resumes": rows,
         "limit": page_limit,
         "offset": page_offset,
         "has_more": len(rows) == page_limit,
     }
+
+
+@app.get("/api/resumes/{resume_id}/pdf")
+def open_resume_pdf(resume_id: uuid.UUID, download: bool = False, user_id: str = Depends(get_current_user_id)):
+    rows = (get_supabase().table("resumes").select("pdf_storage_path")
+            .eq("user_id", user_id).eq("id", str(resume_id)).limit(1).execute().data)
+    if not rows or not rows[0].get("pdf_storage_path"):
+        raise HTTPException(404, "No PDF is available for this resume.")
+    url = create_resume_signed_url(user_id, rows[0]["pdf_storage_path"], 300, download=download)
+    if not url:
+        raise HTTPException(503, "Could not open the PDF. Check your storage connection and retry.")
+    return JSONResponse({"url": url}, headers={"Cache-Control": "private, no-store"})
 
 
 @app.post("/api/resumes")
@@ -781,149 +818,89 @@ async def create_resume_version(
     enforce_user_rate_limit(request, user_id, "resume_ops", 30, window_seconds=300)
     if len(latex_content) > 500_000 or len(extracted_text) > 200_000:
         raise HTTPException(status_code=400, detail="Resume content exceeds allowed size limit.")
-    supabase = get_supabase()
+    tex_bytes = await _read_bounded_upload(tex_file) if tex_file else None
+    pdf_bytes = await _read_bounded_upload(pdf_file) if pdf_file else None
+    return await run_in_threadpool(
+        _save_resume, user_id, name, latex_content, extracted_text, set_active,
+        pdf_bytes, pdf_file.filename if pdf_file else None, tex_bytes,
+    )
+
+
+def _change_resume(user_id: str, resume_id: str, action: str, data: dict | None = None) -> dict:
+    row = get_supabase().rpc("change_resume_version", {
+        "p_user_id": user_id, "p_id": resume_id, "p_action": action, "p_data": data or {},
+    }).execute().data
+    if not row:
+        raise HTTPException(status_code=404, detail="Resume version not found")
+    return row
+
+
+def _save_resume(
+    user_id: str, name: str, latex: str, text: str, active: bool,
+    pdf: bytes | None, filename: str | None, source: bytes | None, *, typst: bool = False,
+) -> dict:
+    if source and not typst:
+        latex = source.decode("utf-8", errors="replace")
+    text = text.strip()
+    if pdf and not text:
+        text = _extract_text_from_bytes(filename or "resume.pdf", pdf).strip()
+    if not text and latex.strip():
+        text = _strip_latex_to_text(latex)
+    if active and not text:
+        raise HTTPException(status_code=422, detail="An active resume needs readable text.")
+    if len(latex) > 500_000 or len(text) > 200_000:
+        raise HTTPException(status_code=400, detail="Resume content exceeds allowed size limit.")
+
     resume_id = str(uuid.uuid4())
-    pdf_path: str | None = None
-    tex_path: str | None = None
-
-    final_latex = latex_content
-    final_text = extracted_text.strip()
-
-    if tex_file is not None:
-        tex_bytes = await _read_bounded_upload(tex_file)
-        if tex_bytes:
-            final_latex = tex_bytes.decode("utf-8", errors="replace")
-            tex_path = upload_resume_object(
-                user_id, f"{user_id}/{resume_id}.tex", tex_bytes, "application/x-tex"
-            )
-    elif final_latex.strip():
-        tex_path = upload_resume_object(
-            user_id,
-            f"{user_id}/{resume_id}.tex",
-            final_latex.encode("utf-8"),
-            "application/x-tex",
-        )
-
-    if pdf_file is not None:
-        pdf_bytes = await _read_bounded_upload(pdf_file)
-        if pdf_bytes:
-            if not final_text:
-                final_text = (await run_in_threadpool(
-                    _extract_text_from_bytes, pdf_file.filename or "resume.pdf", pdf_bytes
-                )).strip()
-            pdf_path = upload_resume_object(
-                user_id, f"{user_id}/{resume_id}.pdf", pdf_bytes, "application/pdf"
-            )
-
-    if not final_text and final_latex.strip():
-        final_text = _strip_latex_to_text(final_latex)
-
-    uploaded_paths = [p for p in (tex_path, pdf_path) if p]
+    paths = {}
     try:
-        if set_active:
-            supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
-
-        insert_res = (
-            supabase.table("resumes")
-            .insert(
-                {
-                    "id": resume_id,
-                    "user_id": user_id,
-                    "name": name.strip() or "Untitled Resume",
-                    "pdf_storage_path": pdf_path,
-                    "tex_storage_path": tex_path,
-                    "latex_content": final_latex,
-                    "extracted_text": final_text,
-                    "is_active": set_active,
-                }
-            )
-            .execute()
-        )
+        if source or latex.strip():
+            ext, mime = ("typ", "text/plain; charset=utf-8") if typst else ("tex", "application/x-tex")
+            paths["tex_storage_path"] = upload_resume_object(
+                user_id, f"{user_id}/{resume_id}.{ext}", source or latex.encode(), mime)
+        if pdf:
+            paths["pdf_storage_path"] = upload_resume_object(
+                user_id, f"{user_id}/{resume_id}.pdf", pdf, "application/pdf")
     except Exception:
-        if uploaded_paths:
-            delete_resume_objects(user_id, uploaded_paths)
+        if paths:
+            delete_resume_objects(user_id, list(paths.values()))
         raise
 
-    if set_active and final_text:
-        supabase.table("user_profiles").update(
-            {
-                "resume_text": final_text,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        ).eq("user_id", user_id).execute()
-
-    saved_row = insert_res.data[0]
-    saved_row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
-
-    return {"resume": saved_row}
+    try:
+        saved = _change_resume(user_id, resume_id, "create", {
+            **paths, "name": name.strip() or "Untitled Resume", "latex_content": latex,
+            "extracted_text": text, "is_active": active,
+        })
+    except APIError as exc:
+        # Only clean up confirmed database rejections. A timeout may follow a commit.
+        if paths and re.fullmatch(r"[0-9A-Z]{5}", str(exc.code)):
+            delete_resume_objects(user_id, list(paths.values()))
+        raise
+    saved["has_pdf"] = bool(saved.get("pdf_storage_path"))
+    return {"resume": saved}
 
 
 @app.patch("/api/resumes/{resume_id}/activate")
 def activate_resume_version(resume_id: str, user_id: str = Depends(get_current_user_id)):
-    """Select a resume version as active and sync its plain extracted text to user_profiles."""
-    supabase = get_supabase()
-    target = (
-        supabase.table("resumes")
-        .select("*")
-        .eq("id", resume_id)
-        .eq("user_id", user_id)
-        .single()
-        .execute()
-    )
-    if not target.data:
+    rows = (get_supabase().table("resumes").select("extracted_text,latex_content")
+            .eq("user_id", user_id).eq("id", resume_id).is_("job_match_id", "null")
+            .limit(1).execute().data)
+    if not rows:
         raise HTTPException(status_code=404, detail="Resume version not found")
-
-    row = target.data
-    plain_text = (row.get("extracted_text") or "").strip()
-    if not plain_text and row.get("latex_content"):
-        plain_text = _strip_latex_to_text(row["latex_content"])
-
-    supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
-    updated = (
-        supabase.table("resumes")
-        .update(
-            {
-                "is_active": True,
-                "extracted_text": plain_text,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        .eq("id", resume_id)
-        .eq("user_id", user_id)
-        .execute()
-    )
-
-    if plain_text:
-        supabase.table("user_profiles").update(
-            {
-                "resume_text": plain_text,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        ).eq("user_id", user_id).execute()
-
-    return {"resume": updated.data[0]}
+    text = rows[0].get("extracted_text") or _strip_latex_to_text(rows[0].get("latex_content") or "")
+    if not text.strip():
+        raise HTTPException(status_code=422, detail="An active resume needs readable text.")
+    return {"resume": _change_resume(user_id, resume_id, "activate", {"extracted_text": text})}
 
 
 @app.delete("/api/resumes/{resume_id}")
 def delete_resume_version(resume_id: str, user_id: str = Depends(get_current_user_id)):
     """Delete a resume version and remove its files from Supabase Storage."""
-    supabase = get_supabase()
-    target = (
-        supabase.table("resumes")
-        .select("pdf_storage_path, tex_storage_path")
-        .eq("id", resume_id)
-        .eq("user_id", user_id)
-        .single()
-        .execute()
-    )
-    if not target.data:
-        raise HTTPException(status_code=404, detail="Resume version not found")
-
-    paths = [p for p in [target.data.get("pdf_storage_path"), target.data.get("tex_storage_path")] if p]
+    target = _change_resume(user_id, resume_id, "delete")
+    paths = [p for p in [target.get("pdf_storage_path"), target.get("tex_storage_path")] if p]
     if paths:
         delete_resume_objects(user_id, paths)
 
-    supabase.table("resumes").delete().eq("id", resume_id).eq("user_id", user_id).execute()
     return {"deleted": True}
 
 
@@ -936,6 +913,7 @@ def list_jobs(
     limit: int = 50,
     offset: int = 0,
     include_jd: bool = False,
+    compact: bool = False,
     job_ids: str | None = None,
     user_id: str = Depends(get_current_user_id),
 ):
@@ -945,6 +923,8 @@ def list_jobs(
         "id, user_id, url, source_ats, company, title, compensation, match_score, "
         "missing_keywords, summary, why_match, status, applied_at, notes, created_at"
     )
+    if compact:
+        cols = "id,url,company,title,compensation,match_score,status,created_at"
     if include_jd:
         cols = f"{cols}, jd_markdown, resume_suggestions"
 
@@ -968,7 +948,7 @@ def list_jobs(
             query = query.eq("source_ats", source_ats)
         if min_score is not None:
             query = query.gte("match_score", min_score)
-        return query.order("created_at", desc=True).range(page_offset, page_offset + page_limit - 1).execute()
+        return query.order("created_at", desc=True).order("id", desc=True).range(page_offset, page_offset + page_limit - 1).execute()
 
     try:
         resp = fetch(f"{cols}, discovery_source_url")
@@ -989,21 +969,39 @@ def list_jobs(
     }
 
 
+def _answer_page(user_id: str, job_id: str, after_id: str | None = None, limit: int = 100) -> dict:
+    # IDs stay stable when a user edits an answer while another page is loading.
+    size = max(1, min(limit, 100))
+    query = (get_supabase().table("application_answers")
+             .select("id,job_match_id,user_id,question,draft_answer,final_answer,updated_at")
+             .eq("job_match_id", job_id).eq("user_id", user_id))
+    if after_id:
+        query = query.gt("id", after_id)
+    rows = query.order("id").limit(size + 1).execute().data or []
+    return {"answers": rows[:size], "next_answer_id": rows[size - 1]["id"] if len(rows) > size else None}
+
+
+@app.get("/api/jobs/{job_id}/answers")
+def list_job_answers(job_id: uuid.UUID, after_id: uuid.UUID | None = None, limit: int = 100,
+                     user_id: str = Depends(get_current_user_id)):
+    return _answer_page(user_id, str(job_id), str(after_id) if after_id else None, limit)
+
+
 @app.get("/api/jobs/{job_id}")
-def get_job_detail(
+async def get_job_detail(
     job_id: str,
     messages_limit: int = 100,
     messages_offset: int = 0,
+    resume_id: uuid.UUID | None = None,
     user_id: str = Depends(get_current_user_id),
 ):
     msg_limit = max(1, min(messages_limit, 200))
     msg_offset = max(0, messages_offset)
-    supabase = get_supabase()
-    job_resp = (
-        supabase.table("job_matches")
+    job_resp = await run_in_threadpool(
+        lambda: get_supabase().table("job_matches")
         .select(
             "id, user_id, url, source_ats, company, title, compensation, jd_markdown, discovery_source_url, "
-            "match_score, missing_keywords, resume_suggestions, summary, status, applied_at, notes, created_at"
+            "match_score, missing_keywords, resume_suggestions, summary, why_match, status, applied_at, notes, created_at"
         )
         .eq("id", job_id)
         .eq("user_id", user_id)
@@ -1013,53 +1011,52 @@ def get_job_detail(
     if not job_resp.data:
         raise HTTPException(status_code=404, detail="Job match not found")
 
-    answers_resp = (
-        supabase.table("application_answers")
-        .select("id, job_match_id, user_id, question, draft_answer, final_answer, updated_at")
-        .eq("job_match_id", job_id)
-        .eq("user_id", user_id)
-        .order("updated_at", desc=False)
-        .limit(100)
-        .execute()
-    )
-    chat_resp = (
-        supabase.table("chat_messages")
-        .select("id, job_match_id, user_id, role, content, created_at")
-        .eq("job_match_id", job_id)
-        .eq("user_id", user_id)
-        .order("created_at", desc=False)
-        .range(msg_offset, msg_offset + msg_limit - 1)
-        .execute()
-    )
-    mapped_resp = (
-        supabase.table("resumes")
-        .select(
-            "id, user_id, job_match_id, run_id, name, pdf_storage_path, tex_storage_path, "
-            "latex_content, extracted_text, is_active, created_at, updated_at, review_status"
+    def conversation():
+        answers_resp = _answer_page(user_id, job_id)
+        chat_resp = (
+            get_supabase().table("chat_messages")
+            .select("id, job_match_id, user_id, role, content, created_at")
+            .eq("job_match_id", job_id)
+            .eq("user_id", user_id)
+            .order("created_at", desc=False)
+            .range(msg_offset, msg_offset + msg_limit - 1)
+            .execute()
         )
-        .eq("job_match_id", job_id)
-        .eq("user_id", user_id)
-        .order("created_at", desc=True)
-        .limit(1)
-        .execute()
-    )
-    mapped_resume = mapped_resp.data[0] if mapped_resp.data else None
-    if mapped_resume and mapped_resume.get("pdf_storage_path"):
-        mapped_resume["pdf_url"] = create_resume_signed_url(
-            user_id, mapped_resume["pdf_storage_path"], 3600
-        )
+        return answers_resp, chat_resp
 
-    packets = (supabase.table("application_packets").select("*")
-               .eq("user_id", user_id).eq("job_match_id", job_id)
-               .order("created_at", desc=True).order("id", desc=True).limit(1).execute().data or [])
-    packet = packets[0] if packets else None
+    def application():
+        mapped_query = (
+            get_supabase().table("resumes")
+            .select(
+                "id, user_id, job_match_id, run_id, name, pdf_storage_path, tex_storage_path, "
+                "latex_content, extracted_text, is_active, created_at, updated_at, review_status"
+            )
+            .eq("job_match_id", job_id)
+            .eq("user_id", user_id)
+        )
+        if resume_id:
+            mapped_query = mapped_query.eq("id", str(resume_id))
+        mapped_resp = mapped_query.order("created_at", desc=True).limit(1).execute()
+        mapped_resume = mapped_resp.data[0] if mapped_resp.data else None
+        if mapped_resume:
+            mapped_resume["has_pdf"] = bool(mapped_resume.get("pdf_storage_path"))
+
+        packets = (get_supabase().table("application_packets").select("*")
+                   .eq("user_id", user_id).eq("job_match_id", job_id)
+                   .order("created_at", desc=True).order("id", desc=True).limit(1).execute().data or [])
+        packet = packets[0] if packets else None
+        return mapped_resume, packet
+
+    (answers_resp, chat_resp), (mapped_resume, packet) = await asyncio.gather(
+        run_in_threadpool(conversation), run_in_threadpool(application),
+    )
     if packet and (packet.get("posting_url") != job_resp.data.get("url")
                    or not packet.get("resume_updated_at") or source_only(job_resp.data)):
         packet = None
     messages = chat_resp.data or []
     return {
         "job": {**job_resp.data, "source_only": source_only(job_resp.data)},
-        "answers": answers_resp.data or [],
+        **answers_resp,
         "messages": messages,
         "mapped_resume": mapped_resume,
         "packet": packet,
@@ -1125,7 +1122,7 @@ def get_job_resume_suggestions(
 
 
 @app.post("/api/jobs/{job_id}/tailor-resume/stream")
-async def stream_tailor_resume_for_job(
+def stream_tailor_resume_for_job(
     job_id: str,
     request: Request,
     payload: TailorStreamRequest | None = None,
@@ -1435,7 +1432,7 @@ def delete_kb_item(item_id: str, user_id: str = Depends(get_current_user_id)):
 
 @app.post("/api/kb/sync-embeddings")
 def sync_kb_embeddings(request: Request, user_id: str = Depends(get_current_user_id)):
-    """Re-embed Upstash items and migrate any legacy Supabase knowledge_base_items into Upstash Vector."""
+    """Sync missing legacy entries without overwriting newer Upstash edits."""
     enforce_user_rate_limit(request, user_id, "kb_sync", 5, window_seconds=600)
     keys = get_effective_keys(user_id)
     if not is_vector_configured(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token):
@@ -1444,44 +1441,52 @@ def sync_kb_embeddings(request: Request, user_id: str = Depends(get_current_user
         raise HTTPException(status_code=400, detail="Voyage AI API key required in Settings.")
 
     supabase = get_supabase()
-    existing_upstash = list_kb_vectors(
-        keys.upstash_vector_rest_url,
-        keys.upstash_vector_rest_token,
-        user_id,
-    )
-    existing_ids = {item["id"] for item in existing_upstash}
-
-    synced = 0
-    # 1) Migrate any legacy pgvector rows that are not yet in Upstash Vector
     try:
-        legacy_resp = (
-            supabase.table("knowledge_base_items")
-            .select("id, title, category, content, created_at")
-            .eq("user_id", user_id)
-            .execute()
-        )
-        for row in legacy_resp.data or []:
-            if row["id"] in existing_ids:
-                continue
-            emb = embed_document(f"{row['title']}\n{row['content']}", api_key=keys.voyage_api_key)
-            upsert_kb_vector(
-                url=keys.upstash_vector_rest_url,
-                token=keys.upstash_vector_rest_token,
-                user_id=user_id,
-                item_id=row["id"],
-                vector=emb,
-                metadata={
-                    "title": row["title"],
-                    "category": row.get("category") or "project",
-                    "content": row["content"],
-                    "created_at": row.get("created_at") or datetime.now(timezone.utc).isoformat(),
-                },
-            )
-            synced += 1
+        existing = list_kb_vectors(keys.upstash_vector_rest_url, keys.upstash_vector_rest_token, user_id)
+        known = {item["id"] for item in existing}
+        rows = []
+        while True:
+            page = (supabase.table("knowledge_base_items")
+                    .select("id,title,category,content,created_at").eq("user_id", user_id)
+                    .order("id").range(len(rows), len(rows) + 99).execute().data)
+            rows.extend(page)
+            if len(page) < 100:
+                break
     except Exception as exc:
-        logger.warning("Legacy KB migration check skipped/failed: %s", exc)
+        raise HTTPException(503, "Could not read both knowledge stores. Retry synchronization.") from exc
 
-    return {"synced": synced}
+    results = []
+    for row in rows:
+        item = {"id": row["id"], "title": row["title"]}
+        results.append(item)
+        if row["id"] in known:
+            item["status"] = "skipped"
+            continue
+        stage = "embedding"
+        try:
+            # Voyage already retries transient failures. Reuse its vector on write retries.
+            vector = embed_document(f"{row['title']}\n{row['content']}", api_key=keys.voyage_api_key)
+            stage = "storage"
+            for attempt in range(3):
+                try:
+                    upsert_kb_vector(
+                        url=keys.upstash_vector_rest_url, token=keys.upstash_vector_rest_token,
+                        user_id=user_id, item_id=row["id"], vector=vector, metadata=row,
+                    )
+                    break
+                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                    if attempt == 2 or (isinstance(exc, httpx.HTTPStatusError)
+                                        and exc.response.status_code not in {408, 429, 500, 502, 503, 504}):
+                        raise
+                    time.sleep(0.5 * 2 ** attempt)
+            item["status"] = "synced"
+        except Exception as exc:
+            logger.warning("Knowledge sync %s failed (%s)", stage, type(exc).__name__)
+            item.update(status="failed", stage=stage)
+
+    counts = {status: sum(item["status"] == status for item in results)
+              for status in ("synced", "failed", "skipped")}
+    return JSONResponse(content={**counts, "items": results}, status_code=207 if counts["failed"] else 200)
 
 
 # --- GitHub Project -> Knowledge Base Agent ---
@@ -1670,7 +1675,7 @@ def github_oauth_callback(
     try:
         save_saved_github_credentials(user_id, resolved_username, access_token)
     except Exception as exc:
-        logger.warning("Could not persist GitHub OAuth credentials: %s", exc)
+        raise HTTPException(status_code=503, detail="Could not save GitHub access. Please reconnect.") from exc
 
     return {
         "connected": True,
@@ -1702,7 +1707,7 @@ def connect_github_and_list_repos(
     try:
         save_saved_github_credentials(user_id, resolved_username, token)
     except Exception as exc:
-        logger.warning("Could not persist GitHub creds: %s", exc)
+        raise HTTPException(status_code=503, detail="Could not save GitHub access. Please reconnect.") from exc
 
     return {
         "connected": True,
@@ -1714,12 +1719,15 @@ def connect_github_and_list_repos(
 
 @app.post("/api/github/disconnect")
 def disconnect_github(user_id: str = Depends(get_current_user_id)):
-    clear_saved_github_credentials(user_id)
+    try:
+        clear_saved_github_credentials(user_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Could not confirm GitHub disconnection. Please retry.") from exc
     return {"connected": False}
 
 
 @app.post("/api/github/import/stream")
-async def stream_github_project_import(
+def stream_github_project_import(
     payload: GitHubImportRequest,
     request: Request,
     after_id: int | None = None,
@@ -1738,8 +1746,8 @@ async def stream_github_project_import(
     if payload.github_token and payload.github_token.strip():
         try:
             save_saved_github_credentials(user_id, username, token)
-        except Exception:
-            pass
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Could not save GitHub access. Import was not queued.") from exc
 
     run, created = enqueue_or_get_run(
         user_id=user_id,
@@ -1880,54 +1888,60 @@ class ApplicationOutcomeRequest(BaseModel):
 
 
 class CopilotTurnRequest(BaseModel):
+    turn_id: uuid.UUID | None = None
     message: str = Field(min_length=1, max_length=8000)
     conversation_id: uuid.UUID | None = None
     job_match_id: str | None = Field(default=None, max_length=100)
 
 
 @app.get("/api/copilot/workspace")
-def get_copilot_workspace(user_id: str = Depends(get_current_user_id)):
+async def get_copilot_workspace(user_id: str = Depends(get_current_user_id)):
     """Return default workspace conversation, conversations, top Picks, active runs, and pending reviews."""
-    db = get_supabase()
-    default_conv = ensure_default_conversation(user_id)
-    convs = (
-        db.table("copilot_conversations")
-        .select("id,title,job_match_id,created_at,updated_at")
-        .eq("user_id", user_id)
-        .order("updated_at", desc=True)
-        .limit(50)
-        .execute()
-        .data
-        or []
-    )
-    picks = (
-        db.table("job_matches")
-        .select("id,company,title,status,match_score,compensation,summary,missing_keywords,created_at")
-        .eq("user_id", user_id)
-        .in_("status", ["new", "saved", "ready_to_apply"])
-        .order("match_score", desc=True)
-        .order("created_at", desc=True)
-        .limit(6)
-        .execute()
-        .data
-        or []
-    )
-    active_runs = [
-        r
-        for r in list_user_runs(user_id, limit=15)
-        if r.get("status") in ("queued", "running")
-    ]
-    proposals = (
-        db.table("copilot_proposals")
-        .select("id,job_match_id,action,payload,created_at")
-        .eq("user_id", user_id)
-        .eq("status", "pending")
-        .gt("expires_at", datetime.now(timezone.utc).isoformat())
-        .order("created_at", desc=True)
-        .limit(20)
-        .execute()
-        .data
-        or []
+    def threads():
+        db = get_supabase()
+        default_conv = ensure_default_conversation(user_id)
+        convs = (
+            db.table("copilot_conversations")
+            .select("id,title,job_match_id,created_at,updated_at")
+            .eq("user_id", user_id)
+            .order("updated_at", desc=True)
+            .limit(50)
+            .execute()
+            .data
+            or []
+        )
+        return default_conv, convs
+
+    def workspace():
+        picks = (
+            get_supabase().table("job_matches")
+            .select("id,company,title,status,match_score,compensation,summary,missing_keywords,created_at")
+            .eq("user_id", user_id)
+            .in_("status", ["new", "saved", "ready_to_apply"])
+            .order("match_score", desc=True)
+            .order("created_at", desc=True)
+            .limit(6)
+            .execute()
+            .data
+            or []
+        )
+        active_runs = list_user_runs(user_id, limit=15, active_only=True)
+        proposals = (
+            get_supabase().table("copilot_proposals")
+            .select("id,job_match_id,action,payload,created_at")
+            .eq("user_id", user_id)
+            .eq("status", "pending")
+            .gt("expires_at", datetime.now(timezone.utc).isoformat())
+            .order("created_at", desc=True)
+            .limit(20)
+            .execute()
+            .data
+            or []
+        )
+        return picks, active_runs, proposals
+
+    (default_conv, convs), (picks, active_runs, proposals) = await asyncio.gather(
+        run_in_threadpool(threads), run_in_threadpool(workspace),
     )
     return {
         "default_conversation": default_conv,
@@ -1980,11 +1994,12 @@ async def stream_copilot_turn(
     user_id: str = Depends(get_current_user_id),
 ):
     enforce_user_rate_limit(request, user_id, "copilot_chat", 30, window_seconds=60)
-    cid = str(payload.conversation_id) if payload.conversation_id else str(ensure_default_conversation(user_id)["id"])
+    cid = str(payload.conversation_id) if payload.conversation_id else str((await run_in_threadpool(ensure_default_conversation, user_id))["id"])
 
     async def events():
         try:
-            async for event in stream_copilot(user_id, payload.message, payload.job_match_id, cid):
+            async for event in stream_copilot(user_id, payload.message, payload.job_match_id, cid,
+                                              str(payload.turn_id) if payload.turn_id else None):
                 if event.get("type") == "run.linked":
                     _wake_worker()
                 yield f"data: {json.dumps(event)}\n\n"
@@ -2029,10 +2044,9 @@ def get_resume_changes(resume_id: str, user_id: str = Depends(get_current_user_i
             or []
         )
         original = src_rows[0] if src_rows else None
-    if original and original.get("pdf_storage_path"):
-        original["pdf_url"] = create_resume_signed_url(user_id, original["pdf_storage_path"], 3600)
-    if tailored.get("pdf_storage_path"):
-        tailored["pdf_url"] = create_resume_signed_url(user_id, tailored["pdf_storage_path"], 3600)
+    for version in (original, tailored):
+        if version:
+            version["has_pdf"] = bool(version.get("pdf_storage_path"))
 
     return {
         "resume": tailored,
@@ -2113,16 +2127,11 @@ def create_or_refresh_application_packet(
         raise HTTPException(status_code=409, detail="Review and approve a resume for this job first.")
     resume_id = resume["id"]
 
-    answers = (
-        db.table("application_answers")
-        .select("id,question,final_answer,draft_answer")
-        .eq("user_id", user_id)
-        .eq("job_match_id", job_id)
-        .order("id", desc=False)
-        .execute()
-        .data
-        or []
-    )
+    page = _answer_page(user_id, job_id)
+    answers = page["answers"]
+    while page["next_answer_id"]:
+        page = _answer_page(user_id, job_id, page["next_answer_id"])
+        answers.extend(page["answers"])
     snapshot = [
         {"id": a["id"], "question": a["question"], "answer": a.get("final_answer") or a.get("draft_answer") or ""}
         for a in answers
@@ -2207,7 +2216,7 @@ async def stream_workspace_copilot(
     async def events():
         try:
             async for event in stream_copilot(user_id, payload.message, payload.job_match_id,
-                                              str(payload.conversation_id)):
+                                              str(payload.conversation_id), str(payload.turn_id) if payload.turn_id else None):
                 if event.get("type") == "run.linked":
                     _wake_worker()
                 yield f"data: {json.dumps(event)}\n\n"
@@ -2344,15 +2353,8 @@ class RenderCVPreviewRequest(BaseModel):
 
 @app.get("/api/resumes/master")
 def get_master_resume(user_id: str = Depends(get_current_user_id)):
-    """Load structured Master Resume JSON (if saved), theme, signed PDF URL, and KB project entries."""
-    supabase = get_supabase()
+    """Load the current resume and project context without creating a storage URL."""
     master_data, theme, row, plain_text = load_master_resume_record(user_id)
-    pdf_url = (
-        create_resume_signed_url(user_id, row["pdf_storage_path"], 3600)
-        if row and row.get("pdf_storage_path")
-        else None
-    )
-
     kb_projects = retrieve_kb_projects_tool.invoke(
         {"user_id": user_id, "job_query": "", "top_k": 15}
     )
@@ -2362,7 +2364,9 @@ def get_master_resume(user_id: str = Depends(get_current_user_id)):
         "name": (row or {}).get("name") or "Master Resume",
         "theme": theme,
         "data": master_data.model_dump() if master_data else None,
-        "pdf_url": pdf_url,
+        "id": (row or {}).get("id"),
+        "has_pdf": bool((row or {}).get("pdf_storage_path")),
+        "pdf_url": None,
         "extracted_text": plain_text,
         "kb_projects": kb_projects,
     }
@@ -2376,7 +2380,6 @@ def save_master_resume(
 ):
     """Save structured Master Resume Form, compile formal RenderCV A4 PDF, upload to Storage, and set active."""
     enforce_user_rate_limit(request, user_id, "resume_ops", 30, window_seconds=300)
-    supabase = get_supabase()
     theme = payload.theme if payload.theme in VALID_THEMES else "engineeringresumes"
 
     try:
@@ -2389,56 +2392,10 @@ def save_master_resume(
         logger.error("RenderCV build failure: %s", exc)
         raise HTTPException(status_code=422, detail="Could not compile resume PDF. Check section fields.") from exc
 
-    resume_id = str(uuid.uuid4())
-    pdf_path = upload_resume_object(
-        user_id, f"{user_id}/{resume_id}.pdf", pdf_bytes, "application/pdf"
-    )
-    typ_path = upload_resume_object(
-        user_id,
-        f"{user_id}/{resume_id}.typ",
-        typst_src.encode("utf-8"),
-        "text/plain; charset=utf-8",
-    )
-
-    plain_text = structured_cv_to_text(payload.data)
-    serialized = serialize_master_cv(payload.data, theme=theme)
-    uploaded_paths = [p for p in (pdf_path, typ_path) if p]
-
-    try:
-        supabase.table("resumes").update({"is_active": False}).eq("user_id", user_id).execute()
-
-        insert_res = (
-            supabase.table("resumes")
-            .insert(
-                {
-                    "id": resume_id,
-                    "user_id": user_id,
-                    "name": (payload.name or "Master Resume").strip()[:120],
-                    "pdf_storage_path": pdf_path,
-                    "tex_storage_path": typ_path,
-                    "latex_content": serialized,
-                    "extracted_text": plain_text,
-                    "is_active": True,
-                }
-            )
-            .execute()
-        )
-    except Exception:
-        if uploaded_paths:
-            delete_resume_objects(user_id, uploaded_paths)
-        raise
-
-    if plain_text:
-        supabase.table("user_profiles").update(
-            {
-                "resume_text": plain_text,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-            }
-        ).eq("user_id", user_id).execute()
-
-    saved_row = insert_res.data[0]
-    saved_row["pdf_url"] = create_resume_signed_url(user_id, pdf_path, 3600)
-
+    saved_row = _save_resume(
+        user_id, (payload.name or "Master Resume")[:120], serialize_master_cv(payload.data, theme=theme),
+        structured_cv_to_text(payload.data), True, pdf_bytes, "resume.pdf", typst_src.encode(), typst=True,
+    )["resume"]
     return {"resume": saved_row, "page_count": pages, "theme": theme}
 
 
@@ -2489,7 +2446,7 @@ async def prefill_master_resume_form(
         if not raw_text:
             raise HTTPException(status_code=422, detail="No selectable text was found. Upload a searchable PDF or paste your resume text.")
     else:
-        _master, _theme, _row, existing_text = load_master_resume_record(user_id)
+        _master, _theme, _row, existing_text = await run_in_threadpool(load_master_resume_record, user_id)
         raw_text = existing_text
 
     if not raw_text.strip():
@@ -2575,16 +2532,16 @@ class UserKeyTestRequest(BaseModel):
 
 
 @app.post("/api/keys/groq-models")
-def list_groq_models_for_user(
+async def list_groq_models_for_user(
     payload: GroqModelsLookupRequest,
     request: Request,
     user_id: str = Depends(get_current_user_id),
 ):
     """Validate a Groq API key and list available chat models with rate-limit guidance."""
     enforce_user_rate_limit(request, user_id, "groq_models", 15, window_seconds=60)
-    raw_key = (payload.groq_api_key or "").strip() or get_effective_keys(user_id).groq_api_key
+    raw_key = (payload.groq_api_key or "").strip() or (await run_in_threadpool(get_effective_keys, user_id)).groq_api_key
     try:
-        return fetch_available_groq_models(raw_key)
+        return await fetch_groq_catalog(request.app.state.groq_http, raw_key)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

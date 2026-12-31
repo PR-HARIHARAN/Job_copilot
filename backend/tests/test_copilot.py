@@ -259,9 +259,9 @@ def test_stream_copilot_persists_non_null_activity_for_both_turns(message, inten
     ):
         asyncio.run(collect())
 
-    inserted_rows = tables["copilot_messages"].insert.call_args.args[0]
+    inserted_rows = [call.args[0] for call in tables["copilot_messages"].insert.call_args_list]
     assert len(inserted_rows) == 2
-    assert set(inserted_rows[0].keys()) == set(inserted_rows[1].keys())
+    assert inserted_rows[0]["id"] == inserted_rows[1]["turn_id"]
     assert inserted_rows[0]["activity"] == []
     assert inserted_rows[0]["proposal_id"] is None
     assert isinstance(inserted_rows[1]["activity"], list) and len(inserted_rows[1]["activity"]) > 0
@@ -438,3 +438,48 @@ def test_standalone_greeting_is_local(message):
     assert copilot._entry_step(copilot.CopilotState(
         message=message + " find jobs", user_id="u", conversation_id="chat"
     )) == "restore_conversation"
+
+
+def test_interrupted_workspace_turn_keeps_prompt_and_partial_reply():
+    from app.graphs import copilot
+
+    db = MagicMock()
+    query = db.table.return_value
+    for op in ("select", "eq", "limit", "insert"):
+        getattr(query, op).return_value = query
+    query.execute.return_value.data = [{"title": "New chat"}]
+    turn_id = str(uuid4())
+
+    async def broken(*args, **kwargs):
+        assert query.insert.call_args.args[0]["content"] == "my request"
+        yield "custom", {"type": "token", "token": "Partial"}
+        raise TimeoutError
+
+    async def consume():
+        async for _ in copilot.stream_copilot("owner", "my request", None, "conversation", turn_id):
+            pass
+
+    with patch.object(copilot, "get_supabase", return_value=db), patch.object(
+        copilot.copilot_graph, "astream", new=broken
+    ), pytest.raises(TimeoutError):
+        asyncio.run(consume())
+    prompt, reply = [call.args[0] for call in query.insert.call_args_list]
+    assert prompt["turn_id"] == reply["turn_id"] == turn_id
+    assert reply["content"] == "Partial\n\n[Reply interrupted]"
+
+
+def test_empty_model_stream_does_not_report_completion():
+    from app.graphs import copilot
+
+    async def empty(prompt):
+        yield SimpleNamespace(content="")
+
+    turn = CopilotState(user_id="owner", conversation_id="thread", message="Which skills?")
+    keys = SimpleNamespace(groq_api_key="fixture", groq_model="primary")
+    events = []
+    with (patch.object(copilot, "get_effective_keys", return_value=keys),
+          patch.object(copilot, "reserve_prompt"),
+          patch.object(copilot, "ChatGroq", return_value=SimpleNamespace(astream=empty)),
+          pytest.raises(ValueError, match="empty reply")):
+        asyncio.run(copilot.respond(turn, events.append))
+    assert not any(e.get("status") == "done" for e in events)

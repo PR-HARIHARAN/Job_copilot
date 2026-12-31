@@ -194,6 +194,7 @@ def create_resume_signed_url(
     user_id: str,
     storage_path: str | None,
     expires_in: int = 3600,
+    *, download: bool = False,
 ) -> str | None:
     """Create a temporary signed URL for S3 ('s3:...') or Supabase Storage object paths."""
     if not storage_path:
@@ -217,7 +218,7 @@ def create_resume_signed_url(
             }
             if key.lower().endswith(".pdf"):
                 params["ResponseContentType"] = "application/pdf"
-                params["ResponseContentDisposition"] = "inline"
+                params["ResponseContentDisposition"] = "attachment" if download else "inline"
             return client.generate_presigned_url(
                 "get_object",
                 Params=params,
@@ -231,7 +232,7 @@ def create_resume_signed_url(
     supabase = get_supabase()
     try:
         signed = supabase.storage.from_("resumes").create_signed_url(
-            safe_sb_path, expires_in
+            safe_sb_path, expires_in, options={"download": "resume.pdf"} if download else None
         )
         return signed.get("signedURL") or signed.get("signedUrl")
     except Exception as exc:

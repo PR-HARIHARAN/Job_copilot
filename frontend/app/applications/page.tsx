@@ -3,8 +3,8 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import Link from "next/link";
 import { ChartNoAxesColumnIncreasing, GripVertical, Plus, X } from "lucide-react";
-import { supabase, type JobMatch, type JobStatus } from "@/lib/supabase";
-import { apiFetch } from "@/lib/api";
+import { type JobStatus } from "@/lib/supabase";
+import { apiFetch, listJobSummaries, type JobSummary as JobMatch } from "@/lib/api";
 
 const stages: { key: JobStatus; label: string; empty: string }[] = [
   { key: "saved", label: "Saved", empty: "Jobs you save show up here." },
@@ -35,11 +35,11 @@ export default function TrackerPage() {
   const pending = useRef(new Set<string>());
 
   useEffect(() => {
-    void supabase.from("job_matches").select("*").order("created_at", { ascending: false })
-      .then(({ data, error }) => {
-        if (error) setError(error.message);
-        else setJobs((data as JobMatch[]) || []);
-      });
+    const controller = new AbortController();
+    void listJobSummaries(controller.signal).then(setJobs).catch(cause => {
+      if (!controller.signal.aborted) setError(cause.message);
+    });
+    return () => controller.abort();
   }, []);
 
   const visible = jobs.filter(job =>

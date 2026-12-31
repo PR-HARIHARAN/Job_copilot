@@ -49,7 +49,7 @@ def test_chat_graph_streams_sources_and_persists_one_completed_turn():
     assert any(e.get("sources") == [{"id": "p", "title": "Search project"}] for e in events)
     assert {"type": "token", "token": "My answer"} in events
     assert events[-1]["detail"] == "Reply saved"
-    turns = tables["chat_messages"].insert.call_args.args[0]
+    turns = [call.args[0] for call in tables["chat_messages"].insert.call_args_list]
     assert [t["role"] for t in turns] == ["user", "assistant"]
     assert all(t["job_match_id"] == "job" and t["user_id"] == "user" for t in turns)
     tables["resumes"].eq.assert_any_call("job_match_id", "job")

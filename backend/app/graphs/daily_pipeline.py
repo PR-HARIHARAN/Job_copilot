@@ -1233,6 +1233,16 @@ def _persist_match(state: PipelineState, config: RunnableConfig, job: dict, prep
             else:
                 raise
 
+    if existing_job_rows and (state.get("manual_jd_text") or state.get("manual_jd_url")) and not state.get("refresh_application_answers"):
+        # Refresh only analysis fields. Preserve tracker state, notes, links and reviewed answers.
+        changes = {key: value for key, value in insert_payload.items()
+                   if key not in {"user_id", "url", "status", "discovery_source_url"}}
+        refreshed = (supabase.table("job_matches").update(changes)
+                     .eq("id", saved_job["id"]).eq("user_id", user_id).execute().data)
+        if not refreshed:
+            raise RuntimeError("Could not refresh this job.")
+        saved_job = refreshed[0]
+
     if source_only(saved_job):
         _emit(config, {"step": "analyze", "status": "warning",
                        "message": "The saved posting needs a verified application link."})
@@ -1511,7 +1521,7 @@ def extract_manual_job(state: PipelineState, config: RunnableConfig) -> dict:
         .limit(1)
         .execute()
     )
-    if existing.data and not state.get("refresh_application_answers"):
+    if existing.data and not state.get("refresh_application_answers") and not pasted_text and not (app_url and jd_url and jd_url != app_url):
         row = existing.data[0]
         _emit(config, {
             "step": "extract",
@@ -1547,6 +1557,9 @@ def extract_manual_job(state: PipelineState, config: RunnableConfig) -> dict:
                 logger.error("Tavily manual extract failed: %s", exc)
                 _emit(config, {"step": "extract", "status": "warning", "message": f"Tavily extract warning: {exc}"})
 
+            finally:
+                tavily.close()
+
         # Fallback to direct HTTP text extraction for any URL Tavily couldn't read
         for u in urls_to_extract:
             if u not in extracted_map:
@@ -1574,8 +1587,15 @@ def extract_manual_job(state: PipelineState, config: RunnableConfig) -> dict:
         parts.append(jd_text)
     if existing.data and state.get("refresh_application_answers") and existing.data[0].get("jd_markdown"):
         parts.append(existing.data[0]["jd_markdown"])
+    # Bound provider content separately. Keep the complete user paste and give it
+    # priority when _posting_excerpt selects the scoring prompt.
+    if not parts and existing.data and pasted_text:
+        previous = existing.data[0].get("jd_markdown") or ""
+        if previous and pasted_text not in previous:
+            parts.append(previous)
+    parts = [part[:12000] for part in parts]
     if pasted_text:
-        parts.append(f"--- PASTED DETAILS ---\n{pasted_text}")
+        parts.insert(0, f"--- PASTED DETAILS ---\n{pasted_text}")
     combined_md = "\n\n".join(parts)
 
     if not combined_md.strip():
@@ -1601,7 +1621,7 @@ def extract_manual_job(state: PipelineState, config: RunnableConfig) -> dict:
             {
                 "url": primary_url,
                 "source_ats": _detect_ats(primary_url),
-                "jd_markdown": combined_md[:12000],
+                "jd_markdown": combined_md,
                 "application_form_prompts": form_labels.splitlines(),
             }
         ],

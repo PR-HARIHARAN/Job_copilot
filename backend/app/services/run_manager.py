@@ -113,6 +113,17 @@ def _is_unique_violation(exc: Exception) -> bool:
     return "23505" in text or "duplicate key" in text or "unique constraint" in text
 
 
+class RunInputConflict(ValueError):
+    """A different request already occupies this run or idempotency key."""
+
+
+def _normalized_payload(payload: dict | None) -> dict:
+    data = dict(payload or {})
+    if "channels" in data:
+        data["channels"] = sorted(set(data["channels"]))
+    return data
+
+
 def enqueue_or_get_run(
     *,
     user_id: str,
@@ -129,6 +140,15 @@ def enqueue_or_get_run(
     clean_idemp = (idempotency_key or "").strip()[:200]
     clean_dedup = (active_dedup_key or "").strip()[:200]
 
+    def reuse(existing: dict):
+        if (existing["workflow_type"] != workflow_type
+                or _normalized_payload(existing.get("payload")) != _normalized_payload(payload)):
+            raise RunInputConflict(
+                "A different request already uses this run. Your changes were not submitted. "
+                "Wait for the active task to finish, then submit again with a new request ID."
+            )
+        return public_run(existing), False
+
     # 1. Reuse existing non-cancelled idempotent run (e.g., same UTC day cron trigger)
     if clean_idemp:
         existing_idemp = (
@@ -144,7 +164,7 @@ def enqueue_or_get_run(
             or []
         )
         if existing_idemp:
-            return public_run(existing_idemp[0]), False
+            return reuse(existing_idemp[0])
 
     # 2. Reuse already-queued/running run matching active_dedup_key (per-user lock)
     if clean_dedup:
@@ -160,7 +180,7 @@ def enqueue_or_get_run(
             or []
         )
         if existing_active:
-            return public_run(existing_active[0]), False
+            return reuse(existing_active[0])
 
     run_id = str(uuid.uuid4())
     now = _now_utc()
@@ -201,7 +221,7 @@ def enqueue_or_get_run(
                 or []
             )
             if winner:
-                return public_run(winner[0]), False
+                return reuse(winner[0])
 
         if clean_idemp:
             winner = (
@@ -217,7 +237,7 @@ def enqueue_or_get_run(
                 or []
             )
             if winner:
-                return public_run(winner[0]), False
+                return reuse(winner[0])
         raise
 
 
@@ -236,7 +256,7 @@ def get_run(run_id: str, user_id: str) -> dict[str, Any] | None:
     return public_run(rows[0]) if rows else None
 
 
-def list_user_runs(user_id: str, workflow_type: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+def list_user_runs(user_id: str, workflow_type: str | None = None, limit: int = 20, *, active_only: bool = False) -> list[dict[str, Any]]:
     supabase = get_supabase()
     query = (
         supabase.table("workflow_runs")
@@ -245,6 +265,8 @@ def list_user_runs(user_id: str, workflow_type: str | None = None, limit: int = 
         .order("created_at", desc=True)
         .limit(max(1, min(limit, 50)))
     )
+    if active_only:
+        query = query.in_("status", ["queued", "running"])
     if workflow_type:
         query = query.eq("workflow_type", workflow_type)
     return [public_run(row) for row in query.execute().data or []]
@@ -342,7 +364,8 @@ def cancel_run(run_id: str, user_id: str) -> dict[str, Any] | None:
         if status == "queued":
             append_run_event(
                 run_id, user_id, "cancelled",
-                {"step": "cancelled", "status": "error", "message": "Run cancelled by user."},
+                {"step": "cancelled", "status": "error", "message": "Run cancelled by user.",
+                 "attempt": updated[0].get("attempt_count")},
             )
         return public_run(updated[0])
     return get_run(run_id, user_id)
@@ -429,7 +452,7 @@ def _mark_run_succeeded(run: dict, result: dict[str, Any], complete_event: dict[
             "updated_at": now_iso,
         }
     )
-    append_run_event(run_id, user_id, "complete", complete_event)
+    append_run_event(run_id, user_id, "complete", {**complete_event, "attempt": run.get("attempt_count")})
 
 
 def _mark_run_cancelled(run: dict, message: str = "Cancelled by user.") -> None:
@@ -450,7 +473,7 @@ def _mark_run_cancelled(run: dict, message: str = "Cancelled by user.") -> None:
         run_id,
         user_id,
         "cancelled",
-        {"step": "cancelled", "status": "error", "message": message},
+        {"step": "cancelled", "status": "error", "message": message, "attempt": run.get("attempt_count")},
     )
 
 
@@ -544,7 +567,7 @@ def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
                 "max_attempts": max_attempts + 1, "error": "", "updated_at": now.isoformat(),
             })
             append_run_event(run_id, user_id, "retry", {
-                "step": "retry", "status": "retrying", "retry_seconds": exc.seconds,
+                "step": "retry", "status": "retrying", "retry_seconds": exc.seconds, "attempt": attempts,
                 "message": f"Waiting {exc.seconds}s for model capacity. Progress saved.",
             })
             return
@@ -572,7 +595,7 @@ def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
             run_id,
             user_id,
             "error",
-            {"step": "error", "status": "error", "message": safe_msg},
+            {"step": "error", "status": "error", "message": safe_msg, "attempt": attempts},
         )
     else:
         _update_attempt(
@@ -591,7 +614,7 @@ def _mark_run_failed_or_retry(run: dict[str, Any], exc: Exception) -> None:
             "retry",
             {
                 "step": "plan",
-                "status": "thinking",
+                "status": "thinking", "attempt": attempts,
                 "message": f"Interrupted ({safe_msg}); queued retry ({attempts}/{max_attempts})...",
             },
         )
@@ -733,17 +756,17 @@ def _run_workflow_dispatch(
         )
         analyzed = res.get("analyzed_jobs") or []
         saved_job = analyzed[0] if analyzed else None
-        result = {"job_id": saved_job["id"] if saved_job else None, "job": saved_job}
+        if not saved_job:
+            raise ValueError("No job was saved. Check the link or paste the full job description.")
+        result = {"job_id": saved_job["id"], "job": saved_job}
         complete_event = {
             "step": "complete",
-            "status": "done" if saved_job else "warning",
-            "job_id": saved_job["id"] if saved_job else None,
+            "status": "done",
+            "job_id": saved_job["id"],
             "job": saved_job,
             "message": (
                 f"Ready! {saved_job.get('company', 'Company')} — {saved_job.get('title', 'Role')} "
                 f"({saved_job.get('match_score', 0)}% match)."
-                if saved_job
-                else "Could not save or match this opportunity. Check the messages above."
             ),
         }
         return result, complete_event
@@ -770,6 +793,8 @@ def _run_workflow_dispatch(
             config={"configurable": {"emit": emit, "run_id": run_id}},
         )
         saved_items = res.get("saved_items") or []
+        if not saved_items or len(saved_items) != len(repos):
+            raise ValueError(f"Imported {len(saved_items)} of {len(repos)} repositories. Review your library before retrying.")
         result = {"saved_items": saved_items}
         complete_event = {
             "step": "complete",
@@ -871,7 +896,7 @@ def execute_claimed_run(run: dict[str, Any], worker_id: str) -> None:
         if deadline_flag.is_set() or (deadline and _now_utc() >= deadline):
             raise RunDeadlineExceededError("Run exceeded execution deadline.")
         step_name = str(event.get("step") or event.get("type") or "progress")
-        append_run_event(run_id, user_id, step_name, event)
+        append_run_event(run_id, user_id, step_name, {**event, "attempt": attempts})
 
     try:
         if attempts > 1 and not (run.get("result") or {}).get("_search_checkpoint"):
@@ -919,51 +944,46 @@ async def subscribe_run_sse(
         while True:
             wake_event.clear()
             events = await asyncio.to_thread(list_run_events, run_id, user_id, cursor, 50)
-            terminal_seen = False
-
-            for row in events:
-                ev_id = int(row["id"])
-                payload = dict(row.get("payload") or {})
-                payload["run_id"] = str(run_id)
-                payload["event_id"] = ev_id
-                cursor = ev_id
-                yield f"id: {ev_id}\ndata: {json.dumps(payload)}\n\n"
-                last_ping = time.monotonic()
-                if payload.get("step") in _TERMINAL_EVENT_STEPS:
-                    terminal_seen = True
-
-            if terminal_seen:
-                break
-
             if not events:
                 run = await asyncio.to_thread(get_run, run_id, user_id)
-                if run and run.get("status") in _TERMINAL_STATUSES:
-                    # Drain one final time in case a terminal event arrived right before the status read
-                    final_events = await asyncio.to_thread(list_run_events, run_id, user_id, cursor, 50)
-                    for row in final_events:
-                        ev_id = int(row["id"])
-                        payload = dict(row.get("payload") or {})
-                        payload["run_id"] = str(run_id)
-                        payload["event_id"] = ev_id
-                        cursor = ev_id
-                        yield f"id: {ev_id}\ndata: {json.dumps(payload)}\n\n"
-                        if payload.get("step") in _TERMINAL_EVENT_STEPS:
-                            terminal_seen = True
-                    if not terminal_seen:
-                        status_val = run["status"]
-                        step = "complete" if status_val == "succeeded" else (
-                            "cancelled" if status_val == "cancelled" else "error"
-                        )
+                if not run:
+                    return
+                if run["status"] in _TERMINAL_STATUSES:
+                    events = await asyncio.to_thread(list_run_events, run_id, user_id, cursor, 50)
+                    if not events:
+                        step = {"succeeded": "complete", "failed": "error", "cancelled": "cancelled"}[run["status"]]
                         fallback = {
-                            "run_id": str(run_id),
-                            "step": step,
+                            **(run.get("result") or {}), "run_id": run_id, "step": step,
                             "status": "done" if step == "complete" else "error",
-                            "message": run.get("error") or f"Run {status_val}.",
-                            **(run.get("result") or {}),
+                            "attempt": run.get("attempt_count"),
+                            "message": run.get("error") or f"Run {run['status']}.",
                         }
                         yield f"data: {json.dumps(fallback)}\n\n"
-                    break
+                        return
 
+            for row in events:
+                cursor = int(row["id"])
+                payload = {**row["payload"], "run_id": run_id, "event_id": cursor}
+                terminal = payload.get("step") in _TERMINAL_EVENT_STEPS
+                if terminal:
+                    # A resumed run keeps old terminal events, even on earlier pages.
+                    if row is not events[-1]:
+                        continue
+                    run = await asyncio.to_thread(get_run, run_id, user_id)
+                    expected = {"complete": "succeeded", "error": "failed", "cancelled": "cancelled"}
+                    if not run or run["status"] != expected[payload["step"]]:
+                        continue
+                    if payload.get("attempt") is not None and payload["attempt"] != run.get("attempt_count"):
+                        continue
+                    if await asyncio.to_thread(list_run_events, run_id, user_id, cursor, 1):
+                        continue
+                    payload = {**(run.get("result") or {}), **payload}
+                yield f"id: {cursor}\ndata: {json.dumps(payload)}\n\n"
+                last_ping = time.monotonic()
+                if terminal:
+                    return
+
+            if not events:
                 now = time.monotonic()
                 if now - last_ping >= 12.0:
                     yield ": ping\n\n"

@@ -38,7 +38,7 @@ def test_ordered_migration_manifest_and_repeatable_guards():
 
     ordered = verify_migrations.load_ordered_migrations()
     versions = [m["version"] for m in ordered]
-    assert versions == [f"{i:04d}" for i in range(1, 17)]
+    assert versions == [f"{i:04d}" for i in range(1, 19)]
 
     # Match each incremental CREATE to its own earlier DROP on the same table.
     policy = re.compile(
@@ -94,6 +94,12 @@ def test_paginated_selective_reads_for_jobs_resumes_and_conversations():
             selected_cols = jobs_q.select.call_args.args[0]
             assert "jd_markdown" not in selected_cols
             jobs_q.range.assert_called_with(4, 5)
+
+            assert client.get("/api/jobs?compact=true").status_code == 200
+            compact = set(jobs_q.select.call_args.args[0].replace(" ", "").split(","))
+            assert compact == {"id", "url", "company", "title", "compensation", "match_score",
+                               "status", "created_at", "discovery_source_url"}
+            jobs_q.order.assert_called_with("id", desc=True)
 
             res_jobs_jd = client.get("/api/jobs?include_jd=true")
             assert res_jobs_jd.status_code == 200

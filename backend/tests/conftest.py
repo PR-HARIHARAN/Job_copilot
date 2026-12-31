@@ -24,7 +24,7 @@ def rest_db():
 
     def matches(row, params):
         for key, value in params.multi_items():
-            if key in {"select", "limit"}:
+            if key in {"select", "limit", "order"}:
                 continue
             op, expected = value.split(".", 1)
             actual = row.get(key)
@@ -55,6 +55,10 @@ def rest_db():
 
         params = request.url.params
         found = [row for row in table if matches(row, params)]
+        if "order" in params:
+            column, direction = params["order"].split(".")
+            assert direction in {"asc", "desc"}
+            found.sort(key=lambda row: row[column], reverse=direction == "desc")
         if request.method == "PATCH":
             for row in found:
                 row.update(json.loads(request.content))

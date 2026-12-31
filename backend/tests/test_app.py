@@ -1173,3 +1173,21 @@ def test_rate_limiting_and_schema_validation():
         assert statuses[15] == 429
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize("remaining", [None, [{"github_token_enc": "still present"}], [{}], []])
+def test_disconnect_requires_verified_removal(remaining):
+    from app import main
+    from fastapi import HTTPException
+
+    with patch("app.services.user_keys.get_supabase") as db:
+        query = db.return_value.table.return_value
+        query.select.return_value.eq.return_value.limit.return_value.execute.return_value.data = remaining
+        if remaining == []:
+            assert main.disconnect_github("owner") == {"connected": False}
+            assert query.update.call_count == 2
+        else:
+            with pytest.raises(HTTPException) as exc:
+                main.disconnect_github("owner")
+            assert exc.value.status_code == 503
+            assert query.update.call_count == 1

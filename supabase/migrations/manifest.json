@@ -15,6 +15,8 @@
     { "version": "0013", "file": "migration_v13_job_discovery_source.sql", "description": "Preserve the social post behind a discovered application link" },
     { "version": "0014", "file": "migration_v14_api_key_access.sql", "description": "Restrict credential changes to the backend service role" },
     { "version": "0015", "file": "migration_v15_packet_review.sql", "description": "Atomic application review and tracker transitions" },
-    { "version": "0016", "file": "migration_v16_worker_cooldown.sql", "description": "Defer claims during model cooldown" }
+    { "version": "0016", "file": "migration_v16_worker_cooldown.sql", "description": "Defer claims during model cooldown" },
+    { "version": "0017", "file": "migration_v17_resume_versions.sql", "description": "Atomic resume version and profile updates" },
+    { "version": "0018", "file": "migration_v18_workflow_batches.sql", "description": "Batch digest enqueue and read run progress in one snapshot" }
   ]
 }

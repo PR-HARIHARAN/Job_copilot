@@ -268,8 +268,12 @@ def test_durable_run_dedup_and_idempotency_prevents_duplicate_discovery():
     with patch.object(run_manager, "get_supabase", return_value=db):
         original, created = daily("2026-12-18")
         assert created
+        with pytest.raises(run_manager.RunInputConflict):
+            enqueue_or_get_run(user_id="user-1", workflow_type="daily_pipeline",
+                               active_dedup_key="discovery", payload={"channels": ["linkedin"]})
         manual, created = enqueue_or_get_run(
             user_id="user-1", workflow_type="daily_pipeline", active_dedup_key="discovery",
+            payload={"channels": ["tavily"]},
         )
         assert not created and manual["id"] == original["id"]
 
@@ -357,17 +361,21 @@ def test_worker_crash_reclaim_single_execution_and_retry_exhaustion():
 
 def test_cron_enqueues_durably_records_per_user_errors_and_serves_runs():
     db = _InMemoryDurableDB()
-    db.profiles = [
-        {"user_id": "u-ok", "onboarding_completed": True},
-        {"user_id": "u-bad", "onboarding_completed": True},
-    ]
-
-    orig_enqueue = enqueue_or_get_run
-
-    def selective_enqueue(**kwargs):
-        if kwargs["user_id"] == "u-bad":
-            raise RuntimeError("corrupt profile constraint")
-        return orig_enqueue(**kwargs)
+    # The SQL integration test exercises per-owner writes and conflicts. Here
+    # exercise the HTTP boundary with a full page and a partial second page.
+    pages = []
+    def enqueue_page(fn, params):
+        assert fn == "enqueue_digest_page"
+        pages.append(params)
+        if len(pages) == 1:
+            run, _ = enqueue_or_get_run(user_id="u-ok", workflow_type="daily_pipeline",
+                                        idempotency_key="cron:" + params["p_day"], trigger_source="cron")
+            return SimpleNamespace(data=[
+                {"owner_id": "u-ok", "outcome": "queued", "run_id": run["id"]},
+                *[{"owner_id": str(i), "outcome": "reused", "run_id": str(i)} for i in range(99)],
+            ])
+        assert params["p_after"] == "98"
+        return SimpleNamespace(data=[{"owner_id": "u-bad", "outcome": "failed"}])
 
     cfg = SimpleNamespace(
         is_production=False,
@@ -379,8 +387,10 @@ def test_cron_enqueues_durably_records_per_user_errors_and_serves_runs():
     with patch("app.main.get_settings", return_value=cfg), patch(
         "app.main.get_supabase", return_value=db
     ), patch("app.services.run_manager.get_supabase", return_value=db), patch(
-        "app.main.enqueue_or_get_run", side_effect=selective_enqueue
-    ):
+        "app.main._wake_worker"
+    ) as wake, patch.object(db, "rpc", side_effect=lambda fn, params: SimpleNamespace(
+        execute=lambda: enqueue_page(fn, params)
+    )):
         res = client.post(
             "/api/cron/daily-digest",
             headers={"Authorization": "Bearer super-cron-secret"},
@@ -388,7 +398,10 @@ def test_cron_enqueues_durably_records_per_user_errors_and_serves_runs():
         assert res.status_code == 202
         body = res.json()
         assert body["queued"] == 1
-        assert body["already_queued"] == 0
+        assert body["already_queued"] == 99
+        assert len(pages) == 2 and pages[0]["p_day"] == pages[1]["p_day"]
+        assert pages[0]["p_after"] is None and len(body["run_ids"]) == 100
+        wake.assert_called_once()
         assert len(body["errors"]) == 1 and body["errors"][0]["user_id"] == "u-bad"
 
         # Inspect persisted cron run records
@@ -965,3 +978,30 @@ def test_transient_digest_failure_retries_only_delivery():
         assert [call.kwargs["idempotency_key"] for call in send.call_args_list] == ["digest/" + row["id"]] * 2
         tavily.assert_not_called()
         score.assert_not_called()
+
+
+def test_replay_skips_failed_attempt_across_event_pages():
+    rows = [{"id": n, "payload": {"step": "analyze"}} for n in range(1, 52)]
+    rows[49]["payload"] = {"step": "error", "status": "error"}
+    rows[50]["payload"] = {"step": "complete", "status": "done"}
+
+    async def collect():
+        return [json.loads(frame.split("data: ")[1]) async for frame in run_manager.subscribe_run_sse("run", "owner")]
+
+    def events(run_id, user_id, cursor, limit):
+        return [row for row in rows if row["id"] > cursor][:limit]
+
+    with patch.object(run_manager, "list_run_events", side_effect=events), patch.object(
+        run_manager, "get_run", return_value={"status": "succeeded", "result": {"job": {"id": "saved"}}}
+    ):
+        frames = asyncio.run(collect())
+    assert [frame["step"] for frame in frames] == ["analyze"] * 49 + ["complete"]
+    assert frames[-1]["job"]["id"] == "saved"
+
+
+def test_changed_description_cannot_reuse_idempotency_key():
+    with patch.object(run_manager, "get_supabase", return_value=_InMemoryDurableDB()):
+        kwargs = dict(user_id="owner", workflow_type="manual_job", idempotency_key="same")
+        enqueue_or_get_run(**kwargs, payload={"jd_text": "original"})
+        with pytest.raises(run_manager.RunInputConflict):
+            enqueue_or_get_run(**kwargs, payload={"jd_text": "revised"})

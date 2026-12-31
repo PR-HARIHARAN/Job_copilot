@@ -78,6 +78,7 @@ class CopilotState(BaseModel):
     user_id: str = Field(min_length=1)
     conversation_id: str = Field(min_length=1)
     message: str = Field(min_length=1, max_length=8000)
+    turn_id: str = ""
     job_hint_id: str | None = None
     job_match_id: str | None = None
     candidate_jobs: list[CandidateJob] = Field(default_factory=list)
