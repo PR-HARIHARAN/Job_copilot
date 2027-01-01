@@ -228,7 +228,7 @@ def get_effective_keys(user_id: str) -> UserRuntimeKeys:
         smtp_email=(row.get("smtp_email") or "").strip(),
         smtp_app_password=u_smtp_pw,
         resend_api_key=u_resend,
-        from_email=(row.get("from_email") or "").strip() or "Job Copilot <onboarding@resend.dev>",
+        from_email=(row.get("from_email") or "").strip() or "JobCopilot <onboarding@resend.dev>",
         s3_endpoint_url=u_s3_endpoint,
         s3_bucket=u_s3_bucket,
         s3_region=u_s3_region,
@@ -600,7 +600,7 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
 
     if clean_provider == "resend":
         key, _ = _pick("resend_api_key", "resend_api_key_enc")
-        from_email = (ov.get("from_email") or "").strip() or (row.get("from_email") or "").strip() or "Job Copilot <onboarding@resend.dev>"
+        from_email = (ov.get("from_email") or "").strip() or (row.get("from_email") or "").strip() or "JobCopilot <onboarding@resend.dev>"
         if not key:
             return {"ok": False, "provider": "resend", "message": "Enter a Resend API key first."}
         with httpx.Client(timeout=10.0, follow_redirects=False) as client:
@@ -721,7 +721,7 @@ def test_provider_key(user_id: str, provider: str, overrides: dict | None = None
             domain_note = (
                 f" Verified domain(s): {', '.join(verified_domains)}."
                 if verified_domains
-                else " No custom domain verified yet (use onboarding@resend.dev to test sending to your own Resend email)."
+                else " The default sender delivers only to your Resend account email."
             )
             return {"ok": True, "provider": "resend", "message": f"Working! Resend API key is valid.{domain_note}"}
 

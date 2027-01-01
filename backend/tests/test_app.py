@@ -755,10 +755,10 @@ def test_resend_sending_access_key_verification():
             "resend",
             {
                 "resend_api_key": "re_test_valid_sending_key",
-                "from_email": "Job Copilot <onboarding@resend.dev>",
                 "test_to_email": "owner@example.com",
             },
         )
+    assert mock_http.post.call_args.kwargs["json"]["from"] == "JobCopilot <onboarding@resend.dev>"
     assert result["ok"] is True
 
     invalid_resp = MagicMock(

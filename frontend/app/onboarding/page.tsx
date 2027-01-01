@@ -190,7 +190,7 @@ const KEY_STEP_GUIDES: Record<number, SimpleStepGuide> = {
     freeTier: "3,000 free emails/month via Resend.",
     howTo: [
       "Sign up at Resend, open API Keys -> Create API Key (re_...).",
-      "Verify your domain under Domains (or use onboarding@resend.dev to test sending to your own signup email).",
+      "Use the same email for Resend and JobCopilot to receive alerts with the default sender.",
     ],
     linkLabel: "Open Resend Dashboard",
     linkUrl: "https://resend.com/api-keys",
@@ -260,6 +260,8 @@ export default function OnboardingPage() {
   const [upstashToken, setUpstashToken] = useState("");
   const [resendKey, setResendKey] = useState("");
   const [fromEmail, setFromEmail] = useState("");
+  const defaultSender = "JobCopilot <onboarding@resend.dev>";
+  const usesDefaultSender = !fromEmail.trim() || /(^|<)onboarding@resend\.dev>?$/i.test(fromEmail.trim());
   const [s3EndpointUrl, setS3EndpointUrl] = useState("");
   const [s3Bucket, setS3Bucket] = useState("");
   const [s3Region, setS3Region] = useState("auto");
@@ -420,7 +422,9 @@ export default function OnboardingPage() {
     if (targetStep === 7) {
       if (resendKey.trim() || keyStatus?.keys.resend_api_key.configured) payload.email_provider = "resend";
       if (resendKey.trim()) payload.resend_api_key = resendKey.trim();
-      if (fromEmail.trim()) payload.from_email = fromEmail.trim();
+      if (fromEmail.trim() !== (keyStatus?.from_email ?? "").trim()) {
+        payload.from_email = fromEmail.trim() || defaultSender;
+      }
     }
     if (targetStep === 8) {
       if (s3EndpointUrl.trim()) payload.s3_endpoint_url = s3EndpointUrl.trim();
@@ -1450,7 +1454,7 @@ export default function OnboardingPage() {
                   </div>
                 )}
 
-                {/* Step 7: Resend Daily Alerts ONLY + Clear Verified Sender Example */}
+                {/* Step 7: Resend daily alerts */}
                 {step === 7 && (
                   <div className="space-y-3">
                     <div>
@@ -1490,41 +1494,31 @@ export default function OnboardingPage() {
                       </div>
                     </div>
 
-                    <div>
-                      <label
-                        htmlFor="onboarding-from-email"
-                        className="origin-mono-label mb-1.5 block text-originSlate"
-                      >
-                        Verified Sender Email
-                      </label>
-                      <input
-                        id="onboarding-from-email"
-                        name="fromEmail"
-                        type="text"
-                        value={fromEmail}
-                        onChange={(e) => {
-                          setFromEmail(e.target.value);
-                          clearStepTestResult(7);
-                        }}
-                        placeholder="JobCopilot <alerts@yourdomain.com>"
-                        className="min-h-[46px] w-full rounded-2xl border border-originSlate/30 bg-[var(--surface-high)] px-4 py-2.5 text-sm text-originInk outline-none focus:border-originDeep"
-                      />
-                      <div className="mt-2 rounded-xl border border-originMist bg-[var(--surface-high)] p-3 text-xs text-originSubtle space-y-1">
-                        <p className="font-semibold text-originDeep">Examples for Verified Sender:</p>
-                        <p>
-                          • <strong>With your own domain verified in Resend:</strong>{" "}
-                          <code className="rounded bg-originCanvas px-1.5 py-0.5 text-[11px] text-originInk">
-                            JobCopilot &lt;alerts@hariharan.dev&gt;
-                          </code>
-                        </p>
-                        <p>
-                          • <strong>Testing without a custom domain yet:</strong>{" "}
-                          <code className="rounded bg-originCanvas px-1.5 py-0.5 text-[11px] text-originInk">
-                            JobCopilot &lt;onboarding@resend.dev&gt;
-                          </code>{" "}
-                          (delivers only to your Resend account email)
-                        </p>
-                      </div>
+                    <div className="space-y-2 text-xs text-originSlate">
+                      <p className="leading-relaxed">
+                        {!usesDefaultSender
+                          ? <>Sending from {fromEmail.trim()}</>
+                          : <>The default sender works when your Resend account email matches <strong>{userEmail}</strong>.</>}
+                      </p>
+                      <details>
+                        <summary className="cursor-pointer text-originDeep">Custom sender (optional)</summary>
+                        <label htmlFor="onboarding-from-email" className="mt-3 mb-1.5 block">
+                          Sender on your verified Resend domain
+                        </label>
+                        <input
+                          id="onboarding-from-email"
+                          name="fromEmail"
+                          type="text"
+                          value={fromEmail}
+                          onChange={(e) => {
+                            setFromEmail(e.target.value);
+                            clearStepTestResult(7);
+                          }}
+                          placeholder={defaultSender}
+                          className="min-h-[46px] w-full rounded-2xl border border-originSlate/30 bg-[var(--surface-high)] px-4 py-2.5 text-sm text-originInk outline-none focus:border-originDeep"
+                        />
+                        <p className="mt-2">Leave blank to use {defaultSender}.</p>
+                      </details>
                     </div>
 
                     <p className="flex items-center gap-1.5 text-[11px] text-originSlate">
