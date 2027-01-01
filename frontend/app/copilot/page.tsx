@@ -31,6 +31,7 @@ type Message = {
 type RunEvent = { id: number; event_type: string; payload: {
   attempt?: number; status?: string; message?: string; job_id?: string; provider?: string;
   company?: string; verdict?: string; screened_jobs?: ScreenedPosting[];
+  url?: string; discovery_source_url?: string; title?: string; location?: string;
 } };
 type ReviewJob = Pick<JobMatch, "company" | "title" | "url"> & { location: string };
 type SearchRun = {
@@ -264,7 +265,9 @@ function otherPostings(run: SearchRun, matches: JobMatch[]): ScreenedPosting[] {
   const review = (run.result?.review_jobs ?? []).map(job => ({ ...job, verdict: "uncertain" }));
   const rejected = run.events.flatMap(({event_type, payload}) =>
     event_type === "filter" && payload.status === "reject" && payload.verdict
-      ? [{company: payload.company ?? "", verdict: payload.verdict, reason: payload.message}]
+      ? [{company: payload.company ?? "", verdict: payload.verdict, reason: payload.message,
+          title: payload.title, location: payload.location, url: payload.url,
+          discovery_source_url: payload.discovery_source_url}]
       : []);
   return [...review, ...rejected];
 }

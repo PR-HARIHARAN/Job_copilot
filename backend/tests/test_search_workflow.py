@@ -305,6 +305,10 @@ def test_interactive_search_preserves_all_eleven_screening_decisions():
     assert [p["verdict"] for p in cards] == verdicts
     assert all(p["reason"] and "jd_markdown" not in p for p in cards)
     assert cards[2]["discovery_source_url"] == jobs[2]["discovery_source_url"]
+    rejected = next(e for e in events if e.get("status") == "reject" and e.get("company") == "Employer 2")
+    assert rejected["url"] == jobs[2]["url"]
+    assert rejected["discovery_source_url"] == jobs[2]["discovery_source_url"]
+    assert "jd_markdown" not in rejected
     assert cards[4]["title"] == "Jobs directory"
     assert cards[-1]["reason"] == "Reason 10"
 

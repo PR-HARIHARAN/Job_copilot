@@ -940,6 +940,9 @@ def check_eligibility(state: PipelineState, config: RunnableConfig) -> dict:
                     "step": "filter", "verdict": verdict,
                     "status": {"open": "keep", "uncertain": "review"}.get(verdict, "reject"),
                     "company": decision.company_name,
+                    **({"url": job["url"], "discovery_source_url": job.get("discovery_source_url"),
+                        "title": decision.role_title[:180], "location": decision.location[:150]}
+                       if state.get("send_digest") is False else {}),
                     "message": reason[:300],
                 })
             record(job, verdict, reason, decision)
