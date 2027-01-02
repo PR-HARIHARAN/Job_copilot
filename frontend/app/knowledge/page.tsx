@@ -3,10 +3,10 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
-import { GitHubProfilePreview, GitHubRepoOption } from "@/components/GitHubPreview";
+import { GitHubLoadStatus, GitHubProfilePreview, GitHubRepoOption } from "@/components/GitHubPreview";
 import { ArrowUpRight, Check, GitFork, Github, Lock, Plus, RefreshCw, Star, Trash2, X } from "lucide-react";
-import { apiFetch, completeGitHubOAuth, connectGitHubAndListRepos, disconnectGitHub, getGitHubOAuthUrl, getGitHubStatus, streamGitHubImport, type GitHubRepo } from "@/lib/api";
-import { supabase } from "@/lib/supabase";
+import { apiFetch, completeGitHubOAuth, connectGitHubAndListRepos, disconnectGitHub, getGitHubStatus, streamGitHubImport, type GitHubRepo } from "@/lib/api";
+import { connectGitHub, needsGitHubReconnect } from "@/lib/githubConnection";
 import type { KnowledgeBaseItem } from "@/lib/supabase";
 
 const categories:[KnowledgeBaseItem["category"],string][]=[["project","Project"],["story","Story"],["skill","Skill"],["failure","Lesson learned"]];
@@ -46,47 +46,51 @@ export default function KnowledgePage(){
   const [githubName,setGithubName]=useState("");
   const [notice,setNotice]=useState(""),[error,setError]=useState("");
   const load=async()=>{try{const r=await apiFetch<{items:KnowledgeBaseItem[]}>("/api/kb");setItems(r.items||[])}catch(cause){setError((cause as Error).message)}};
-  const [githubNeedsReconnect, setGithubNeedsReconnect] = useState(false);
+  const [githubError, setGithubError] = useState("");
+  const [loadingGithub, setLoadingGithub] = useState(true);
+  const [connecting, setConnecting] = useState(false);
   const startedGitHub = useRef(false);
+
+  async function initializeGitHub() {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get("code");
+    const state = params.get("state");
+    setLoadingGithub(true);
+    setGithubError("");
+    try {
+      if (state && (code || params.has("error"))) {
+        window.history.replaceState(window.history.state, "", "/knowledge");
+        if (!code) throw new Error("GitHub authorization cancelled. Reconnect GitHub to continue.");
+        const connected = await completeGitHubOAuth(code, state, `${window.location.origin}/knowledge`);
+        setGithubName(connected.github_username);
+        setRepos(connected.repos);
+        return;
+      }
+      const status = await getGitHubStatus();
+      if (!status.connected) {
+        setGithubName("");
+        setRepos([]);
+        setSelected([]);
+        return;
+      }
+      setGithubName(status.github_username);
+      const connected = await connectGitHubAndListRepos({});
+      setGithubName(connected.github_username);
+      setRepos(connected.repos);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : "Could not load GitHub repositories.";
+      setGithubError(code ? "Could not authorize repository access. Reconnect GitHub to retry." : message);
+      setRepos([]);
+      setSelected([]);
+    } finally {
+      setLoadingGithub(false);
+    }
+  }
 
   useEffect(() => {
     if (startedGitHub.current) return;
     startedGitHub.current = true;
     void load();
-
-    async function initializeGitHub() {
-      const params = new URLSearchParams(window.location.search);
-      const code = params.get("code");
-      const state = params.get("state");
-      try {
-        if (code && state) {
-          window.history.replaceState({}, "", "/knowledge");
-          const connected = await completeGitHubOAuth(code, state, `${window.location.origin}/knowledge`);
-          setGithubName(connected.github_username);
-          setRepos(connected.repos);
-          return;
-        }
-        const status = await getGitHubStatus();
-        if (!status.connected) return;
-        setGithubName(status.github_username);
-        if (!status.has_token) {
-          setGithubNeedsReconnect(true);
-          return;
-        }
-        const connected = await connectGitHubAndListRepos({});
-        setGithubName(connected.github_username);
-        setRepos(connected.repos);
-      } catch (cause) {
-        const message = (cause as Error).message;
-        if (/reconnect github|github api error \(401\)|bad credentials/i.test(message)) {
-          setGithubNeedsReconnect(true);
-          setRepos([]);
-          setSelected([]);
-        } else {
-          setError(message);
-        }
-      }
-    }
     void initializeGitHub();
   }, []);
   async function add(e:React.FormEvent){e.preventDefault();if(!title.trim()||!content.trim())return;setBusy(true);try{await apiFetch("/api/kb",{method:"POST",body:JSON.stringify({title,category,content})});setTitle("");setContent("");setAdding(false);await load();setNotice("Knowledge added")}catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
@@ -105,25 +109,29 @@ export default function KnowledgePage(){
     }catch(cause){setError((cause as Error).message)}finally{setBusy(false)}
   }
   async function connect() {
-    setError("");
-    const origin = window.location.origin;
+    setConnecting(true);
     try {
-      const result = await getGitHubOAuthUrl(`${origin}/knowledge`);
-      window.location.href = result.url;
-    } catch (cause) {
-      const message = (cause as Error).message;
-      if (!/not configured/i.test(message)) { setError(message); return; }
-      const { data, error: userError } = await supabase.auth.getUser();
-      if (userError) { setError(userError.message); return; }
-      const options = { scopes: "read:user", redirectTo: `${origin}/auth/callback?next=%2Fknowledge` };
-      const linked = data.user?.identities?.some(identity => identity.provider === "github");
-      const { error } = linked
-        ? await supabase.auth.signInWithOAuth({ provider: "github", options })
-        : await supabase.auth.linkIdentity({ provider: "github", options });
-      if (error) setError(error.message);
+      await connectGitHub();
+    } catch {
+      setGithubError("Could not reconnect GitHub. Please try again.");
+      setConnecting(false);
     }
   }
-  async function disconnect(){try{await disconnectGitHub();setGithubName("");setGithubNeedsReconnect(false);setRepos([]);setSelected([])}catch(cause){setError((cause as Error).message)}}
+  async function disconnect() {
+    if (connecting || loadingGithub || busy) return;
+    setConnecting(true);
+    try {
+      await disconnectGitHub();
+      setGithubName("");
+      setGithubError("");
+      setRepos([]);
+      setSelected([]);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setConnecting(false);
+    }
+  }
   async function importRepos(){const chosen=repos.filter(r=>selected.includes(r.full_name));if(!chosen.length)return;setBusy(true);setNotice("");setError("");try{await streamGitHubImport({repos:chosen.map(r=>({full_name:r.full_name,name:r.name,html_url:r.html_url,description:r.description,language:r.language,topics:r.topics,user_notes:""}))},evt=>setNotice(evt.message));await load();setSelected([])}catch(cause){setNotice("");setError((cause as Error).message)}finally{setBusy(false)}}
   return (
     <div className="panel-page knowledge-page">
@@ -178,18 +186,19 @@ export default function KnowledgePage(){
         <section className="knowledge-section knowledge-github" aria-labelledby="knowledge-github-title">
           <div className="knowledge-section-header">
             <h2 id="knowledge-github-title"><Github size={16} /> GitHub projects</h2>
-            {githubName && !githubNeedsReconnect && <button className="subtle-button" type="button" onClick={() => void disconnect()}>Disconnect</button>}
+            {githubName && <button className="subtle-button" type="button" disabled={loadingGithub || connecting || busy} onClick={() => void disconnect()}>Disconnect</button>}
           </div>
-          {(githubNeedsReconnect || !githubName)
-            ? <div className="knowledge-github-connect">
-                <p role={githubNeedsReconnect ? "status" : undefined}>{githubNeedsReconnect
-                  ? "Reconnect GitHub to restore access to your repositories. Your imported projects are still in the library."
-                  : "Connect GitHub to import repository details into your library."}</p>
-                <button className="subtle-button" type="button" onClick={() => void connect()}>
-                  {githubNeedsReconnect ? "Reconnect GitHub" : "Connect GitHub"}
-                </button>
-              </div>
-            : <GitHubProfilePreview username={githubName} repoCount={repos.length} />}
+          {githubName && <GitHubProfilePreview username={githubName}
+            repoCount={loadingGithub || githubError ? undefined : repos.length} />}
+          <GitHubLoadStatus loading={loadingGithub} error={githubError}
+            reconnect={needsGitHubReconnect(githubError)} disabled={connecting || busy}
+            onRetry={() => void initializeGitHub()} onConnect={() => void connect()} />
+          {!githubName && !loadingGithub && !githubError && <div className="knowledge-github-connect">
+            <p>Connect GitHub to import repository details into your library.</p>
+            <button className="subtle-button" type="button" disabled={connecting || busy} onClick={() => void connect()}>
+              {connecting ? "Connecting…" : "Connect GitHub"}
+            </button>
+          </div>}
           {repos.length > 0 && <>
             <div className="repo-list" tabIndex={0} role="region" aria-label="GitHub repositories">
               {repos.map(repo => (

@@ -7,7 +7,7 @@ const {renderToStaticMarkup} = require("react-dom/server");
 
 // Load the same history mapper and view used by the page without mounting a router.
 const source = fs.readFileSync(require.resolve("../app/copilot/page.tsx"), "utf8");
-const compiled = ts.transpileModule(source + "\nexport { TailorCard, restoreMessage };", {
+const compiled = ts.transpileModule(source + "\nexport { TailorCard, JobImportCard, restoreMessage };", {
   fileName: "page.tsx",
   compilerOptions: {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX},
 }).outputText;
@@ -36,4 +36,11 @@ test("active tailoring shows progress only from the current attempt", () => {
   events.push({event_type:"store", payload:{attempt:2, message:"Saving PDF"}});
   assert.match(render(run), /Saving PDF/);
   assert.match(render({...run,status:"cancelled"}), /cancelled/);
+});
+
+test("workspace links keep both the conversation and the selected resume version", () => {
+  const run = {status:"succeeded", events:[], result:{job_id:"job", saved_resume:{id:"v1", job_match_id:"job"}}};
+  const props = {run, conversationId:"a&b"};
+  assert.match(renderToStaticMarkup(page.TailorCard(props)), /href="\/jobs\/job\?resume=v1&amp;from=chat&amp;conversation=a%26b"/);
+  assert.match(renderToStaticMarkup(page.JobImportCard(props)), /href="\/jobs\/job\?from=chat&amp;conversation=a%26b"/);
 });

@@ -212,18 +212,14 @@ class KBItemUpdate(BaseModel):
     content: str | None = Field(default=None, min_length=1, max_length=15000)
 
 
+JobStatus = Literal[
+    "new", "saved", "ready_to_apply", "applied", "shortlisted", "interview", "offer", "closed", "rejected",
+]
+
+
 class JobUpdate(BaseModel):
-    status: Literal[
-        "new",
-        "saved",
-        "ready_to_apply",
-        "applied",
-        "shortlisted",
-        "interview",
-        "offer",
-        "closed",
-        "rejected",
-    ] | None = None
+    status: JobStatus | None = None
+    expected_status: JobStatus | None = None
     notes: str | None = Field(default=None, max_length=10000)
 
 
@@ -1186,14 +1182,19 @@ def update_job(job_id: str, payload: JobUpdate, user_id: str = Depends(get_curre
     if not updates:
         return {"updated": False}
 
-    resp = (
+    query = (
         supabase.table("job_matches")
         .update(updates)
         .eq("id", job_id)
         .eq("user_id", user_id)
-        .execute()
     )
+    # A bookmark in an older tab must not overwrite a newer application stage.
+    if payload.expected_status is not None:
+        query = query.eq("status", payload.expected_status)
+    resp = query.execute()
     if not resp.data:
+        if payload.expected_status is not None:
+            raise HTTPException(status_code=409, detail="This job changed or was removed. Refresh to see the latest status.")
         raise HTTPException(status_code=404, detail="Job match not found")
     return {"job": resp.data[0]}
 

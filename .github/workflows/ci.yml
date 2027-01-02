@@ -64,6 +64,9 @@ jobs:
       - name: Typecheck
         run: npx tsc --noEmit
 
+      - name: Run frontend regression tests
+        run: node --test tests/*.test.cjs
+
       - name: Production build
         run: npm run build
 

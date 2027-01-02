@@ -29,7 +29,11 @@ import {
   X,
 } from "lucide-react";
 import { WaveBars, type WaveBarsAnimation } from "@/components/ui/wave-bars";
-import { GitHubProfilePreview, GitHubRepoOption } from "@/components/GitHubPreview";
+import { ConnectionCheck, ResendSender } from "@/components/ConnectionControls";
+import { connectGitHub, needsGitHubReconnect } from "@/lib/githubConnection";
+import { commitChips } from "@/lib/search-settings";
+import { TOTAL_STEPS, setupConnection, profileUpdate, resumeStep, rememberStep, hasStoryDraft, saveStoryDraft } from "@/lib/setup";
+import { GitHubLoadStatus, GitHubProfilePreview, GitHubRepoOption } from "@/components/GitHubPreview";
 import { supabase } from "@/lib/supabase";
 import {
   apiFetch,
@@ -45,12 +49,9 @@ import {
   testUserKey,
   type GitHubRepo,
   type GroqModelOption,
-  type KeyTestProvider,
   type UserKeysStatus,
-  type UserKeysUpdatePayload,
 } from "@/lib/api";
 
-const TOTAL_STEPS = 9;
 
 const DEFAULT_GROQ_MODELS: GroqModelOption[] = [
   {
@@ -218,6 +219,10 @@ const KEY_STEP_GUIDES: Record<number, SimpleStepGuide> = {
 export default function OnboardingPage() {
   const router = useRouter();
   const [step, setStep] = useState(1);
+  const [profileError, setProfileError] = useState("");
+  const [completed, setCompleted] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [canResume, setCanResume] = useState(true);
   const [userId, setUserId] = useState<string | null>(null);
   const [userEmail, setUserEmail] = useState<string>("");
 
@@ -237,8 +242,9 @@ export default function OnboardingPage() {
   const [yearsExp, setYearsExp] = useState(0);
   const [minComp, setMinComp] = useState("₹25,000/month");
 
-  // Steps 2–7: Personal BYOK API Keys + Groq Model
+  // Steps 2–8: Personal BYOK API Keys + Groq Model
   const [keyStatus, setKeyStatus] = useState<UserKeysStatus | null>(null);
+  const [keysError, setKeysError] = useState(false);
   const [showSecret, setShowSecret] = useState(false);
 
   const [groqKey, setGroqKey] = useState("");
@@ -260,15 +266,13 @@ export default function OnboardingPage() {
   const [upstashToken, setUpstashToken] = useState("");
   const [resendKey, setResendKey] = useState("");
   const [fromEmail, setFromEmail] = useState("");
-  const defaultSender = "JobCopilot <onboarding@resend.dev>";
-  const usesDefaultSender = !fromEmail.trim() || /(^|<)onboarding@resend\.dev>?$/i.test(fromEmail.trim());
   const [s3EndpointUrl, setS3EndpointUrl] = useState("");
   const [s3Bucket, setS3Bucket] = useState("");
   const [s3Region, setS3Region] = useState("auto");
   const [s3AccessKeyId, setS3AccessKeyId] = useState("");
   const [s3SecretAccessKey, setS3SecretAccessKey] = useState("");
 
-  // Step 8: Resume PDF + GitHub Projects + Knowledge Stories
+  // Step 9: Resume PDF + GitHub Projects + Knowledge Stories
   const pdfInputRef = useRef<HTMLInputElement>(null);
   const [hasMasterResume, setHasMasterResume] = useState(false);
   const [uploadingResume, setUploadingResume] = useState(false);
@@ -277,7 +281,12 @@ export default function OnboardingPage() {
   const [ghConnected, setGhConnected] = useState(false);
   const [ghUsername, setGhUsername] = useState("");
   const [ghRepos, setGhRepos] = useState<GitHubRepo[]>([]);
-  const [loadingRepos, setLoadingRepos] = useState(false);
+  const [loadingRepos, setLoadingRepos] = useState(true);
+  const [reposLoaded, setReposLoaded] = useState(false);
+  const [reposError, setReposError] = useState("");
+  const [importError, setImportError] = useState("");
+  const [reconnecting, setReconnecting] = useState(false);
+  const [showGitHub, setShowGitHub] = useState(false);
   const [selectedRepos, setSelectedRepos] = useState<Record<string, boolean>>({});
   const [repoNotes, setRepoNotes] = useState<Record<string, string>>({});
   const [importingRepos, setImportingRepos] = useState(false);
@@ -287,53 +296,51 @@ export default function OnboardingPage() {
   const [storyCategory, setStoryCategory] = useState<"project" | "failure" | "story" | "skill">("story");
   const [storyContent, setStoryContent] = useState("");
   const [savingStory, setSavingStory] = useState(false);
+  const storyPanel = useRef<HTMLDetailsElement>(null);
+  const [storyError, setStoryError] = useState("");
+  const [storySaveFailed, setStorySaveFailed] = useState(false);
+  const draft = { title: storyTitle, category: storyCategory, content: storyContent };
   const [savedStories, setSavedStories] = useState<Array<{ title: string; category: string }>>([]);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    supabase.auth.getUser().then(({ data }) => {
-      if (!data.user) {
+    let live = true;
+    async function initialize() {
+      const { data, error: authError } = await supabase.auth.getUser();
+      if (!live) return;
+      if (authError || !data.user) {
         router.replace("/login");
         return;
       }
-      setUserId(data.user.id);
-      const email = data.user.email || "";
-      setUserEmail(email);
-
-      supabase
+      const id = data.user.id;
+      const { data: profile, error: profileFailure } = await supabase
         .from("user_profiles")
-        .select(
-          "target_roles, preferred_locations, years_experience, min_compensation, github_username"
-        )
-        .eq("user_id", data.user.id)
-        .maybeSingle()
-        .then(({ data: profile }) => {
-          if (!profile) return;
-          if (profile.target_roles?.length) setRoles(profile.target_roles);
-          if (profile.preferred_locations?.length) setLocations(profile.preferred_locations);
-          if (typeof profile.years_experience === "number") setYearsExp(profile.years_experience);
-          if (profile.min_compensation) setMinComp(profile.min_compensation);
-          if (profile.github_username) setGhUsername(profile.github_username);
-        });
+        .select("target_roles, preferred_locations, years_experience, min_compensation, onboarding_completed")
+        .eq("user_id", id)
+        .maybeSingle();
+      if (!live) return;
+      if (profileFailure) throw profileFailure;
+      if (profile) {
+        if (profile.target_roles?.length) setRoles(profile.target_roles);
+        if (profile.preferred_locations) setLocations(profile.preferred_locations);
+        if (typeof profile.years_experience === "number") setYearsExp(profile.years_experience);
+        setMinComp(profile.min_compensation ?? "");
+        setCompleted(Boolean(profile.onboarding_completed));
+      }
+      const githubReturn = new URLSearchParams(window.location.search).get("github");
+      if (githubReturn && ["return", "cancelled", "failed"].includes(githubReturn) && profile?.target_roles?.length) {
+        window.history.replaceState(window.history.state, "", "/onboarding");
+        setShowGitHub(true);
+        setStep(TOTAL_STEPS);
+      } else {
+        setStep(resumeStep(id, Boolean(profile?.target_roles?.length)));
+      }
+      setUserId(id);
+      setUserEmail(data.user.email || "");
 
-      getUserKeys()
-        .then((status) => {
-          setKeyStatus(status);
-          if (status.groq_model && !userPickedModelRef.current) {
-            setGroqModel(status.groq_model);
-          }
-          if (status.upstash_vector_rest_url) setUpstashUrl(status.upstash_vector_rest_url);
-          if (status.from_email) setFromEmail(status.from_email);
-          if (status.s3_endpoint_url) setS3EndpointUrl(status.s3_endpoint_url);
-          if (status.s3_bucket) setS3Bucket(status.s3_bucket);
-          if (status.s3_region) setS3Region(status.s3_region);
-          if (status.keys.groq_api_key.configured) {
-            loadModelsForKey("");
-          }
-        })
-        .catch((err: Error) => setError(err.message));
+      void loadKeys();
 
       getMasterResume()
         .then((res) => {
@@ -344,39 +351,57 @@ export default function OnboardingPage() {
         })
         .catch(() => {});
 
-      getGitHubStatus()
-        .then((st) => {
-          setGhConnected(st.connected);
-          if (st.github_username) setGhUsername(st.github_username);
-          if (st.connected) {
-            setLoadingRepos(true);
-            connectGitHubAndListRepos({})
-              .then((repoRes) => {
-                setGhRepos(repoRes.repos || []);
-              })
-              .catch(() => {})
-              .finally(() => setLoadingRepos(false));
-          }
-        })
-        .catch(() => {});
+      if (githubReturn === "cancelled" || githubReturn === "failed") {
+        setReposError("GitHub access was not restored. Reconnect GitHub or retry your saved connection.");
+        setLoadingRepos(false);
+      } else {
+        void loadGitHub();
+      }
+    }
+    void initialize().catch(() => {
+      if (live) setProfileError("Could not load your saved preferences. Please retry.");
     });
+    return () => { live = false; };
   }, [router]);
 
-  // Auto-check Groq models right after the user pastes a new Groq key
+  useEffect(() => {
+    if (userId) setCanResume(rememberStep(userId, step));
+  }, [userId, step]);
+
+  async function loadKeys() {
+    setKeysError(false);
+    try {
+      const status = await getUserKeys();
+      setKeyStatus(status);
+      if (status.groq_model) setGroqModel(status.groq_model);
+      if (status.upstash_vector_rest_url) setUpstashUrl(status.upstash_vector_rest_url);
+      if (status.from_email) setFromEmail(status.from_email);
+      if (status.s3_endpoint_url) setS3EndpointUrl(status.s3_endpoint_url);
+      if (status.s3_bucket) setS3Bucket(status.s3_bucket);
+      if (status.s3_region) setS3Region(status.s3_region);
+    } catch {
+      setKeysError(true);
+    }
+  }
+
+  // Only load the model catalog on its own step.
   useEffect(() => {
     const trimmed = groqKey.trim();
-    if (!trimmed.startsWith("gsk_") || trimmed.length < 20) return;
+    if (step !== 2 || !keyStatus || paused || testingStep !== null || testResults[2]) return;
+    if (trimmed ? !trimmed.startsWith("gsk_") || trimmed.length < 20 : !keyStatus.keys.groq_api_key.configured) return;
     const timer = setTimeout(() => {
       loadModelsForKey(trimmed);
     }, 400);
     return () => clearTimeout(timer);
-  }, [groqKey]);
+  }, [groqKey, keyStatus, step, paused, testingStep, testResults]);
 
   async function loadModelsForKey(rawKey: string) {
+    const revision = verificationRevisions.current[2] ?? 0;
     setLoadingModels(true);
     setModelFetchError(null);
     try {
       const res = await fetchGroqModels(rawKey);
+      if ((verificationRevisions.current[2] ?? 0) !== revision) return;
       if (res.models?.length) {
         setGroqModels(res.models);
         setModelsVerifiedLive(true);
@@ -387,6 +412,7 @@ export default function OnboardingPage() {
         });
       }
     } catch (err) {
+      if ((verificationRevisions.current[2] ?? 0) !== revision) return;
       setModelsVerifiedLive(false);
       setModelFetchError(err instanceof Error ? err.message : "Could not load live Groq models.");
     } finally {
@@ -406,56 +432,26 @@ export default function OnboardingPage() {
     });
   }
 
-  function connectionFields(targetStep: number): UserKeysUpdatePayload {
-    const payload: UserKeysUpdatePayload = {};
-    if (targetStep === 2) {
-      if (groqKey.trim()) payload.groq_api_key = groqKey.trim();
-      if (groqModel.trim()) payload.groq_model = groqModel.trim();
-    }
-    if (targetStep === 3 && apifyToken.trim()) payload.apify_api_token = apifyToken.trim();
-    if (targetStep === 4 && tavilyKey.trim()) payload.tavily_api_key = tavilyKey.trim();
-    if (targetStep === 5 && voyageKey.trim()) payload.voyage_api_key = voyageKey.trim();
-    if (targetStep === 6) {
-      if (upstashUrl.trim()) payload.upstash_vector_rest_url = upstashUrl.trim();
-      if (upstashToken.trim()) payload.upstash_vector_rest_token = upstashToken.trim();
-    }
-    if (targetStep === 7) {
-      if (resendKey.trim() || keyStatus?.keys.resend_api_key.configured) payload.email_provider = "resend";
-      if (resendKey.trim()) payload.resend_api_key = resendKey.trim();
-      if (fromEmail.trim() !== (keyStatus?.from_email ?? "").trim()) {
-        payload.from_email = fromEmail.trim() || defaultSender;
-      }
-    }
-    if (targetStep === 8) {
-      if (s3EndpointUrl.trim()) payload.s3_endpoint_url = s3EndpointUrl.trim();
-      if (s3Bucket.trim()) payload.s3_bucket = s3Bucket.trim();
-      if (s3Region.trim() && (s3EndpointUrl.trim() || keyStatus?.s3_endpoint_url)) payload.s3_region = s3Region.trim();
-      if (s3AccessKeyId.trim()) payload.s3_access_key_id = s3AccessKeyId.trim();
-      if (s3SecretAccessKey.trim()) payload.s3_secret_access_key = s3SecretAccessKey.trim();
-    }
-    return payload;
-  }
+  const connection = setupConnection(step, keyStatus, {
+    groq_api_key: groqKey, groq_model: groqModel, apify_api_token: apifyToken,
+    tavily_api_key: tavilyKey, voyage_api_key: voyageKey,
+    upstash_vector_rest_url: upstashUrl, upstash_vector_rest_token: upstashToken,
+    resend_api_key: resendKey, from_email: fromEmail, s3_endpoint_url: s3EndpointUrl,
+    s3_bucket: s3Bucket, s3_region: s3Region,
+    s3_access_key_id: s3AccessKeyId, s3_secret_access_key: s3SecretAccessKey,
+  });
 
-  async function handleTestStepApi(targetStep: number) {
-    const providerMap: Record<number, KeyTestProvider> = {
-      2: "groq",
-      3: "apify",
-      4: "tavily",
-      5: "voyage",
-      6: "upstash",
-      7: "resend",
-      8: "s3",
-    };
-    const provider = providerMap[targetStep];
-    if (!provider) return;
-
-    const revision = verificationRevisions.current[targetStep] ?? 0;
+  async function handleTestStepApi() {
+    if (!connection?.ready || loading || testingStep !== null) return;
+    const targetStep = step;
+    const revision = (verificationRevisions.current[targetStep] ?? 0) + 1;
+    verificationRevisions.current[targetStep] = revision;
     setTestingStep(targetStep);
     setError(null);
     try {
       const res = await testUserKey({
-        ...connectionFields(targetStep),
-        provider,
+        ...connection.changes,
+        provider: connection.provider,
       });
 
       if ((verificationRevisions.current[targetStep] ?? 0) !== revision) return;
@@ -488,74 +484,32 @@ export default function OnboardingPage() {
     }
   }
 
-  function addRoleTiles(raw?: string) {
-    const src = raw ?? roleDraft;
-    const items = src
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s && !roles.includes(s));
-    if (items.length) setRoles((prev) => [...prev, ...items]);
+  function addRoleTiles(raw = roleDraft) {
+    setRoles(items => commitChips({ items, draft: raw }));
     setRoleDraft("");
   }
 
-  function addLocationTiles(raw?: string) {
-    const src = raw ?? locationDraft;
-    const items = src
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => s && !locations.includes(s));
-    if (items.length) setLocations((prev) => [...prev, ...items]);
+  function addLocationTiles(raw = locationDraft) {
+    setLocations(items => commitChips({ items, draft: raw }));
     setLocationDraft("");
   }
 
-  async function saveProfile(completed: boolean, overrideRoles?: string[], overrideLocations?: string[]) {
-    if (!userId) return;
-    const { error: upsertErr } = await supabase.from("user_profiles").upsert({
-      user_id: userId,
-      email: userEmail,
-      target_roles: overrideRoles ?? roles,
-      preferred_locations: overrideLocations ?? locations,
-      years_experience: Number(yearsExp) || 0,
-      min_compensation: minComp.trim(),
-      onboarding_completed: completed,
-    });
-    if (upsertErr) throw new Error(upsertErr.message);
-  }
-
   async function handleNext(skipCurrent = false) {
-    if (testingStep === step || (!skipCurrent && verificationRequired)) return;
+    if (!userId || loading || testingStep !== null || (!skipCurrent && verificationRequired)) return;
     setError(null);
     setShowSecret(false);
 
     if (step === 1) {
-      const extraRoles = roleDraft
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s && !roles.includes(s));
-      const finalRoles = [...roles, ...extraRoles];
-      if (extraRoles.length) {
-        setRoles(finalRoles);
-        setRoleDraft("");
-      }
-
-      const extraLocs = locationDraft
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s && !locations.includes(s));
-      const finalLocations = [...locations, ...extraLocs];
-      if (extraLocs.length) {
-        setLocations(finalLocations);
-        setLocationDraft("");
-      }
-
-      if (finalRoles.length === 0) {
-        setError("Add at least one job role (type a role and press comma or Enter).");
-        return;
-      }
-
       setLoading(true);
       try {
-        await saveProfile(false, finalRoles, finalLocations);
+        const fields = profileUpdate(userId, userEmail, { items: roles, draft: roleDraft },
+          { items: locations, draft: locationDraft }, yearsExp, minComp);
+        const { error: upsertErr } = await supabase.from("user_profiles").upsert(fields);
+        if (upsertErr) throw new Error(upsertErr.message);
+        setRoles(fields.target_roles);
+        setRoleDraft("");
+        setLocations(fields.preferred_locations);
+        setLocationDraft("");
         setStep(2);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Could not save your preferences.");
@@ -567,7 +521,8 @@ export default function OnboardingPage() {
 
     if (step >= 2 && step <= 8) {
       if (!skipCurrent) {
-        const payload = connectionFields(step);
+        if (!connection?.ready) return;
+        const payload = connection.changes;
 
         if (Object.keys(payload).length > 0) {
           setLoading(true);
@@ -586,22 +541,33 @@ export default function OnboardingPage() {
           setLoading(false);
         }
       }
-      if (step === 2) setGroqKey("");
+      if (step === 2) {
+        setGroqKey("");
+        if (skipCurrent && keyStatus) setGroqModel(keyStatus.groq_model);
+      }
       if (step === 3) setApifyToken("");
       if (step === 4) setTavilyKey("");
       if (step === 5) setVoyageKey("");
-      if (step === 6) setUpstashToken("");
-      if (step === 7) setResendKey("");
+      if (step === 6) {
+        setUpstashToken("");
+        if (skipCurrent && keyStatus) setUpstashUrl(keyStatus.upstash_vector_rest_url);
+      }
+      if (step === 7) {
+        setResendKey("");
+        if (skipCurrent && keyStatus) setFromEmail(keyStatus.from_email);
+      }
       if (step === 8) {
         setS3AccessKeyId("");
         setS3SecretAccessKey("");
+        if (skipCurrent && keyStatus) {
+          setS3EndpointUrl(keyStatus.s3_endpoint_url ?? "");
+          setS3Bucket(keyStatus.s3_bucket ?? "");
+          setS3Region(keyStatus.s3_region || "auto");
+        }
       }
       if (skipCurrent) clearStepTestResult(step);
       setStep((s) => Math.min(TOTAL_STEPS, s + 1));
-      return;
     }
-
-    await finishOnboarding(skipCurrent ? "/" : "/resume");
   }
 
   async function handleUploadResumePdf(file: File) {
@@ -631,19 +597,37 @@ export default function OnboardingPage() {
     }
   }
 
-  async function handleConnectGithubUsername() {
-    if (!ghUsername.trim()) return;
-    setError(null);
+  async function loadGitHub(username?: string) {
+    setReposError("");
     setLoadingRepos(true);
+    setReposLoaded(false);
     try {
-      const res = await connectGitHubAndListRepos({ github_username: ghUsername.trim() });
+      if (!username) {
+        const status = await getGitHubStatus();
+        setGhConnected(status.connected);
+        setGhUsername(status.github_username || "");
+        if (!status.connected) return;
+      }
+      const result = await connectGitHubAndListRepos(username ? { github_username: username } : {});
       setGhConnected(true);
-      setGhUsername(res.github_username);
-      setGhRepos(res.repos || []);
+      setGhUsername(result.github_username);
+      setGhRepos(result.repos);
+      setReposLoaded(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not load repositories.");
+      setReposError(err instanceof Error ? err.message : "Could not load repositories.");
     } finally {
       setLoadingRepos(false);
+    }
+  }
+
+  async function reconnectGitHub() {
+    if (!userId || finishingBlocked || !checkStorySaved()) return;
+    setReconnecting(true);
+    try {
+      await connectGitHub(userId);
+    } catch {
+      setReposError("Could not reconnect GitHub. Try again.");
+      setReconnecting(false);
     }
   }
 
@@ -653,7 +637,7 @@ export default function OnboardingPage() {
       setError("Select at least one GitHub repository first.");
       return;
     }
-    setError(null);
+    setImportError("");
     setImportingRepos(true);
     setImportStatus(`Starting import of ${picked.length} repo(s)...`);
     try {
@@ -677,7 +661,7 @@ export default function OnboardingPage() {
       setImportStatus(`Saved ${picked.length} project(s) into your Knowledge Base!`);
       setSelectedRepos({});
     } catch (err) {
-      setError(
+      setImportError(
         err instanceof Error
           ? err.message
           : "Could not import GitHub repos right now (check Voyage AI + Upstash Vector keys)."
@@ -688,86 +672,55 @@ export default function OnboardingPage() {
     }
   }
 
-  async function handleAddStory() {
-    if (!storyContent.trim()) {
-      setError("Write a short description of your story before saving.");
-      return;
+  function checkStorySaved() {
+    if (!hasStoryDraft(draft)) return true;
+    setStoryError("Save your story or clear the draft before leaving this step.");
+    if (storyPanel.current) {
+      storyPanel.current.open = true;
+      storyPanel.current.scrollIntoView({ block: "nearest" });
+      storyPanel.current.querySelector("textarea")?.focus();
     }
-    setError(null);
+    return false;
+  }
+
+  async function handleAddStory() {
+    if (finishingBlocked) return;
+    setStoryError("");
+    setStorySaveFailed(false);
     setSavingStory(true);
-    const titleToSave = storyTitle.trim() || "Career Story";
     try {
-      await apiFetch("/api/kb", {
+      const saved = await saveStoryDraft(draft, story => apiFetch("/api/kb", {
         method: "POST",
-        body: JSON.stringify({
-          title: titleToSave,
-          category: storyCategory,
-          content: storyContent.trim(),
-        }),
-      });
-      setSavedStories((prev) => [{ title: titleToSave, category: storyCategory }, ...prev]);
+        body: JSON.stringify(story),
+      }));
+      setSavedStories(prev => [{ title: saved.title, category: saved.category }, ...prev]);
       setStoryTitle("");
       setStoryContent("");
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Could not save story (make sure Voyage AI + Upstash keys are added)."
-      );
+      setStorySaveFailed(true);
+      setStoryError(err instanceof Error ? err.message : "Could not save your story. Please retry.");
     } finally {
       setSavingStory(false);
     }
   }
 
-  async function finishOnboarding(destination: "/" | "/resume") {
-    if (!userId) return;
+  const finishingBlocked = loading || savingStory || uploadingResume || importingRepos || reconnecting;
+  async function finishOnboarding(destination: "/copilot" | "/resume") {
+    if (!userId || finishingBlocked || !checkStorySaved()) return;
     setLoading(true);
     setError(null);
     try {
-      await saveProfile(true);
-      if (storyContent.trim()) {
-        await apiFetch("/api/kb", {
-          method: "POST",
-          body: JSON.stringify({
-            title: storyTitle.trim() || "Career Story",
-            category: storyCategory,
-            content: storyContent.trim(),
-          }),
-        }).catch(() => {});
-      }
+      // Step 1 already saved preferences. Completing setup must not overwrite
+      // newer edits from Settings or a second tab.
+      const { error: saveError } = await supabase.from("user_profiles")
+        .update({ onboarding_completed: true }).eq("user_id", userId).select("user_id").single();
+      if (saveError) throw saveError;
+      rememberStep(userId, null);
       router.replace(destination);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not finish setup.");
-    } finally {
+    } catch {
+      setError("Could not finish setup. Please retry.");
       setLoading(false);
     }
-  }
-
-  function isCurrentStepConfigured(): boolean {
-    if (!keyStatus) return false;
-    if (step === 2) return keyStatus.keys.groq_api_key.configured || Boolean(groqKey.trim());
-    if (step === 3) return keyStatus.keys.apify_api_token.configured || Boolean(apifyToken.trim());
-    if (step === 4) return keyStatus.keys.tavily_api_key.configured || Boolean(tavilyKey.trim());
-    if (step === 5) return keyStatus.keys.voyage_api_key.configured || Boolean(voyageKey.trim());
-    if (step === 6) {
-      return (
-        (Boolean(keyStatus.upstash_vector_rest_url) &&
-          keyStatus.keys.upstash_vector_rest_token.configured) ||
-        (Boolean(upstashUrl.trim()) && Boolean(upstashToken.trim()))
-      );
-    }
-    if (step === 7) return keyStatus.keys.resend_api_key.configured || Boolean(resendKey.trim());
-    if (step === 8) {
-      return (
-        (Boolean(keyStatus.s3_bucket) &&
-          Boolean(keyStatus.keys.s3_access_key_id?.configured) &&
-          Boolean(keyStatus.keys.s3_secret_access_key?.configured)) ||
-        (Boolean(s3Bucket.trim()) &&
-          Boolean(s3AccessKeyId.trim()) &&
-          Boolean(s3SecretAccessKey.trim()))
-      );
-    }
-    return false;
   }
 
   function renderStepIcon() {
@@ -798,13 +751,33 @@ export default function OnboardingPage() {
   }, [step]);
 
   const progressPct = Math.round((step / TOTAL_STEPS) * 100);
-  const verificationRequired = testResults[step]?.ok === false
+  const verificationRequired = (Boolean(KEY_STEP_GUIDES[step]) && !connection?.ready)
+    || testResults[step]?.ok === false
     || (step === 6 && testResults[step]?.ok !== true);
   const guide = KEY_STEP_GUIDES[step];
   const groqKeyPresent = Boolean(
     groqKey.trim() || keyStatus?.keys.groq_api_key.configured
   );
   const selectedRepoCount = Object.values(selectedRepos).filter(Boolean).length;
+
+  if (!userId) return <div className="workspace-loading" role={profileError ? "alert" : "status"}>
+    {profileError || "Loading setup…"}
+    {profileError && <button type="button" className="subtle-button" onClick={() => window.location.reload()}>Retry</button>}
+  </div>;
+
+  if (paused) return <div className="onboarding-page">
+    <div className="onboarding-frame p-6 space-y-4">
+      <h1>Setup paused</h1>
+      <p>{canResume ? `You can return to step ${step} on this browser.` : "This browser cannot remember your step."}
+        {" "}Any unsaved changes will be lost when you leave.</p>
+      <div className="flex flex-wrap gap-3">
+        <button type="button" className="dark-button" onClick={() => setPaused(false)}>Resume setup</button>
+        <button type="button" className="subtle-button" onClick={() => router.replace(completed ? "/copilot" : "/landing")}>
+          {completed ? "Back to Chat" : "Leave setup"}
+        </button>
+      </div>
+    </div>
+  </div>;
 
   return (
     <div className="onboarding-page">
@@ -842,14 +815,14 @@ export default function OnboardingPage() {
               </div>
             </div>
 
-            {step > 1 && (
+            {(step > 1 || completed) && (
               <button
                 type="button"
-                onClick={() => finishOnboarding("/")}
-                disabled={loading}
+                onClick={() => { if (checkStorySaved()) { setShowSecret(false); setPaused(true); } }}
+                disabled={finishingBlocked || testingStep !== null}
                 className="min-h-[38px] rounded-full px-3 text-xs font-medium text-originSlate hover:bg-[var(--surface-high)] hover:text-originInk"
               >
-                Finish later
+                Pause setup
               </button>
             )}
           </div>
@@ -862,7 +835,7 @@ export default function OnboardingPage() {
         <main className="onboarding-content" aria-label="Setup step">
           {/* STEP 1: Roles & Cities with instant comma tiles */}
           {step === 1 && (
-            <div className="onboarding-step">
+            <fieldset className="onboarding-step min-w-0" disabled={loading}>
               <div>
                 <h1 className="font-sans text-2xl font-normal tracking-tight text-originInk sm:text-3xl">
                   What jobs should your agent look for?
@@ -921,7 +894,7 @@ export default function OnboardingPage() {
                         addRoleTiles();
                       }
                     }}
-                    placeholder="Type a role (e.g. AI Intern) and press ,"
+                    placeholder="e.g. AI intern"
                     className="min-h-[44px] min-w-0 flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
                   />
                   <button
@@ -984,7 +957,7 @@ export default function OnboardingPage() {
                         addLocationTiles();
                       }
                     }}
-                    placeholder="Type a city (e.g. Remote) and press ,"
+                    placeholder="e.g. Chennai or Remote"
                     className="min-h-[44px] min-w-0 flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 py-2 text-sm text-originInk outline-none placeholder:text-originSlate focus:border-originDeep"
                   />
                   <button
@@ -1010,7 +983,7 @@ export default function OnboardingPage() {
                     name="yearsExp"
                     type="number"
                     min={0}
-                    max={30}
+                    max={60}
                     value={yearsExp}
                     onChange={(e) => setYearsExp(Number(e.target.value))}
                     className="min-h-[46px] w-full rounded-2xl border border-originSlate/30 bg-[var(--surface-high)] px-4 py-2.5 text-sm text-originInk tabular-nums outline-none focus:border-originDeep"
@@ -1034,7 +1007,7 @@ export default function OnboardingPage() {
                   />
                 </div>
               </div>
-            </div>
+            </fieldset>
           )}
 
           {/* STEPS 2–8: Simple-English One-by-One Key Walkthrough */}
@@ -1051,9 +1024,9 @@ export default function OnboardingPage() {
                   >
                     {guide.badge}
                   </span>
-                  {isCurrentStepConfigured() && (
+                  {connection?.saved && (
                     <span className="inline-flex items-center gap-1 rounded-full bg-[#20382e] px-2.5 py-0.5 text-[11px] font-medium text-originSuccess">
-                      <CheckCircle2 className="h-3.5 w-3.5" /> Saved
+                      <CheckCircle2 className="h-3.5 w-3.5" /> Saved connection
                     </span>
                   )}
                 </div>
@@ -1108,7 +1081,13 @@ export default function OnboardingPage() {
                 </div>
               </details>
 
-              <div className="space-y-3">
+              {!keyStatus && (keysError ? (
+                <div role="alert" className="flex items-center gap-3 text-sm text-originDanger">
+                  Could not load saved connections.
+                  <button type="button" className="subtle-button" onClick={() => void loadKeys()}>Retry</button>
+                </div>
+              ) : <p role="status" className="text-sm text-originSubtle">Loading saved connections...</p>)}
+              <fieldset className="min-w-0 space-y-3" disabled={!keyStatus || loading || testingStep !== null}>
                 {/* Step 2: Groq Key + Model Selector */}
                 {step === 2 && (
                   <div className="space-y-4">
@@ -1494,32 +1473,8 @@ export default function OnboardingPage() {
                       </div>
                     </div>
 
-                    <div className="space-y-2 text-xs text-originSlate">
-                      <p className="leading-relaxed">
-                        {!usesDefaultSender
-                          ? <>Sending from {fromEmail.trim()}</>
-                          : <>The default sender works when your Resend account email matches <strong>{userEmail}</strong>.</>}
-                      </p>
-                      <details>
-                        <summary className="cursor-pointer text-originDeep">Custom sender (optional)</summary>
-                        <label htmlFor="onboarding-from-email" className="mt-3 mb-1.5 block">
-                          Sender on your verified Resend domain
-                        </label>
-                        <input
-                          id="onboarding-from-email"
-                          name="fromEmail"
-                          type="text"
-                          value={fromEmail}
-                          onChange={(e) => {
-                            setFromEmail(e.target.value);
-                            clearStepTestResult(7);
-                          }}
-                          placeholder={defaultSender}
-                          className="min-h-[46px] w-full rounded-2xl border border-originSlate/30 bg-[var(--surface-high)] px-4 py-2.5 text-sm text-originInk outline-none focus:border-originDeep"
-                        />
-                        <p className="mt-2">Leave blank to use {defaultSender}.</p>
-                      </details>
-                    </div>
+                    <ResendSender value={fromEmail} email={userEmail}
+                      onChange={(value) => { setFromEmail(value); clearStepTestResult(7); }} />
 
                     <p className="flex items-center gap-1.5 text-[11px] text-originSlate">
                       <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-originSuccess" />
@@ -1661,75 +1616,21 @@ export default function OnboardingPage() {
                   </div>
                 )}
 
-                {/* Live API Connection Check Bar for Steps 2–8 */}
-                <div className="rounded-2xl border border-originMist bg-[var(--surface-high)] p-3.5 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <p className="text-xs font-semibold text-originInk">
-                        Verify This API Key
-                      </p>
-                      <p className="text-[11px] text-originSubtle">
-                        {step === 7
-                          ? "Sending-only keys may send a test email to your account."
-                          : "Check the connection using the entered credentials or your saved credentials."}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleTestStepApi(step)}
-                      disabled={loading || testingStep !== null}
-                      className="origin-pill inline-flex min-h-[40px] items-center gap-2 rounded-full border border-originDeep/30 bg-originCanvas px-4 text-xs font-semibold text-originDeep hover:border-originDeep disabled:opacity-50"
-                    >
-                      {testingStep === step ? (
-                        <>
-                          <WaveBars
-                            animation="ping"
-                            bars={5}
-                            barWidth={2}
-                            gap={1.5}
-                            minHeight={4}
-                            maxHeight={12}
-                            size={18}
-                            color="var(--agent)"
-                            label="Testing API"
-                          />
-                          Testing API...
-                        </>
-                      ) : (
-                        <>
-                          <ShieldCheck className="h-4 w-4 text-originDeep" />
-                          Test API Connection
-                        </>
-                      )}
-                    </button>
-                  </div>
-
-                  {testResults[step] && (
-                    <div
-                      role={testResults[step].ok ? "status" : "alert"}
-                      className={`flex items-start gap-2 rounded-xl border px-3 py-2.5 text-xs font-medium ${
-                        testResults[step].ok
-                          ? "border-[#426653] bg-[#20382e] text-originSuccess"
-                          : "border-[#68404a] bg-[#42272d] text-originDanger"
-                      }`}
-                    >
-                      {testResults[step].ok ? (
-                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-                      ) : (
-                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                      )}
-                      <span>{testResults[step].message}</span>
-                    </div>
-                  )}
-                  {verificationRequired && (
+                <div>
+                  <ConnectionCheck resend={step === 7} testing={testingStep === step}
+                    disabled={!connection?.ready || loading || testingStep !== null} result={testResults[step]}
+                    onTest={() => void handleTestStepApi()} />
+                  {verificationRequired && keyStatus && (
                     <p id="onboarding-verification-hint" className="text-xs text-originSubtle">
-                      {testResults[step]?.ok === false
+                      {!connection?.ready
+                        ? "Enter your connection details or choose Skip for now."
+                        : testResults[step]?.ok === false
                         ? "Update the connection and test again, or choose Skip for now."
                         : "Test this Upstash index before saving it, or choose Skip for now."}
                     </p>
                   )}
                 </div>
-              </div>
+              </fieldset>
             </div>
           )}
 
@@ -1738,7 +1639,7 @@ export default function OnboardingPage() {
             <div className="onboarding-step">
               <div>
                 <h1 className="font-sans text-2xl font-normal tracking-tight text-originInk sm:text-3xl">
-                  Add your Resume, GitHub Projects &amp; Stories
+                  Add your resume, GitHub projects and stories
                 </h1>
                 <p className="mt-1 text-sm text-originSubtle">
                   Everything here feeds your agent&apos;s permanent memory so it tailors resumes and answers like you wrote them.
@@ -1748,53 +1649,18 @@ export default function OnboardingPage() {
               <details className="onboarding-disclosure">
                 <summary>Review connections</summary>
                 <div className="onboarding-disclosure-body">
-                  {/* Quick API Connection Summary Chips */}
-                  <div className="onboarding-connection-summary flex flex-wrap gap-1.5 rounded-2xl border border-originMist bg-[var(--surface-high)] p-3">
-                    {[
-                      { s: 2, label: "Groq LLM", ok: Boolean(keyStatus?.keys.groq_api_key.configured || groqKey.trim()) },
-                      { s: 3, label: "Apify", ok: Boolean(keyStatus?.keys.apify_api_token.configured || apifyToken.trim()) },
-                      { s: 4, label: "Tavily", ok: Boolean(keyStatus?.keys.tavily_api_key.configured || tavilyKey.trim()) },
-                      { s: 5, label: "Voyage", ok: Boolean(keyStatus?.keys.voyage_api_key.configured || voyageKey.trim()) },
-                      {
-                        s: 6,
-                        label: "Upstash DB",
-                        ok: Boolean(
-                          (keyStatus?.upstash_vector_rest_url && keyStatus?.keys.upstash_vector_rest_token.configured) ||
-                            (upstashUrl.trim() && upstashToken.trim())
-                        ),
-                      },
-                      { s: 7, label: "Resend", ok: Boolean(keyStatus?.keys.resend_api_key.configured || resendKey.trim()) },
-                      {
-                        s: 8,
-                        label: "S3 Storage",
-                        ok: Boolean(
-                          (keyStatus?.s3_bucket && keyStatus?.keys.s3_access_key_id?.configured) ||
-                            (s3Bucket.trim() && s3AccessKeyId.trim() && s3SecretAccessKey.trim())
-                        ),
-                      },
-                    ].map((item) => {
-                      const tested = testResults[item.s];
+                  <div className="onboarding-connection-summary flex flex-wrap gap-1.5">
+                    {["Groq", "Apify", "Tavily", "Voyage", "Upstash", "Resend", "S3"].map((provider, index) => {
+                      const target = index + 2;
+                      const tested = testResults[target];
+                      const saved = setupConnection(target, keyStatus)?.saved;
+                      const label = tested?.ok === false ? "Check failed" : !keyStatus ? "Unknown" :
+                        saved ? (tested?.ok ? "Verified" : "Saved") : "Not set";
                       return (
-                        <button
-                          key={item.s}
-                          type="button"
-                          onClick={() => setStep(item.s)}
-                          className={`inline-flex min-h-[30px] items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium transition ${
-                            tested?.ok
-                              ? "border-[#426653] bg-[#20382e] text-originSuccess"
-                              : item.ok
-                              ? "border-originMist bg-originCanvas text-originDeep hover:border-originDeep"
-                              : "border-[#695536] bg-[#3a3023] text-originWarn hover:border-originWarn"
-                          }`}
-                        >
-                          {tested?.ok ? (
-                            <CheckCircle2 className="h-3 w-3" />
-                          ) : item.ok ? (
-                            <Check className="h-3 w-3" />
-                          ) : (
-                            <AlertCircle className="h-3 w-3" />
-                          )}
-                          {item.label}
+                        <button key={provider} type="button" disabled={finishingBlocked}
+                          onClick={() => { if (checkStorySaved()) setStep(target); }}
+                          className="subtle-button">
+                          {provider} · {label}
                         </button>
                       );
                     })}
@@ -1827,6 +1693,7 @@ export default function OnboardingPage() {
                   className="hidden"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
+                    e.target.value = "";
                     if (file) handleUploadResumePdf(file);
                   }}
                 />
@@ -1834,7 +1701,7 @@ export default function OnboardingPage() {
                   <button
                     type="button"
                     onClick={() => pdfInputRef.current?.click()}
-                    disabled={uploadingResume}
+                    disabled={finishingBlocked}
                     className="origin-pill inline-flex min-h-[44px] items-center gap-2 rounded-full border border-originDeep/30 bg-originCanvas px-4 text-xs font-semibold text-originDeep hover:border-originDeep disabled:opacity-50"
                   >
                     {uploadingResume ? (
@@ -1866,8 +1733,11 @@ export default function OnboardingPage() {
                 </div>
               </div>
 
-              <details className="onboarding-disclosure">
-                <summary>GitHub projects {ghConnected && ghUsername && <span className="text-originSubtle">· @{ghUsername}</span>}</summary>
+              <details className="onboarding-disclosure" open={showGitHub}
+                onToggle={event => setShowGitHub(event.currentTarget.open)}>
+                <summary>GitHub projects {ghConnected && ghUsername && <span className="text-originSubtle">· @{ghUsername}</span>}
+                  {(reposError || importError) && <span className="ml-2 text-originDanger">Needs attention</span>}
+                </summary>
                 <div className="onboarding-disclosure-body">
                   {/* 2. GitHub Projects Picker */}
                   <div className="onboarding-projects rounded-2xl border border-originMist bg-[var(--surface-high)] p-4 space-y-3">
@@ -1882,49 +1752,32 @@ export default function OnboardingPage() {
                       </div>
                     </div>
                     {ghConnected && ghUsername && (
-                      <GitHubProfilePreview username={ghUsername} repoCount={ghRepos.length} />
+                      <GitHubProfilePreview username={ghUsername} repoCount={reposLoaded ? ghRepos.length : undefined} />
                     )}
 
-                    {!ghConnected || ghRepos.length === 0 ? (
-                      <div className="flex flex-col gap-2 sm:flex-row">
+                    <GitHubLoadStatus loading={loadingRepos} error={reposError}
+                      reconnect={needsGitHubReconnect(reposError)} disabled={finishingBlocked}
+                      onRetry={() => void loadGitHub(ghUsername.trim())} onConnect={() => void reconnectGitHub()} />
+                    {!loadingRepos && !ghConnected && !needsGitHubReconnect(reposError) && (
+                      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+                        <button type="button" className="dark-button" disabled={finishingBlocked}
+                          onClick={() => void reconnectGitHub()}>
+                          {reconnecting ? "Connecting…" : "Connect GitHub"}
+                        </button>
                         <input
-                          id="onboarding-gh-user"
-                          name="ghUsername"
-                          type="text"
-                          value={ghUsername}
-                          onChange={(e) => setGhUsername(e.target.value)}
-                          placeholder="Enter GitHub username (e.g. octocat)"
-                          className="min-h-[44px] flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 text-sm text-originInk outline-none focus:border-originDeep"
+                          id="onboarding-gh-user" name="ghUsername" type="text"
+                          aria-label="GitHub username" value={ghUsername}
+                          onChange={e => {setGhUsername(e.target.value); setReposError("");}}
+                          placeholder="GitHub username"
+                          className="min-h-[44px] min-w-0 flex-1 rounded-full border border-originSlate/25 bg-originCanvas px-4 text-sm text-originInk focus:border-originDeep"
                         />
-                        <button
-                          type="button"
-                          onClick={handleConnectGithubUsername}
-                          disabled={loadingRepos || !ghUsername.trim()}
-                          className="origin-pill inline-flex min-h-[44px] items-center justify-center gap-2 rounded-full bg-[var(--action)] px-5 text-xs font-semibold text-[var(--action-ink)] hover:bg-[var(--action-hover)] disabled:opacity-50"
-                        >
-                          {loadingRepos ? (
-                            <>
-                              <WaveBars
-                                animation="search"
-                                bars={5}
-                                barWidth={2}
-                                gap={1.5}
-                                minHeight={4}
-                                maxHeight={12}
-                                size={18}
-                                color="var(--action-ink)"
-                                label="Loading repos"
-                              />
-                              Loading...
-                            </>
-                          ) : (
-                            <>
-                              <Github className="h-4 w-4" /> Load GitHub Repos
-                            </>
-                          )}
+                        <button type="button" disabled={finishingBlocked || !ghUsername.trim()}
+                          onClick={() => void loadGitHub(ghUsername.trim())} className="subtle-button">
+                          Load public repositories
                         </button>
                       </div>
-                    ) : (
+                    )}
+                    {reposLoaded && ghRepos.length > 0 && (
                       <div className="space-y-2.5">
                         <div className="repo-list onboarding-repo-list" tabIndex={0} role="region" aria-label="GitHub repositories">
                           {ghRepos.map((repo) => {
@@ -1961,7 +1814,7 @@ export default function OnboardingPage() {
                           <button
                             type="button"
                             onClick={handleImportSelectedRepos}
-                            disabled={importingRepos || selectedRepoCount === 0}
+                            disabled={finishingBlocked || selectedRepoCount === 0}
                             className="origin-pill inline-flex min-h-[42px] items-center gap-2 rounded-full bg-[var(--action)] px-4 text-xs font-semibold text-[var(--action-ink)] hover:bg-[var(--action-hover)] disabled:opacity-50"
                           >
                             {importingRepos ? (
@@ -1983,6 +1836,7 @@ export default function OnboardingPage() {
                               `Save ${selectedRepoCount} Selected Repo(s)`
                             )}
                           </button>
+                          {importError && <p role="alert" className="text-xs text-originDanger">{importError}</p>}
                           {importStatus && (
                             <span className="text-xs font-medium text-originDeep">{importStatus}</span>
                           )}
@@ -1993,8 +1847,8 @@ export default function OnboardingPage() {
                 </div>
               </details>
 
-              <details className="onboarding-disclosure">
-                <summary>Knowledge stories</summary>
+              <details ref={storyPanel} className="onboarding-disclosure">
+                <summary>Knowledge stories {hasStoryDraft(draft) && "· Unsaved draft"}</summary>
                 <div className="onboarding-disclosure-body">
                   <div className="rounded-2xl border border-originMist bg-[var(--surface-high)] p-4 space-y-3">
                     <div>
@@ -2021,6 +1875,7 @@ export default function OnboardingPage() {
 
                     <div className="grid gap-2 sm:grid-cols-3">
                       <select
+                        disabled={savingStory || loading || reconnecting}
                         aria-label="Story category"
                         value={storyCategory}
                         onChange={(e) =>
@@ -2036,6 +1891,8 @@ export default function OnboardingPage() {
                         <option value="skill">Core Skill Proof</option>
                       </select>
                       <input
+                        disabled={savingStory || loading || reconnecting}
+                        aria-label="Story title"
                         id="onboarding-story-title"
                         name="storyTitle"
                         type="text"
@@ -2047,6 +1904,8 @@ export default function OnboardingPage() {
                     </div>
 
                     <textarea
+                      disabled={savingStory || loading || reconnecting}
+                      aria-label="Story description"
                       id="onboarding-story-content"
                       name="storyContent"
                       value={storyContent}
@@ -2055,15 +1914,20 @@ export default function OnboardingPage() {
                       className="min-h-[84px] w-full rounded-xl border border-originSlate/25 bg-originCanvas p-3 text-sm text-originInk outline-none focus:border-originDeep"
                     />
 
+                    {storyError && <p role="alert" className="text-xs text-originDanger">{storyError}</p>}
                     <button
                       type="button"
                       onClick={handleAddStory}
-                      disabled={savingStory || !storyContent.trim()}
+                      disabled={finishingBlocked || !storyContent.trim()}
                       className="origin-pill inline-flex min-h-[40px] items-center gap-1.5 rounded-full border border-originDeep/30 bg-originCanvas px-4 text-xs font-semibold text-originDeep hover:border-originDeep disabled:opacity-50"
                     >
                       <Plus className="h-3.5 w-3.5" />
-                      {savingStory ? "Saving Story..." : "Add Story to Memory"}
+                      {savingStory ? "Saving story…" : storySaveFailed ? "Retry save" : "Save story"}
                     </button>
+                    {hasStoryDraft(draft) && <button type="button" className="ml-2 subtle-button"
+                      disabled={savingStory} onClick={() => {setStoryTitle(""); setStoryContent(""); setStoryError(""); setStorySaveFailed(false);}}>
+                      Clear draft
+                    </button>}
                   </div>
                 </div>
               </details>
@@ -2084,6 +1948,7 @@ export default function OnboardingPage() {
                 {step > 1 && (
                   <button
                     type="button"
+                    disabled={loading || testingStep !== null}
                     onClick={() => {
                       setError(null);
                       setShowSecret(false);
@@ -2111,7 +1976,7 @@ export default function OnboardingPage() {
                 type="button"
                 onClick={() => handleNext(false)}
                 disabled={loading || testingStep === step || verificationRequired}
-                aria-describedby={verificationRequired ? "onboarding-verification-hint" : undefined}
+                aria-describedby={verificationRequired && keyStatus ? "onboarding-verification-hint" : undefined}
                 className="origin-pill origin-btn-mono flex min-h-[46px] w-full items-center justify-center gap-2 rounded-full bg-[var(--action)] px-6 text-[var(--action-ink)] hover:bg-[var(--action-hover)] disabled:opacity-50 sm:w-auto"
               >
                 {loading ? "Saving..." : "Save & Continue"}{" "}
@@ -2122,8 +1987,8 @@ export default function OnboardingPage() {
             <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
               <button
                 type="button"
-                onClick={() => setStep(8)}
-                disabled={loading}
+                onClick={() => { if (checkStorySaved()) setStep(8); }}
+                disabled={finishingBlocked}
                 className="origin-pill flex min-h-[44px] items-center justify-center gap-1.5 rounded-full border border-originSlate/30 bg-[var(--surface-high)] px-4 text-xs text-originSubtle hover:border-originInk"
               >
                 <ArrowLeft className="h-3.5 w-3.5" /> Back
@@ -2133,20 +1998,20 @@ export default function OnboardingPage() {
                 <button
                   type="button"
                   onClick={() => finishOnboarding("/resume")}
-                  disabled={loading}
+                  disabled={finishingBlocked}
                   className="origin-pill flex min-h-[46px] items-center justify-center gap-2 rounded-full border border-originDeep/30 bg-[var(--surface-high)] px-5 text-xs font-semibold text-originDeep hover:bg-originCanvas disabled:opacity-50"
                 >
                   <FileText className="h-4 w-4" />
-                  Open Resume Studio
+                  Finish &amp; open Resumes
                 </button>
                 <button
                   type="button"
-                  onClick={() => finishOnboarding("/")}
-                  disabled={loading}
+                  onClick={() => finishOnboarding("/copilot")}
+                  disabled={finishingBlocked}
                   className="origin-pill origin-btn-mono flex min-h-[46px] items-center justify-center gap-2 rounded-full bg-[var(--action)] px-6 text-[var(--action-ink)] hover:bg-[var(--action-hover)] disabled:opacity-50"
                 >
                   <Rocket className="h-4 w-4" />
-                  {loading ? "Finishing..." : "Finish & Open Dashboard"}
+                  {loading ? "Finishing..." : "Finish & open Chat"}
                 </button>
               </div>
             </div>

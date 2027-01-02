@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { MessageSquare, Inbox, ChartNoAxesColumnIncreasing, Files, SlidersHorizontal, PanelLeftClose, PanelLeftOpen, LogOut, BookOpen, Plus, Trash2 } from "lucide-react";
+import { MessageSquare, Inbox, ChartNoAxesColumnIncreasing, Files, SlidersHorizontal, PanelLeftClose, PanelLeftOpen, LogOut, BookOpen, Plus, Trash2, Ellipsis, X } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { apiFetch } from "@/lib/api";
 
@@ -26,7 +26,15 @@ export function Sidebar() {
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
+  const more = useRef<HTMLDialogElement>(null);
   const requestId = useRef(0);
+
+  useEffect(() => {
+    const desktop = window.matchMedia("(min-width: 641px)");
+    function closeMenu() { more.current?.close(); }
+    desktop.addEventListener("change", closeMenu);
+    return () => desktop.removeEventListener("change", closeMenu);
+  }, []);
 
   const refreshThreads = useCallback(async () => {
     const id = ++requestId.current;
@@ -66,7 +74,24 @@ export function Sidebar() {
       setDeleting(false);
     }
   }
-  const active = pathname.startsWith("/jobs/") ? "/copilot" : pathname;
+  const active = pathname.startsWith("/jobs/") ? "/scraped" : pathname;
+  const dismissMore = () => more.current?.close();
+  const recentAndAccount = <>
+      <div className="sidebar-threads">
+        <div className="sidebar-section-title"><span>Recent</span><Link onClick={dismissMore} href="/copilot?new=1" title="New chat" aria-label="New chat"><Plus size={14}/></Link></div>
+        {threads.map(thread => <div className="sidebar-thread-row" key={thread.id}>
+          <Link onClick={dismissMore} className="sidebar-thread" href={`/copilot?conversation=${thread.id}`} title={thread.title}>{thread.title || "New conversation"}</Link>
+          <button type="button" className="icon-button sidebar-thread-delete" aria-label={`Delete chat: ${thread.title || "New conversation"}`} title="Delete chat"
+            onClick={() => { setSelected(thread); setDeleteError(""); dialog.current?.showModal(); }}>
+            <Trash2 size={13} />
+          </button>
+        </div>)}
+      </div>
+      <div className="sidebar-bottom">
+        <Link onClick={dismissMore} href="/knowledge" className={`sidebar-quiet-link ${active==="/knowledge" ? "is-active" : ""}`}><BookOpen size={15}/><span>Knowledge</span></Link>
+        <div className="sidebar-account"><div className="sidebar-avatar">{name.charAt(0).toUpperCase()}</div><span className="sidebar-account-name">{name}</span><button type="button" className="icon-button" title="Sign out" aria-label="Sign out" onClick={async()=>{dismissMore();await supabase.auth.signOut();router.push("/login")}}><LogOut size={15}/></button></div>
+      </div>
+  </>;
   return <>
     <aside className={`workspace-sidebar ${closed ? "is-closed" : ""}`}>
       <div className="sidebar-brand-row">
@@ -76,20 +101,7 @@ export function Sidebar() {
       <nav className="sidebar-navigation" aria-label="Workspace">
         {links.map(({href,label,icon:Icon}) => <Link href={href} key={href} className={`sidebar-link ${active===href ? "is-active" : ""}`} title={label} aria-current={active===href ? "page" : undefined}><Icon size={16}/><span>{label}</span></Link>)}
       </nav>
-      <div className="sidebar-threads">
-        <div className="sidebar-section-title"><span>Recent</span><Link href="/copilot?new=1" title="New chat" aria-label="New chat"><Plus size={14}/></Link></div>
-        {threads.map(thread => <div className="sidebar-thread-row" key={thread.id}>
-          <Link className="sidebar-thread" href={`/copilot?conversation=${thread.id}`} title={thread.title}>{thread.title || "New conversation"}</Link>
-          <button type="button" className="icon-button sidebar-thread-delete" aria-label={`Delete chat: ${thread.title || "New conversation"}`} title="Delete chat"
-            onClick={() => { setSelected(thread); setDeleteError(""); dialog.current?.showModal(); }}>
-            <Trash2 size={13} />
-          </button>
-        </div>)}
-      </div>
-      <div className="sidebar-bottom">
-        <Link href="/knowledge" className={`sidebar-quiet-link ${active==="/knowledge" ? "is-active" : ""}`}><BookOpen size={15}/><span>Knowledge</span></Link>
-        <div className="sidebar-account"><div className="sidebar-avatar">{name.charAt(0).toUpperCase()}</div><span className="sidebar-account-name">{name}</span><button type="button" className="icon-button" title="Sign out" aria-label="Sign out" onClick={async()=>{await supabase.auth.signOut();router.push("/login")}}><LogOut size={15}/></button></div>
-      </div>
+      {recentAndAccount}
     </aside>
     <dialog ref={dialog} className="chat-delete-dialog" aria-labelledby="chat-delete-title" aria-describedby="chat-delete-description"
       onClose={() => setSelected(null)} onCancel={event => { if (deleting) event.preventDefault(); }}>
@@ -103,6 +115,28 @@ export function Sidebar() {
         </button>
       </div>
     </dialog>
-    <nav className="workspace-mobile-nav" aria-label="Workspace mobile navigation">{links.map(({href,label,icon:Icon})=><Link href={href} key={href} aria-label={label} className={active===href?"is-active":""}><Icon size={19}/><span>{label}</span></Link>)}</nav>
+    <nav className="workspace-mobile-nav" aria-label="Workspace mobile navigation">
+      {links.filter(link => link.href !== "/settings").map(({href,label,icon:Icon}) =>
+        <Link href={href} key={href} aria-current={active === href ? "page" : undefined}
+          className={active === href ? "is-active" : ""}><Icon size={19}/><span>{label}</span></Link>
+      )}
+      <button type="button" aria-haspopup="dialog" aria-controls="workspace-more"
+        className={active === "/settings" || active === "/knowledge" ? "is-active" : ""}
+        onClick={() => more.current?.showModal()}>
+        <Ellipsis size={19}/>More
+      </button>
+    </nav>
+    <dialog ref={more} id="workspace-more" className="mobile-more" aria-labelledby="more-title"
+      onClick={event => { if (event.target === event.currentTarget) dismissMore(); }}>
+      <div className="mobile-more-body">
+        <header>
+          <h2 id="more-title">More</h2>
+          <button type="button" className="icon-button" aria-label="Close menu" onClick={dismissMore}><X size={18}/></button>
+        </header>
+        <Link className={active === "/settings" ? "sidebar-link is-active" : "sidebar-link"}
+          onClick={dismissMore} href="/settings"><SlidersHorizontal size={16}/>Your search</Link>
+        {recentAndAccount}
+      </div>
+    </dialog>
   </>;
 }

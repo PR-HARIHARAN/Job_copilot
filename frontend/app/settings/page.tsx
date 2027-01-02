@@ -2,43 +2,162 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Check, Play, Plus, SlidersHorizontal, X } from "lucide-react";
+import { Check, Play, Plus, X } from "lucide-react";
 import { supabase, type DigestLog } from "@/lib/supabase";
-import { getUserKeys, saveUserKeys, streamPipelineRun, type PipelineEvent, type UserKeysStatus, type UserKeysUpdatePayload } from "@/lib/api";
+import { streamPipelineRun, type PipelineEvent } from "@/lib/api";
+import { commitChips, preferenceFields, type ChipValues } from "@/lib/search-settings";
+import { Connections } from "./Connections";
 
-const keyFields:{name:keyof UserKeysUpdatePayload;label:string;hint:string}[]=[
-  {name:"groq_api_key",label:"Groq API key",hint:"Language model"},
-  {name:"tavily_api_key",label:"Tavily API key",hint:"Job search"},
-  {name:"voyage_api_key",label:"Voyage API key",hint:"Embeddings"},
-  {name:"apify_api_token",label:"Apify token",hint:"Additional sourcing"},
-  {name:"upstash_vector_rest_token",label:"Upstash vector token",hint:"Vector storage"},
-  {name:"resend_api_key",label:"Resend API key",hint:"Digest email"},
-  {name:"smtp_app_password",label:"SMTP app password",hint:"SMTP email delivery"},
-  {name:"s3_access_key_id",label:"S3 access key ID",hint:"Resume file storage"},
-  {name:"s3_secret_access_key",label:"S3 secret access key",hint:"Resume file storage"},
-];
-function Chips({items,onChange,placeholder}:{items:string[];onChange:(v:string[])=>void;placeholder:string}){const [draft,setDraft]=useState("");return <div className="chip-list">{items.map(item=><span className="chip" key={item}>{item}<button type="button" onClick={()=>onChange(items.filter(v=>v!==item))} aria-label={`Remove ${item}`}><X size={12}/></button></span>)}<form onSubmit={e=>{e.preventDefault();const value=draft.trim();if(value&&!items.includes(value))onChange([...items,value]);setDraft("")}} className="chip-entry"><Plus size={13}/><input value={draft} onChange={e=>setDraft(e.target.value)} placeholder={placeholder} aria-label={placeholder}/></form></div>}
+function Chips({ id, values, onChange, placeholder }: {
+  id: string;
+  values: ChipValues;
+  onChange: (value: ChipValues) => void;
+  placeholder: string;
+}) {
+  return <div className="chip-list">
+    {values.items.map(item => <span className="chip" key={item}>{item}
+      <button type="button" onClick={() => onChange({ ...values, items: values.items.filter(v => v !== item) })}
+        aria-label={`Remove ${item}`}><X size={12}/></button>
+    </span>)}
+    <div className="chip-entry focus-within:ring-2 focus-within:ring-[var(--action)]">
+      <Plus size={13}/>
+      <input id={id} value={values.draft} onChange={e => onChange({ ...values, draft: e.target.value })}
+        placeholder={placeholder} onKeyDown={e => {
+          if (!e.nativeEvent.isComposing && (e.key === "Enter" || e.key === ",")) {
+            e.preventDefault();
+            onChange({ items: commitChips(values), draft: "" });
+          }
+        }} />
+    </div>
+  </div>;
+}
 
-export default function SearchPage(){
-  const [tab,setTab]=useState<"search"|"discovery"|"connections">("search");
-  const [roles,setRoles]=useState<string[]>([]),[locations,setLocations]=useState<string[]>([]);
-  const [years,setYears]=useState(0),[comp,setComp]=useState("");
+const tabs = [["search", "Preferences"], ["discovery", "Discovery"], ["connections", "Connections"]] as const;
+
+export default function SearchPage() {
+  const [tab, setTab] = useState<typeof tabs[number][0]>("search");
+  const [roles, setRoles] = useState<ChipValues>({ items: [], draft: "" });
+  const [locations, setLocations] = useState<ChipValues>({ items: [], draft: "" });
+  const [years, setYears] = useState(0), [comp, setComp] = useState("");
+  const [profile, setProfile] = useState<{ id: string; email: string }>();
+  const [loadError, setLoadError] = useState("");
+  const [retry, setRetry] = useState(0);
   const [logs,setLogs]=useState<DigestLog[]>([]);
-  const [keys,setKeys]=useState<UserKeysStatus|null>(null);
-  const [keyDrafts,setKeyDrafts]=useState<UserKeysUpdatePayload>({});
   const [channels,setChannels]=useState<string[]>(["tavily","linkedin","x"]);
   const [events,setEvents]=useState<PipelineEvent[]>([]);
   const [busy,setBusy]=useState(false),[saving,setSaving]=useState(false);
   const [notice,setNotice]=useState(""),[error,setError]=useState("");
-  useEffect(()=>{supabase.auth.getUser().then(async({data})=>{if(!data.user)return;const [{data:profile},{data:history}]=await Promise.all([supabase.from("user_profiles").select("*").eq("user_id",data.user.id).maybeSingle(),supabase.from("digest_logs").select("*").order("sent_at",{ascending:false}).limit(8)]);if(profile){setRoles(profile.target_roles||[]);setLocations(profile.preferred_locations||[]);setYears(profile.years_experience||0);setComp(profile.min_compensation||"")}setLogs((history as DigestLog[])||[])});getUserKeys().then(setKeys).catch(()=>{})},[]);
-  async function saveSearch(){setSaving(true);setError("");try{const {data}=await supabase.auth.getUser();if(!data.user)throw new Error("Sign in to save preferences");const {error}=await supabase.from("user_profiles").update({target_roles:roles,preferred_locations:locations,years_experience:years,min_compensation:comp,updated_at:new Date().toISOString()}).eq("user_id",data.user.id);if(error)throw error;setNotice("Search preferences saved") }catch(cause){setError((cause as Error).message)}finally{setSaving(false)}}
-  async function saveConnections(){setSaving(true);setError("");try{setKeys(await saveUserKeys(keyDrafts));setKeyDrafts({});setNotice("Connections saved") }catch(cause){setError((cause as Error).message)}finally{setSaving(false)}}
+  const [searchError, setSearchError] = useState("");
+  const [saved, setSaved] = useState(false);
+  const [showConnections, setShowConnections] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    async function load() {
+      setLoadError("");
+      const { data: { user } } = await supabase.auth.getUser();
+      if (!active) return;
+      if (!user) throw new Error("Sign in to view your preferences.");
+      const { data, error } = await supabase.from("user_profiles")
+        .select("target_roles, preferred_locations, years_experience, min_compensation")
+        .eq("user_id", user.id).single();
+      if (!active) return;
+      if (error || !data) throw new Error("Could not load your preferences.");
+      setRoles({ items: data.target_roles || [], draft: "" });
+      setLocations({ items: data.preferred_locations || [], draft: "" });
+      setYears(data.years_experience ?? 0);
+      setComp(data.min_compensation ?? "");
+      setProfile({ id: user.id, email: user.email ?? "" });
+      const { data: history } = await supabase.from("digest_logs").select("*")
+        .eq("user_id", user.id).order("sent_at", { ascending: false }).limit(8);
+      if (active) setLogs((history as DigestLog[]) || []);
+    }
+    void load().catch(cause => {
+      if (active) setLoadError(cause instanceof Error ? cause.message : "Could not load your preferences.");
+    });
+    return () => { active = false; };
+  }, [retry]);
+
+  async function saveSearch() {
+    if (!profile || saving) return;
+    setSaving(true);
+    setSearchError("");
+    setSaved(false);
+    try {
+      const fields = preferenceFields(roles, locations, years, comp);
+      const { error } = await supabase.from("user_profiles")
+        .update({ ...fields, updated_at: new Date().toISOString() })
+        .eq("user_id", profile.id).select("user_id").single();
+      if (error) throw new Error("Could not save your preferences. Your changes are still here. Try again.");
+      setRoles({ items: fields.target_roles, draft: "" });
+      setLocations({ items: fields.preferred_locations, draft: "" });
+      setComp(fields.min_compensation);
+      setSaved(true);
+    } catch (cause) {
+      setSearchError(cause instanceof Error ? cause.message : "Could not save preferences.");
+    } finally {
+      setSaving(false);
+    }
+  }
   async function run(){setBusy(true);setNotice("");setEvents([]);setError("");try{await streamPipelineRun(evt=>setEvents(list=>[...list,evt]),channels);setNotice("Discovery finished") }catch(cause){setError((cause as Error).message)}finally{setBusy(false)}}
-  return <div className="panel-page"><header className="panel-header"><h1>Your search</h1><Link className="icon-button" href="/copilot" aria-label="Back to chat"><X size={16}/></Link></header>
-    {error&&<div className="chat-error" role="alert">{error}<button onClick={()=>setError("")} aria-label="Dismiss"><X size={14}/></button></div>}{notice&&<div className="panel-notice"><Check size={13}/> {notice}</div>}
-    <div className="panel-toolbar"><div className="segmented">{[["search","Preferences"],["discovery","Discovery"],["connections","Connections"]].map(([key,label])=><button key={key} type="button" className={tab===key?"is-active":""} onClick={()=>setTab(key as typeof tab)}>{label}</button>)}</div></div>
-    {tab==="search"&&<><section className="preference-card"><h2>The work</h2><div className="preference-row"><label>Target roles</label><Chips items={roles} onChange={setRoles} placeholder="Add role"/></div><div className="preference-row"><label htmlFor="years">Years of experience</label><input id="years" type="number" min="0" max="60" value={years} onChange={e=>setYears(Number(e.target.value))}/></div></section><section className="preference-card"><h2>Where and what matters</h2><div className="preference-row"><label>Locations</label><Chips items={locations} onChange={setLocations} placeholder="Add location"/></div><div className="preference-row"><label htmlFor="comp">Preferred compensation (informational)</label><input id="comp" value={comp} onChange={e=>setComp(e.target.value)} placeholder="Your target compensation"/></div></section><section className="preference-card"><h2>Daily digest</h2><p className="panel-intro">The daily search is scheduled for 9:30 AM IST (04:00 UTC). You will receive an email after the search finishes if it finds new matches.</p></section><button type="button" className="dark-button" disabled={saving} onClick={()=>void saveSearch()}>{saving?"Saving…":"Save preferences"}</button></>}
+
+  return <div className="panel-page">
+    <header className="panel-header">
+      <h1>Your search</h1>
+      <Link className="icon-button" href="/copilot" aria-label="Back to chat"><X size={16}/></Link>
+    </header>
+    <div className="panel-toolbar">
+      <div className="segmented">
+        {tabs.map(([key,label]) => <button key={key} type="button" aria-pressed={tab === key}
+          className={tab === key ? "is-active" : ""}
+          onClick={() => {
+            if (key === "connections") setShowConnections(true);
+            setTab(key);
+          }}>{label}</button>)}
+      </div>
+    </div>
+    {tab === "search" && (!profile ? (
+      loadError ? <div className="chat-error" role="alert">{loadError}
+        <button type="button" onClick={() => setRetry(n => n + 1)}>Retry</button>
+      </div> : <p role="status" className="panel-intro">Loading preferences…</p>
+    ) : <form onSubmit={e => { e.preventDefault(); void saveSearch(); }}>
+      <fieldset className="min-w-0" disabled={saving} onChange={() => setSaved(false)}>
+        <section className="preference-card">
+          <h2>The work</h2>
+          <p className="panel-intro">Use commas or Enter to add multiple roles or locations.</p>
+          <div className="preference-row">
+            <label htmlFor="roles">Target roles</label>
+            <Chips id="roles" values={roles} onChange={value => {setRoles(value); setSaved(false);}} placeholder="Add role" />
+          </div>
+          <div className="preference-row">
+            <label htmlFor="years">Years of experience</label>
+            <input id="years" type="number" min="0" max="60" value={years} onChange={e => setYears(Number(e.target.value))} />
+          </div>
+        </section>
+        <section className="preference-card">
+          <h2>Where and what matters</h2>
+          <div className="preference-row">
+            <label htmlFor="locations">Locations</label>
+            <Chips id="locations" values={locations} onChange={value => {setLocations(value); setSaved(false);}} placeholder="Add location" />
+          </div>
+          <div className="preference-row">
+            <label htmlFor="comp">Preferred compensation (informational)</label>
+            <input id="comp" value={comp} onChange={e => setComp(e.target.value)} placeholder="Your target compensation"/>
+          </div>
+        </section>
+        <section className="preference-card">
+          <h2>Daily digest</h2>
+          <p className="panel-intro">The daily search is scheduled for 9:30 AM IST (04:00 UTC). You will receive an email after the search finishes if it finds new matches.</p>
+        </section>
+        {searchError && <p className="chat-error" role="alert">{searchError}</p>}
+        {saved && <p className="panel-notice" role="status"><Check size={13}/> Search preferences saved</p>}
+        <button type="submit" className="dark-button">{saving ? "Saving…" : "Save preferences"}</button>
+      </fieldset>
+    </form>)}
+    {tab === "discovery" && error && <div className="chat-error" role="alert">{error}<button onClick={()=>setError("")} aria-label="Dismiss"><X size={14}/></button></div>}
+    {tab === "discovery" && notice && <div className="panel-notice" role="status"><Check size={13}/> {notice}</div>}
     {tab==="discovery"&&<><section className="preference-card"><h2>Find matching roles</h2><p className="panel-intro">Run the agent across your selected sources. New roles appear in Jobs.</p><div className="preference-row"><label>Sources</label><div className="chip-list">{["tavily","linkedin","x"].map(channel=><button type="button" key={channel} className={`chip ${channels.includes(channel)?"chip-selected":""}`} onClick={()=>setChannels(v=>v.includes(channel)?v.filter(c=>c!==channel):[...v,channel])}>{channels.includes(channel)&&<Check size={12}/>} {channel}</button>)}</div></div><button className="dark-button" type="button" disabled={busy||!channels.length} onClick={()=>void run()}><Play size={13}/>{busy?"Running discovery…":"Find jobs now"}</button></section>{events.length>0&&<section className="preference-card"><h2>Agent activity</h2><div className="event-list">{events.map((event,index)=><div key={index}><span className="activity-dot"/>{event.message}</div>)}</div></section>}{logs.length>0&&<section className="preference-card"><h2>Recent digests</h2><div className="event-list">{logs.map(log=><div key={log.id}>{new Date(log.sent_at).toLocaleDateString()} · {log.jobs_found} jobs · {log.email_status}</div>)}</div></section>}</>}
-    {tab==="connections"&&<><section className="preference-card"><h2>Agent connections</h2><p className="panel-intro">Add only the keys you want to update. Existing values stay stored.</p>{keyFields.map(field=><div className="preference-row" key={field.name}><label htmlFor={field.name}>{field.label}<small>{field.hint}</small></label><div><input id={field.name} type="password" autoComplete="off" value={String(keyDrafts[field.name]||"")} onChange={e=>setKeyDrafts(v=>({...v,[field.name]:e.target.value}))} placeholder={keys?.keys[field.name as keyof UserKeysStatus["keys"]]?.configured?"Configured · enter to replace":"Enter key"}/></div></div>)}<div className="preference-row"><label htmlFor="groq-model">Groq model</label><input id="groq-model" value={keyDrafts.groq_model??keys?.groq_model??""} onChange={e=>setKeyDrafts(v=>({...v,groq_model:e.target.value}))}/></div><div className="preference-row"><label htmlFor="upstash-url">Upstash URL</label><input id="upstash-url" value={keyDrafts.upstash_vector_rest_url??keys?.upstash_vector_rest_url??""} onChange={e=>setKeyDrafts(v=>({...v,upstash_vector_rest_url:e.target.value}))}/></div><div className="preference-row"><label htmlFor="email-provider">Email provider</label><select id="email-provider" value={keyDrafts.email_provider??keys?.email_provider??"smtp"} onChange={e=>setKeyDrafts(v=>({...v,email_provider:e.target.value as "smtp"|"resend"}))}><option value="smtp">SMTP</option><option value="resend">Resend</option></select></div><div className="preference-row"><label htmlFor="smtp-email">SMTP email</label><input id="smtp-email" type="email" value={keyDrafts.smtp_email??keys?.smtp_email??""} onChange={e=>setKeyDrafts(v=>({...v,smtp_email:e.target.value}))}/></div><div className="preference-row"><label htmlFor="from-email">From email</label><input id="from-email" type="email" value={keyDrafts.from_email??keys?.from_email??""} onChange={e=>setKeyDrafts(v=>({...v,from_email:e.target.value}))}/></div><div className="preference-row"><label htmlFor="s3-endpoint">S3 endpoint</label><input id="s3-endpoint" value={keyDrafts.s3_endpoint_url??keys?.s3_endpoint_url??""} onChange={e=>setKeyDrafts(v=>({...v,s3_endpoint_url:e.target.value}))}/></div><div className="preference-row"><label htmlFor="s3-bucket">S3 bucket</label><input id="s3-bucket" value={keyDrafts.s3_bucket??keys?.s3_bucket??""} onChange={e=>setKeyDrafts(v=>({...v,s3_bucket:e.target.value}))}/></div><div className="preference-row"><label htmlFor="s3-region">S3 region</label><input id="s3-region" value={keyDrafts.s3_region??keys?.s3_region??""} onChange={e=>setKeyDrafts(v=>({...v,s3_region:e.target.value}))}/></div><button type="button" className="dark-button" disabled={saving} onClick={()=>void saveConnections()}>{saving?"Saving…":"Save connections"}</button></section></>}
-  </div>
+
+    {showConnections && <div hidden={tab !== "connections"}><Connections email={profile?.email ?? ""} /></div>}
+  </div>;
 }

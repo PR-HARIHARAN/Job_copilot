@@ -3,7 +3,7 @@ import Image from "next/image";
 import { ArrowUpRight, GitFork, Lock, Star } from "lucide-react";
 import type { GitHubRepo } from "@/lib/api";
 
-export function GitHubProfilePreview({ username, repoCount }: { username: string; repoCount: number }) {
+export function GitHubProfilePreview({ username, repoCount }: { username: string; repoCount?: number }) {
   const profileUrl = `https://github.com/${encodeURIComponent(username)}`;
 
   return (
@@ -12,11 +12,27 @@ export function GitHubProfilePreview({ username, repoCount }: { username: string
         unoptimized referrerPolicy="no-referrer" />
       <span>
         <strong>{username}</strong>
-        <small>{repoCount} {repoCount === 1 ? "repository" : "repositories"} available to import</small>
+        <small>{repoCount === undefined ? "GitHub profile" :
+          `${repoCount} ${repoCount === 1 ? "repository" : "repositories"} available to import`}</small>
       </span>
       <ArrowUpRight size={15} aria-hidden="true" />
     </a>
   );
+}
+
+export function GitHubLoadStatus({ loading, error, reconnect, onRetry, onConnect, disabled }: {
+  loading: boolean; error: string; reconnect: boolean; disabled?: boolean;
+  onRetry: () => void; onConnect: () => void;
+}) {
+  if (loading) return <p role="status" className="text-xs text-originSubtle">Loading GitHub repositories…</p>;
+  if (!error) return null;
+  return <div className="mb-2 space-y-2">
+    <p role="alert" className="rounded-xl bg-[#42272d] px-3.5 py-2.5 text-xs text-originDanger">{error}</p>
+    <div className="flex flex-wrap gap-2">
+      {reconnect && <button className="dark-button" type="button" disabled={disabled} onClick={onConnect}>Reconnect GitHub</button>}
+      <button className="subtle-button" type="button" disabled={disabled} onClick={onRetry}>Retry</button>
+    </div>
+  </div>;
 }
 
 export function GitHubRepoOption({ repo, checked, onChange, children }: {

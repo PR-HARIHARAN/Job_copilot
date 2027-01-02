@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { Sidebar } from "./Sidebar";
 import { installGlobalErrorHandlers } from "@/lib/telemetry";
+import { setupGitHubCallback } from "@/lib/githubConnection";
 
 const publicRoutes = ["/login", "/landing", "/auth/callback", "/auth/reset-password", "/onboarding"];
 
@@ -18,9 +19,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let live = true;
+    let returningFromGitHub = false;
     const check = async () => {
       const { data: { session } } = await supabase.auth.getSession();
-      if (!live) return;
+      if (!live || returningFromGitHub) return;
+      if (session && pathname === "/knowledge") {
+        const callback = setupGitHubCallback(session.user.id);
+        if (callback) {
+          returningFromGitHub = true;
+          await callback;
+          return;
+        }
+      }
       setSignedIn(Boolean(session));
       if (!session && !publicRoutes.includes(pathname) && pathname !== "/") {
         router.replace("/login");

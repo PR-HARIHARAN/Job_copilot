@@ -1,0 +1,65 @@
+.skeleton {
+  display: grid;
+  gap: 8px;
+  overflow: hidden;
+}
+.skeleton div {
+  height: 80px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background:
+    linear-gradient(#44444c 0 0) 58px 23px / 36% 10px no-repeat,
+    linear-gradient(#3c3c44 0 0) 58px 43px / 22% 8px no-repeat,
+    linear-gradient(#3c3c44 0 0) 12px center / 34px 34px no-repeat,
+    var(--surface-high);
+}
+.jobs,
+.trackerList {
+  grid-template-columns: minmax(0, 1fr);
+}
+.detailHeader > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.detailHeader :global(.panel-header-actions) { flex-shrink: 0; }
+.toolbar { flex-wrap: wrap; }
+.stage {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.jobRow a:focus,
+.trackerList a:focus,
+.trackerBoard a:focus {
+  outline: 2px solid var(--action);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.trackerBoard {
+  --column-width: 172px;
+}
+@media (max-width: 640px) {
+  .trackerBoard { --column-width: max(200px, 77%); }
+  .detailHeader { flex-wrap: wrap; }
+  .detailHeader :global(.panel-header-actions) { width: 100%; justify-content: space-between; }
+  .toolbar :global(.segmented) { width: 100%; }
+  .toolbar :global(.segmented) button { flex: 1; min-height: 36px; padding-inline: 4px; }
+  .toolbar :global(.panel-search) { max-width: none; width: 100%; min-height: 40px; font-size: 16px; }
+  .toolbar :global(.score-pill) { margin-left: 0; }
+  .jobs .jobRow {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    gap: 8px;
+  }
+  .jobRow :global(.icon-button) { width: 40px; height: 40px; }
+  .jobRow :global(.job-card-avatar) { display: none; }
+  .jobRow :global(.job-list-details) { grid-column: 2 / -1; }
+  .jobRow .stage { grid-column: 2; }
+  .jobRow :global(.score-pill) { margin-left: 0; }
+  .trackerList > div {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .trackerList select { grid-column: 2 / -1; min-height: 40px; }
+}
